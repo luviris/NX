@@ -18,7 +18,6 @@ struct ContentView: View {
     @State private var showTabBarEditor: Bool = false
     @State private var isDockExpanded: Bool = false
     @State private var hasClipboardWebURL: Bool = false
-    @State private var dismissedClipboardChangeCount: Int = -1
     @State private var clipboardPasteError = false
     @State private var clipboardDetectionTask: Task<Void, Never>?
 
@@ -175,15 +174,23 @@ struct ContentView: View {
             webController.resetForAccountSwitch()
         }
         .onAppear { detectClipboardURLPrivately() }
+        .onDisappear {
+            clipboardDetectionTask?.cancel()
+            clipboardDetectionTask = nil
+        }
         .onChange(of: settings.enhancements.enableClipboardDetection) { _, enabled in
-            if enabled { dismissedClipboardChangeCount = -1 }
-            detectClipboardURLPrivately()
+            if !enabled {
+                clipboardDetectionTask?.cancel()
+                clipboardDetectionTask = nil
+                hasClipboardWebURL = false
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 detectClipboardURLPrivately()
             } else if phase == .background || phase == .inactive {
                 clipboardDetectionTask?.cancel()
+                clipboardDetectionTask = nil
                 hasClipboardWebURL = false
                 webController.archiveCurrentHomeFeedIfNeeded()
                 settings.flushPendingHistorySave()
@@ -979,7 +986,8 @@ struct ContentView: View {
                 .controlSize(.small)
 
             Button {
-                dismissedClipboardChangeCount = UIPasteboard.general.changeCount
+                clipboardDetectionTask?.cancel()
+                clipboardDetectionTask = nil
                 withAnimation { hasClipboardWebURL = false }
             } label: {
                 Image(systemName: "xmark")
@@ -997,7 +1005,7 @@ struct ContentView: View {
         .padding(.horizontal, 14)
         // Keep the web header's back and account buttons reachable.
         .padding(.top, 56)
-        .task(id: UIPasteboard.general.changeCount) {
+        .task {
             do { try await Task.sleep(for: .seconds(6)) } catch { return }
             guard !Task.isCancelled, !UIAccessibility.isVoiceOverRunning,
                   !UIAccessibility.isSwitchControlRunning else { return }
@@ -1021,32 +1029,24 @@ struct ContentView: View {
     }
 
     private func detectClipboardURLPrivately() {
-        clipboardDetectionTask?.cancel()
-        clipboardDetectionTask = nil
-        guard settings.enhancements.enableClipboardDetection, scenePhase == .active else {
-            hasClipboardWebURL = false
-            return
-        }
+        guard ClipboardLaunchGate.shared.beginLaunchCheck(
+            enabled: settings.enhancements.enableClipboardDetection,
+            isActive: scenePhase == .active
+        ) else { return }
         let changeCount = UIPasteboard.general.changeCount
-        guard changeCount != dismissedClipboardChangeCount else {
-            hasClipboardWebURL = false
-            return
-        }
-
         clipboardDetectionTask = Task { @MainActor in
             let patterns = try? await UIPasteboard.general.detectedPatterns(for: [\.probableWebURL])
             guard !Task.isCancelled,
                   settings.enhancements.enableClipboardDetection,
                   scenePhase == .active,
-                  UIPasteboard.general.changeCount == changeCount,
-                  dismissedClipboardChangeCount != changeCount else { return }
+                  UIPasteboard.general.changeCount == changeCount else { return }
             hasClipboardWebURL = patterns?.contains(\.probableWebURL) ?? false
         }
     }
 
     private func handlePastedStrings(_ items: [String]) {
         clipboardDetectionTask?.cancel()
-        dismissedClipboardChangeCount = UIPasteboard.general.changeCount
+        clipboardDetectionTask = nil
         hasClipboardWebURL = false
         guard let url = items.lazy.compactMap({ ExternalLinkRouter.firstWebURL(in: $0) }).first else {
             clipboardPasteError = true

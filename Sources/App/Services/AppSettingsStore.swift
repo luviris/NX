@@ -39,10 +39,10 @@ final class AppSettingsStore: ObservableObject {
 
     @Published private(set) var aiCredentialRevision = UUID()
     @Published private(set) var hasAIKey: Bool
-    var translationReady: Bool { translation.provider == .googleTranslate || hasAIKey }
+    var translationReady: Bool { !translation.provider.requiresAPIKey || hasAIKey }
 
     private static func hasStoredAIKey(for endpoint: AITranslationEndpoint?) -> Bool {
-        guard let endpoint, endpoint.provider != .googleTranslate else { return false }
+        guard let endpoint, endpoint.provider.requiresAPIKey else { return false }
         return !KeychainStore.load(forKey: endpoint.keychainAccount).isEmpty
     }
 
@@ -53,7 +53,7 @@ final class AppSettingsStore: ObservableObject {
     @discardableResult
     func saveAIKey(_ value: String, for endpoint: AITranslationEndpoint) -> Bool {
         // A delayed UI action must not bind the edit to a destination that is no longer shown.
-        guard endpoint.provider != .googleTranslate, AITranslationEndpoint(config: translation) == endpoint,
+        guard endpoint.provider.requiresAPIKey, AITranslationEndpoint(config: translation) == endpoint,
               KeychainStore.save(value, forKey: endpoint.keychainAccount) else { return false }
         hasAIKey = !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         aiCredentialRevision = UUID()
@@ -880,7 +880,6 @@ final class AppSettingsStore: ObservableObject {
         injected.resumeVideo = false
         injected.automatic = reader.automatic && translationReady && enhancements.inlineTranslation
         if injected.quickAction == "translate" && !enhancements.inlineTranslation { injected.quickAction = "off" }
-        if !enhancements.recordBrowsingHistory { injected.markRead = false; injected.hideRead = false }
         let payload = JSConfig(
             reader: injected, mutedEnds: reader.mutedUntil?.timeIntervalSince1970 ?? 0,
             hidePromoted: enhancements.hidePromotedTweets,

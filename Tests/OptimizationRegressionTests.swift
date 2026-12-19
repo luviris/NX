@@ -436,6 +436,25 @@ enum OptimizationRegressionTests {
             let restored = try JSONDecoder().decode(BrowsingEnhancements.self, from: stored)
             precondition(restored.enableClipboardDetection == enabled)
         }
+
+        var enabledLaunch = ClipboardLaunchPolicy()
+        precondition(!enabledLaunch.hasEvaluatedLaunch)
+        // Background/inactive startup phases must not consume the launch prompt.
+        precondition(!enabledLaunch.beginLaunchCheck(enabled: true, isActive: false))
+        precondition(!enabledLaunch.hasEvaluatedLaunch)
+        // First active appearance on launch prompts exactly once.
+        precondition(enabledLaunch.beginLaunchCheck(enabled: true, isActive: true))
+        precondition(enabledLaunch.hasEvaluatedLaunch)
+        // Subsequent screen switches, tab changes, or warm resumes never prompt again.
+        precondition(!enabledLaunch.beginLaunchCheck(enabled: true, isActive: true))
+        precondition(!enabledLaunch.beginLaunchCheck(enabled: true, isActive: false))
+        precondition(!enabledLaunch.beginLaunchCheck(enabled: true, isActive: true))
+
+        var disabledLaunch = ClipboardLaunchPolicy()
+        precondition(!disabledLaunch.beginLaunchCheck(enabled: false, isActive: true))
+        precondition(disabledLaunch.hasEvaluatedLaunch)
+        // Enabling the setting mid-session does not trigger a prompt until the next launch.
+        precondition(!disabledLaunch.beginLaunchCheck(enabled: true, isActive: true))
     }
 
     private static func folderResolution() async throws {

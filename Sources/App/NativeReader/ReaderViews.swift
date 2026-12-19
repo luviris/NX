@@ -109,7 +109,7 @@ struct ReaderDetail: View {
             if let post = store.post(id) { actions.onVisitPost?(post) }
             guard !opened, !imported else { return }
             opened = true
-            reload()
+            Task { await store.loadThread(id, sort: activeReplySort, freshWithin: 45) }
         }
         .onChange(of: store.threads[id]?.post.id) { _, _ in
             if let post = store.post(id) { actions.onVisitPost?(post) }
@@ -447,7 +447,6 @@ struct ReaderCard: View {
     var isOriginalAuthor = false
     var translation: ReaderTranslationState? = nil
     var translationHidden = false
-    var isRead = false
 
     @State private var expandedBody = false
     @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
@@ -842,7 +841,6 @@ struct ReaderCard: View {
                     .padding(.leading, indent)
             }
             heading
-                .opacity(isRead && !focus ? 0.56 : 1.0)
             if offersInlineTranslateCue {
                 Button { actions.translate?(post) } label: {
                     HStack(spacing: 4) {

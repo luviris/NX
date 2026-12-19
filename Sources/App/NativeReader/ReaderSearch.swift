@@ -60,6 +60,7 @@ struct ReaderSearch: View {
     @ObservedObject var store: ReaderStore
     let actions: ReaderActions
     var initialQuery: String? = nil
+    var active: Bool = true
     @State private var query = ""
     @State private var submitted = ""
     @State private var tab = ReaderSearchTab.accounts
@@ -84,9 +85,9 @@ struct ReaderSearch: View {
         if store.canBrowse { run(tab.section(for: value)) }
     }
 
-    private func run(_ section: ReaderSection) {
+    private func run(_ section: ReaderSection, initial: Bool = false) {
         scrollRequest += 1
-        Task { await store.browse(section) }
+        Task { await store.browse(section, initial: initial) }
     }
 
     var body: some View {
@@ -96,7 +97,7 @@ struct ReaderSearch: View {
                 if showingResults {
                     ReaderFilterBar(items: ReaderSearchTab.allCases.map { ($0, nxL($0.rawValue)) }, selection: $tab)
                         .onChange(of: tab) { _, new in
-                            if showingResults { run(new.section(for: submitted)) }
+                            if showingResults { run(new.section(for: submitted), initial: true) }
                         }
                     let section = tab.section(for: submitted)
                     ReaderLivePage(store: store, actions: actions, section: section,
@@ -126,10 +127,9 @@ struct ReaderSearch: View {
             tab = .latest
             submit(initial)
         }
-        .task {
-            if store.canBrowse, store.sections[.explore] == nil {
-                await store.browse(.explore, initial: true)
-            }
+        .task(id: active) {
+            guard active, store.canBrowse, store.sections[.explore] == nil else { return }
+            await store.browse(.explore, initial: true)
         }
     }
 

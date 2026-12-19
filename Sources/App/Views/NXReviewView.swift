@@ -35,7 +35,7 @@ struct NXReviewView: View {
                     HStack {
                         Button("发送并翻译") { start(false) }
                         Spacer()
-                        if settings.translation.provider.apiStyle != .googleTranslate {
+                        if settings.translation.provider.supportsSummary {
                             Button("发送并总结") { start(true) }
                         }
                     }.buttonStyle(.bordered).disabled(busy || text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || text.count > 10000)
@@ -44,8 +44,8 @@ struct NXReviewView: View {
                         if job != nil { Button("取消请求") { stop() } }
                     }
                 } footer: {
-                    Text(settings.translation.provider == .googleTranslate
-                         ? "文字将发送给谷歌翻译，最多 10000 字。如需摘要，请在翻译设置中选择 AI 模型。"
+                    Text(!settings.translation.provider.requiresAPIKey
+                         ? "文字将发送给\(settings.translation.provider.displayName)，最多 10000 字。如需摘要，请在翻译设置中选择 AI 模型。"
                          : "收件服务为 \(settings.translation.displayName)。最多 10000 字，可能产生服务费用。")
                 }
                 if !error.isEmpty { Text(error).foregroundStyle(.red) }

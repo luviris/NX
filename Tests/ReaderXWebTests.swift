@@ -102,7 +102,17 @@ enum ReaderXWebTests {
         nxDiagnosticsRecordsNativeReaderOperations()
         try parsesRichContentCardsPollsNotesArticlesGIFAndDropsPromoted()
         try await independentProfileTabsUseDedicatedEndpoints()
+        try await emptyProfileTabsClearCursorsAndAvoidPaginationLoops()
         nxDiagnosticsPersistsAcrossLaunchesWhenEnabled()
+        try await requestPolicyPacingAndConcurrencyCap()
+        try await rateLimitHeadersDistinguishBurst429FromWindowExhaustion()
+        try await restEndpointsAndGuideHonorRateLimitsWithoutCascading()
+        try await bootstrapAndTransactionBackoffPreventsHomeStorms()
+        try await concurrentProfileLookupsCoalesceIntoSingleRequest()
+        try await xWebTransactionDiscoveryAndHostScoping()
+        try await mutationErrorsAndIdempotentResponsesMapCleanly()
+        try await csrfRotationOn403Code353RetriesAndPersists()
+        try await pollCardPrefersCardURIAndOmitsTransactionHeaderOnCaps()
     }
 
     private static func notifications() throws {
@@ -348,8 +358,10 @@ enum ReaderXWebTests {
         <meta name="twitter-site-verification" content="\(encodedKey)">
         \(frames)
         """
-        let snapshot = try require(ReaderXWebTransactionParser.snapshot(from: html),
-                                   "transaction snapshot")
+        let snapshot = try require(
+            ReaderXWebTransactionParser.snapshot(from: html, keyByteIndices: [34, 7, 30, 23]),
+            "transaction snapshot"
+        )
         precondition(snapshot.keyBytes == keyBytes)
         precondition(snapshot.animationKey ==
             "9131d0f5c28f5c28f5c0451eb851eb8520451eb851eb8520f5c28f5c28f5c00")
@@ -363,6 +375,9 @@ enum ReaderXWebTests {
         ), "transaction id")
         precondition(id ==
             "gICBgoOEhYaHiImKi4yNjo+QkZKTlJWWl5iZmpucnZ6foKGio6SlpqeoqaqrrK2urxANhIGU5mdtcv7UqXFgKgPAoDJGgw")
+        let currentSnapshot = try require(ReaderXWebTransactionParser.snapshot(from: html), "default x-web snapshot")
+        precondition(currentSnapshot.keyByteIndices == [13, 12, 14, 30])
+        precondition(!currentSnapshot.animationKey.isEmpty && currentSnapshot.animationKey != snapshot.animationKey)
     }
 
     private static func homeTimelineAndDetailUseReadOnlyGraphQL() async throws {
@@ -1462,6 +1477,186 @@ enum ReaderXWebTests {
         precondition(fallbackReplies.posts.map(\.id) == ["305"])
     }
 
+    private static func emptyProfileTabsClearCursorsAndAvoidPaginationLoops() async throws {
+        let userResp = #"{"data":{"user":{"result":{"rest_id":"1","legacy":{"name":"Author","screen_name":"author"}}}}}"#
+        func emptyTimeline(cursor: String) -> String {
+            #"""
+            {"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[
+              {"type":"TimelineAddEntries","entries":[
+                {"entryId":"cursor-top-1","content":{"entryType":"TimelineTimelineCursor","cursorType":"Top","value":"TOP"}},
+                {"entryId":"cursor-bottom-1","content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"\#(cursor)"}}
+              ]}
+            ]}}}}}}
+            """#
+        }
+        func postTimeline(id: String, cursor: String) -> String {
+            #"""
+            {"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[
+              {"type":"TimelineAddEntries","entries":[
+                {"entryId":"tweet-\#(id)","content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{
+                  "rest_id":"\#(id)","core":{"user_results":{"result":{"legacy":{"name":"Author","screen_name":"author"}}}},
+                  "legacy":{"full_text":"hello \#(id)","created_at":"Wed Oct 10 20:19:24 +0000 2018"}
+                }}}}},
+                {"entryId":"cursor-bottom-1","content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"\#(cursor)"}}
+              ]}
+            ]}}}}}}
+            """#
+        }
+
+        // 1. All 4 profile tabs returning 0 items + non-nil bottom cursor must terminate immediately.
+        let emptyTransport = ReaderXWebFeedTransport([
+            "UserByRestId": [userResp, userResp, userResp, userResp],
+            "UserTweets": [emptyTimeline(cursor: "P-END-1"), emptyTimeline(cursor: "P-END-2")],
+            "UserRepliesTimeline": [emptyTimeline(cursor: "R-END-1"), emptyTimeline(cursor: "R-END-2")],
+            "UserMedia": [emptyTimeline(cursor: "M-END-1"), emptyTimeline(cursor: "M-END-2")],
+            "Likes": [emptyTimeline(cursor: "L-END-1"), emptyTimeline(cursor: "L-END-2")]
+        ])
+        let emptySource = ReaderXWebSource(sessions: ReaderXWebFixtureSession(), transport: emptyTransport, bearer: "fixture")
+        let emptyStore = ReaderStore(source: emptySource, account: "sample")
+        for tab in ReaderProfileTab.allCases {
+            let section = ReaderSection.profile(nil, tab: tab)
+            await emptyStore.browse(section, initial: true)
+            let state = emptyStore.sections[section]
+            precondition(state?.loaded == true && state?.loading == false && state?.loadingMore == false)
+            precondition(state?.ids.isEmpty == true && state?.next == nil && state?.failure == nil)
+            precondition(state?.profile?.handle == "author")
+            // Any subsequent load-more call must be a no-op with zero network requests.
+            await emptyStore.browse(section, more: true)
+        }
+        let emptyRequests = await emptyTransport.requests()
+        // Profile header lookup is cached across initial tab switches (1 UserByRestId + 4 tab requests = 5).
+        precondition(emptyRequests.count == 5)
+        precondition(emptyRequests.filter { $0.url?.lastPathComponent == "UserByRestId" }.count == 1)
+        // Explicit pull-to-refresh invalidates the profile cache and refreshes UserByRestId.
+        await emptyStore.browse(.profile(nil, tab: .posts), more: false, initial: false)
+        let afterRefresh = await emptyTransport.requests()
+        precondition(afterRefresh.filter { $0.url?.lastPathComponent == "UserByRestId" }.count == 2)
+
+        // 2. Non-empty profile reaching an empty tail page with a fresh bottom cursor terminates cleanly
+        //    and skips redundant UserByRestId lookups during pagination.
+        let pagingTransport = ReaderXWebFeedTransport([
+            "UserByRestId": [userResp],
+            "UserTweets": [postTimeline(id: "401", cursor: "C1"), emptyTimeline(cursor: "C2")]
+        ])
+        let pagingSource = ReaderXWebSource(sessions: ReaderXWebFixtureSession(), transport: pagingTransport, bearer: "fixture")
+        let pagingStore = ReaderStore(source: pagingSource, account: "sample")
+        let postsSection = ReaderSection.profile(nil, tab: .posts)
+        await pagingStore.browse(postsSection, initial: true)
+        precondition(pagingStore.sections[postsSection]?.ids == ["401"])
+        precondition(pagingStore.sections[postsSection]?.next == "C1")
+        await pagingStore.browse(postsSection, more: true)
+        precondition(pagingStore.sections[postsSection]?.ids == ["401"])
+        precondition(pagingStore.sections[postsSection]?.next == nil)
+        precondition(pagingStore.sections[postsSection]?.failure == nil)
+        precondition(pagingStore.sections[postsSection]?.profile?.handle == "author")
+        await pagingStore.browse(postsSection, more: true)
+        let pagingRequests = await pagingTransport.requests()
+        precondition(pagingRequests.count == 3)
+        precondition(pagingRequests.filter { $0.url?.lastPathComponent == "UserByRestId" }.count == 1)
+
+        // 3. Empty followers/following/list/notifications/bookmarkSearch clear trailing cursors,
+        //    while Home .media preserves advancing cursors on text-only pages and stops on empty pages.
+        let textOnlyHome = #"""
+        {"data":{"home":{"home_timeline_urt":{"instructions":[
+          {"entries":[
+            {"entryId":"tweet-501","content":{"itemContent":{"tweet_results":{"result":{
+              "rest_id":"501","core":{"user_results":{"result":{"legacy":{"name":"Author","screen_name":"author"}}}},
+              "legacy":{"full_text":"text only"}
+            }}}}},
+            {"entryId":"cursor-bottom","content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"H1"}}
+          ]}
+        ]}}}}
+        """#
+        let emptyHome = #"""
+        {"data":{"home":{"home_timeline_urt":{"instructions":[
+          {"entries":[
+            {"entryId":"cursor-bottom","content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"H2"}}
+          ]}
+        ]}}}}
+        """#
+        let emptyList = #"""
+        {"data":{"list":{"tweets_timeline":{"timeline":{"instructions":[
+          {"entries":[{"entryId":"cursor-bottom","content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"LST1"}}]}
+        ]}}}}}
+        """#
+        let emptyUsers = #"""
+        {"data":{"user":{"result":{"timeline":{"timeline":{"instructions":[
+          {"entries":[{"entryId":"cursor-bottom","content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"0|999"}}]}
+        ]}}}}}}
+        """#
+        let emptyNotices = #"""
+        {"globalObjects":{"notifications":{},"tweets":{},"users":{}},
+         "timeline":{"instructions":[{"addEntries":{"entries":[{"content":{"operation":{"cursor":{"cursorType":"Bottom","value":"N1"}}}}]}}]}}
+        """#
+        let emptyBookmarkSearch = #"""
+        {"data":{"bookmark_timeline_v2":{"timeline":{"instructions":[
+          {"entries":[{"entryId":"cursor-bottom","content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"BS1"}}]}
+        ]}}}}
+        """#
+        let miscTransport = ReaderXWebFeedTransport([
+            "HomeLatestTimeline": [textOnlyHome, emptyHome],
+            "ListLatestTweetsTimeline": [emptyList],
+            "Followers": [emptyUsers],
+            "Following": [emptyUsers],
+            "all.json": [emptyNotices],
+            "BookmarkSearchTimeline": [emptyBookmarkSearch]
+        ])
+        let miscSource = ReaderXWebSource(sessions: ReaderXWebFixtureSession(), transport: miscTransport, bearer: "fixture")
+        let miscStore = ReaderStore(source: miscSource, account: "sample")
+        await miscStore.browse(.media, initial: true)
+        precondition(miscStore.sections[.media]?.ids.isEmpty == true && miscStore.sections[.media]?.next == "H1")
+        await miscStore.browse(.media, more: true)
+        precondition(miscStore.sections[.media]?.ids.isEmpty == true && miscStore.sections[.media]?.next == nil)
+        let listSection = ReaderSection.list(id: "12345", name: "List")
+        let followersSection = ReaderSection.followers(handle: "author", userID: "1")
+        let followingSection = ReaderSection.following(handle: "author", userID: "1")
+        let bookmarkSearchSection = ReaderSection.bookmarkSearch("swift")
+        for sec in [listSection, followersSection, followingSection, .notifications, bookmarkSearchSection] {
+            await miscStore.browse(sec, initial: true)
+            precondition(miscStore.sections[sec]?.loaded == true && miscStore.sections[sec]?.next == nil && miscStore.sections[sec]?.failure == nil)
+        }
+
+        // 4. Following/Followers non-empty final page with X's "0|..." sentinel cursor stops immediately,
+        //    while non-zero cursors paginate once and terminate cleanly on the "0|..." page.
+        func userListPage(handle: String, uid: String, cursor: String) -> String {
+            #"""
+            {"data":{"user":{"result":{"timeline":{"timeline":{"instructions":[
+              {"entries":[
+                {"entryId":"user-\#(uid)","content":{"itemContent":{"user_results":{"result":{
+                  "rest_id":"\#(uid)","legacy":{"name":"\#(handle)","screen_name":"\#(handle)"}
+                }}}}},
+                {"entryId":"cursor-bottom","content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"\#(cursor)"}}
+              ]}
+            ]}}}}}}
+            """#
+        }
+        let followTransport = ReaderXWebFeedTransport([
+            "Following": [
+                userListPage(handle: "alice", uid: "101", cursor: "1798000001|9001"),
+                userListPage(handle: "bob", uid: "102", cursor: "0|9002")
+            ],
+            "Followers": [
+                userListPage(handle: "carol", uid: "103", cursor: "0|9003")
+            ]
+        ])
+        let followSource = ReaderXWebSource(sessions: ReaderXWebFixtureSession(), transport: followTransport, bearer: "fixture")
+        let followStore = ReaderStore(source: followSource, account: "sample")
+        await followStore.browse(followingSection, initial: true)
+        precondition(followStore.sections[followingSection]?.accounts.map(\.handle) == ["alice"])
+        precondition(followStore.sections[followingSection]?.next == "1798000001|9001")
+        await followStore.browse(followingSection, more: true)
+        precondition(followStore.sections[followingSection]?.accounts.map(\.handle) == ["alice", "bob"])
+        precondition(followStore.sections[followingSection]?.next == nil)
+        precondition(followStore.sections[followingSection]?.failure == nil)
+        await followStore.browse(followingSection, more: true)
+        await followStore.browse(followersSection, initial: true)
+        precondition(followStore.sections[followersSection]?.accounts.map(\.handle) == ["carol"])
+        precondition(followStore.sections[followersSection]?.next == nil)
+        await followStore.browse(followersSection, more: true)
+        let followRequests = await followTransport.requests()
+        precondition(followRequests.count == 3)
+    }
+
     private static func nxDiagnosticsPersistsAcrossLaunchesWhenEnabled() {
         let suiteName = "org.nx.test.diag.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -1486,6 +1681,678 @@ enum ReaderXWebTests {
 
         log2.persistAcrossLaunches = false
         precondition(!FileManager.default.fileExists(atPath: fileURL.path))
+    }
+
+    private static func requestPolicyPacingAndConcurrencyCap() async throws {
+        let okTimeline = #"""
+        {"data":{"home":{"home_timeline_urt":{"instructions":[
+          {"type":"TimelineAddEntries","entries":[
+            {"entryId":"tweet-1","content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{
+              "rest_id":"1","core":{"user_results":{"result":{"legacy":{"name":"A","screen_name":"a"}}}},
+              "legacy":{"full_text":"ok","created_at":"Wed Oct 10 20:19:24 +0000 2018"}
+            }}}}}
+          ]}
+        ]}}}}
+        """#
+
+        final class ClockBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var current: Date
+            var sleeps: [TimeInterval] = []
+            init(_ start: Date) { self.current = start }
+            func now() -> Date { lock.withLock { current } }
+            func advance(_ seconds: TimeInterval) { lock.withLock { current = current.addingTimeInterval(seconds) } }
+            func recordSleep(_ seconds: TimeInterval) {
+                lock.withLock {
+                    sleeps.append(seconds)
+                    current = current.addingTimeInterval(seconds)
+                }
+            }
+            func recordedSleeps() -> [TimeInterval] { lock.withLock { sleeps } }
+        }
+
+        let clock = ClockBox(Date(timeIntervalSince1970: 1_700_000_000))
+        let transport = ReaderXWebFixtureTransport(["HomeTimeline": (200, okTimeline)])
+        let source = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: transport,
+            queryIDs: ["HomeTimeline": "1234567890123456"],
+            bearer: "fixture-bearer",
+            policy: .live,
+            now: { clock.now() },
+            sleep: { seconds in clock.recordSleep(seconds) }
+        )
+
+        // First 2 requests use burst capacity (0 sleep); 3rd and 4th are paced by refillInterval.
+        for _ in 0..<4 {
+            _ = try await source.recommended(account: "A", request: .initial)
+        }
+        let sleeps = clock.recordedSleeps()
+        precondition(sleeps.count == 2)
+        precondition(sleeps.allSatisfy { abs($0 - ReaderXWebRequestPolicy.live.refillInterval) < 0.01 })
+
+        // Verify concurrency cap: 5 simultaneous requests never exceed maxConcurrentRequests = 2.
+        actor ConcurrencyProbeTransport: ReaderXWebTransport {
+            var active = 0
+            var maxObserved = 0
+            let body: String
+            init(body: String) { self.body = body }
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                active += 1
+                if active > maxObserved { maxObserved = active }
+                try await Task.sleep(for: .milliseconds(25))
+                active -= 1
+                let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(body.utf8), http)
+            }
+            func peak() -> Int { maxObserved }
+        }
+        let probe = ConcurrencyProbeTransport(body: okTimeline)
+        let concurrentSource = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: probe,
+            queryIDs: ["HomeTimeline": "1234567890123456"],
+            bearer: "fixture-bearer",
+            policy: .testing
+        )
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<5 {
+                group.addTask {
+                    _ = try await concurrentSource.recommended(account: "A", request: .initial)
+                }
+            }
+            try await group.waitForAll()
+        }
+        let peak = await probe.peak()
+        precondition(peak <= 2 && peak >= 1)
+    }
+
+    private static func rateLimitHeadersDistinguishBurst429FromWindowExhaustion() async throws {
+        let okTimeline = #"""
+        {"data":{"home":{"home_timeline_urt":{"instructions":[
+          {"type":"TimelineAddEntries","entries":[
+            {"entryId":"tweet-1","content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{
+              "rest_id":"1","core":{"user_results":{"result":{"legacy":{"name":"A","screen_name":"a"}}}},
+              "legacy":{"full_text":"ok","created_at":"Wed Oct 10 20:19:24 +0000 2018"}
+            }}}}}
+          ]}
+        ]}}}}
+        """#
+
+        final class ClockBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var current: Date
+            var sleeps: [TimeInterval] = []
+            init(_ start: Date) { self.current = start }
+            func now() -> Date { lock.withLock { current } }
+            func advance(_ seconds: TimeInterval) { lock.withLock { current = current.addingTimeInterval(seconds) } }
+            func recordSleep(_ seconds: TimeInterval) { lock.withLock { sleeps.append(seconds) } }
+            func recordedSleeps() -> [TimeInterval] { lock.withLock { sleeps } }
+        }
+
+        actor HeaderQueueTransport: ReaderXWebTransport {
+            var queue: [(Int, String, [String: String])]
+            var calls = 0
+            init(_ queue: [(Int, String, [String: String])]) { self.queue = queue }
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                calls += 1
+                let item = queue.isEmpty ? (200, "{}", [:]) : queue.removeFirst()
+                let http = HTTPURLResponse(url: request.url!, statusCode: item.0, httpVersion: nil, headerFields: item.2)!
+                return (Data(item.1.utf8), http)
+            }
+            func callCount() -> Int { calls }
+        }
+
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = ClockBox(start)
+        let resetFar = String(Int(start.timeIntervalSince1970 + 800))
+        let resetNear = String(Int(start.timeIntervalSince1970 + 600))
+        let transport = HeaderQueueTransport([
+            // 1. Burst 429 with remaining > 0 and far reset -> short 15s backoff, NOT 800s!
+            (429, "", ["x-rate-limit-remaining": "42", "x-rate-limit-reset": resetFar]),
+            // 2. Success after 16s with low remaining quota (remaining == 3) -> shouldDeferBackgroundRequest == true
+            (200, okTimeline, ["x-rate-limit-limit": "50", "x-rate-limit-remaining": "3", "x-rate-limit-reset": resetFar]),
+            // 3. Another interactive call while low quota -> incurs lowQuotaDelay, returns HTTP 200 code 88
+            (200, #"{"errors":[{"code":88,"message":"Rate limit exceeded"}]}"#,
+             ["x-rate-limit-remaining": "0", "x-rate-limit-reset": resetNear]),
+            // 4. Success after reset window passes
+            (200, okTimeline, ["x-rate-limit-limit": "50", "x-rate-limit-remaining": "49"])
+        ])
+
+        var policy = ReaderXWebRequestPolicy.testing
+        policy.lowQuotaDelay = 0.75
+        policy.lowRemainingThreshold = 5
+        let source = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: transport,
+            queryIDs: ["HomeTimeline": "1234567890123456"],
+            bearer: "fixture-bearer",
+            policy: policy,
+            now: { clock.now() },
+            sleep: { s in clock.recordSleep(s) }
+        )
+
+        // Step 1: Burst 429 with remaining=42 sets short 15s cooldown (not 800s).
+        do {
+            _ = try await source.recommended(account: "A", request: .initial)
+            preconditionFailure("expected limited")
+        } catch ReaderFailure.limited {}
+        let blockedAfterBurst = await source.rateLimitBlockedUntil(for: "HomeTimeline")
+        precondition(blockedAfterBurst != nil)
+        precondition(blockedAfterBurst!.timeIntervalSince(start) == 15)
+        let deferredAfterBurst = await source.shouldDeferBackgroundRequest(for: .recommended)
+        precondition(deferredAfterBurst)
+
+        // Immediate retry during 15s window short-circuits locally without hitting transport.
+        do {
+            _ = try await source.recommended(account: "A", request: .initial)
+            preconditionFailure("expected local cooldown")
+        } catch ReaderFailure.limited {}
+        let callsAfterBurstRetry = await transport.callCount()
+        precondition(callsAfterBurstRetry == 1)
+
+        // Step 2: Advance 16s -> burst cooldown expired -> succeeds with remaining=3.
+        clock.advance(16)
+        _ = try await source.recommended(account: "A", request: .initial)
+        let callsAfterStep2 = await transport.callCount()
+        precondition(callsAfterStep2 == 2)
+        // Low remaining (3 <= 5) defers background polling even on HTTP 200!
+        let deferredLowQuota = await source.shouldDeferBackgroundRequest(for: .recommended)
+        precondition(deferredLowQuota)
+
+        // Step 3: Next interactive call incurs lowQuotaDelay and hits HTTP 200 body error code 88 with remaining=0.
+        do {
+            _ = try await source.recommended(account: "A", request: .initial)
+            preconditionFailure("expected code 88 limited")
+        } catch ReaderFailure.limited {}
+        precondition(clock.recordedSleeps().contains(where: { abs($0 - 0.75) < 0.01 }))
+        // Confirmed remaining=0 locks until resetNear (~584s from start+16).
+        let blockedAfterExhaust = await source.rateLimitBlockedUntil(for: "HomeTimeline")
+        precondition(blockedAfterExhaust != nil)
+        precondition(blockedAfterExhaust!.timeIntervalSince(clock.now()) > 500)
+        // Retry during exhaustion short-circuits locally.
+        do {
+            _ = try await source.recommended(account: "A", request: .initial)
+            preconditionFailure("expected hard cooldown")
+        } catch ReaderFailure.limited {}
+        let callsAfterHardRetry = await transport.callCount()
+        precondition(callsAfterHardRetry == 3)
+
+        // Step 4: Advance past resetNear -> succeeds and clears deferral!
+        clock.advance(600)
+        _ = try await source.recommended(account: "A", request: .initial)
+        let callsAfterStep4 = await transport.callCount()
+        let deferredAfterReset = await source.shouldDeferBackgroundRequest(for: .recommended)
+        precondition(callsAfterStep4 == 4)
+        precondition(!deferredAfterReset)
+
+        // Step 5: Explicit Retry-After header takes precedence.
+        let retryTransport = HeaderQueueTransport([
+            (429, "", ["Retry-After": "45", "x-rate-limit-remaining": "0", "x-rate-limit-reset": resetFar])
+        ])
+        let retrySource = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: retryTransport,
+            queryIDs: ["HomeTimeline": "1234567890123456"],
+            bearer: "fixture-bearer",
+            policy: .testing,
+            now: { clock.now() }
+        )
+        do {
+            _ = try await retrySource.recommended(account: "A", request: .initial)
+            preconditionFailure("expected retry-after limited")
+        } catch ReaderFailure.limited {}
+        let retryUntil = await retrySource.rateLimitBlockedUntil(for: "HomeTimeline")
+        precondition(retryUntil != nil && abs(retryUntil!.timeIntervalSince(clock.now()) - 45) < 0.5)
+    }
+
+    private static func restEndpointsAndGuideHonorRateLimitsWithoutCascading() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        // guide.json returning 429 must throw .limited immediately and NEVER cascade to ExplorePage.
+        let guideTransport = ReaderXWebFixtureTransport([
+            "guide.json": (429, ""),
+            "ExplorePage": (200, "{}")
+        ])
+        let guideSource = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: guideTransport,
+            bearer: "fixture-bearer",
+            policy: .testing,
+            now: { now }
+        )
+        do {
+            _ = try await guideSource.browse(.explore, cursor: nil)
+            preconditionFailure("expected guide 429 limited")
+        } catch ReaderFailure.limited {}
+        let guideReqs = await guideTransport.requests()
+        precondition(guideReqs.count == 1 && guideReqs[0].url?.lastPathComponent == "guide.json")
+        let guideCooling = await guideSource.isCoolingDown(for: .explore)
+        precondition(guideCooling)
+
+        // Immediate repeat call short-circuits without hitting transport again.
+        do {
+            _ = try await guideSource.browse(.explore, cursor: nil)
+            preconditionFailure("expected cached guide cooldown")
+        } catch ReaderFailure.limited {}
+        let guideReqsAfter = await guideTransport.requests()
+        precondition(guideReqsAfter.count == 1)
+
+        // notifications/all.json 429 also records cooldown and short-circuits repeat calls.
+        let notifTransport = ReaderXWebFixtureTransport(["all.json": (429, "")])
+        let notifSource = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: notifTransport,
+            bearer: "fixture-bearer",
+            policy: .testing,
+            now: { now }
+        )
+        do {
+            _ = try await notifSource.browse(.notifications, cursor: nil)
+            preconditionFailure("expected notifications 429")
+        } catch ReaderFailure.limited {}
+        let notifCooling = await notifSource.isCoolingDown(for: .notifications)
+        precondition(notifCooling)
+        do {
+            _ = try await notifSource.browse(.notifications, cursor: nil)
+            preconditionFailure("expected notifications cooldown")
+        } catch ReaderFailure.limited {}
+        let notifReqs = await notifTransport.requests()
+        precondition(notifReqs.count == 1)
+    }
+
+    private static func bootstrapAndTransactionBackoffPreventsHomeStorms() async throws {
+        final class ClockBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var current: Date
+            init(_ start: Date) { self.current = start }
+            func now() -> Date { lock.withLock { current } }
+            func advance(_ seconds: TimeInterval) { lock.withLock { current = current.addingTimeInterval(seconds) } }
+        }
+
+        let clock = ClockBox(Date(timeIntervalSince1970: 1_700_000_000))
+        // 1. Repeated 404 on optional operation triggers at most ONE /home refresh within cooldown,
+        //    then caches unsupported operation so subsequent calls skip /home and 404 entirely.
+        let transport = ReaderXWebFixtureTransport([
+            "BookmarkSearchTimeline": (404, ""),
+            "home": (500, "")
+        ])
+        let source = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: transport,
+            bearer: "fixture-bearer",
+            policy: .testing,
+            now: { clock.now() }
+        )
+        for _ in 0..<3 {
+            do {
+                _ = try await source.browse(.bookmarkSearch("swift"), cursor: nil)
+                preconditionFailure("expected 404 unavailable")
+            } catch ReaderFailure.unavailable {}
+        }
+        let reqs = await transport.requests()
+        precondition(reqs.filter { $0.url?.lastPathComponent == "home" }.count == 1)
+        // First call did 404 -> /home -> 404; calls 2 & 3 hit unsupportedOperations cache (0 requests!).
+        precondition(reqs.filter { $0.url?.lastPathComponent == "BookmarkSearchTimeline" }.count == 2)
+
+        // 2. ReaderXWebTransactionIDProvider backs off after /home 429 instead of hammering /home on every API call.
+        let txTransport = ReaderXWebFixtureTransport(["home": (429, "")])
+        let txProvider = ReaderXWebTransactionIDProvider(
+            sessions: ReaderXWebFixtureSession(),
+            transport: txTransport,
+            now: { clock.now() },
+            failureBaseCooldown: 30,
+            failureMaxCooldown: 300
+        )
+        for _ in 0..<5 {
+            let id = await txProvider.transactionID(method: "GET", path: "/graphql/x/HomeTimeline")
+            precondition(id == nil)
+        }
+        let txCount1 = (await txTransport.requests()).count
+        precondition(txCount1 == 1)
+        // After 31s backoff expires, next attempt tries once more (then backs off 60s).
+        clock.advance(31)
+        _ = await txProvider.transactionID(method: "GET", path: "/graphql/x/HomeTimeline")
+        let txCount2 = (await txTransport.requests()).count
+        precondition(txCount2 == 2)
+        clock.advance(45) // still within 60s second backoff
+        _ = await txProvider.transactionID(method: "GET", path: "/graphql/x/HomeTimeline")
+        let txCount3 = (await txTransport.requests()).count
+        precondition(txCount3 == 2)
+        // invalidate() resets backoff immediately.
+        await txProvider.invalidate()
+        _ = await txProvider.transactionID(method: "GET", path: "/graphql/x/HomeTimeline")
+        let txCount4 = (await txTransport.requests()).count
+        precondition(txCount4 == 3)
+    }
+
+    private static func concurrentProfileLookupsCoalesceIntoSingleRequest() async throws {
+        let userResp = #"{"data":{"user":{"result":{"rest_id":"77","legacy":{"name":"Alice","screen_name":"alice"}}}}}"#
+        let emptyTimeline = #"{"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[]}}}}}}"#
+        actor DelayedProfileTransport: ReaderXWebTransport {
+            var recorded = [URLRequest]()
+            let responses: [String: String]
+            init(_ responses: [String: String]) { self.responses = responses }
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                recorded.append(request)
+                let key = request.url?.lastPathComponent ?? ""
+                if key == "UserByScreenName" {
+                    try await Task.sleep(for: .milliseconds(30))
+                }
+                let body = responses[key] ?? "{}"
+                let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(body.utf8), http)
+            }
+            func requests() -> [URLRequest] { recorded }
+        }
+        let transport = DelayedProfileTransport([
+            "UserByScreenName": userResp,
+            "UserTweets": emptyTimeline,
+            "UserRepliesTimeline": emptyTimeline,
+            "UserMedia": emptyTimeline
+        ])
+        let source = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: transport,
+            bearer: "fixture-bearer",
+            policy: .testing
+        )
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for tab in [ReaderProfileTab.posts, .replies, .media] {
+                group.addTask {
+                    _ = try await source.browse(.profile("alice", tab: tab), cursor: nil)
+                }
+            }
+            try await group.waitForAll()
+        }
+        let reqs = await transport.requests()
+        precondition(reqs.filter { $0.url?.lastPathComponent == "UserByScreenName" }.count == 1)
+    }
+
+    private static func xWebTransactionDiscoveryAndHostScoping() async throws {
+        // Host scoping matches X's x-web rules (attach on api.x.com, omit on caps.x.com & upload.x.com).
+        precondition(ReaderXWebTransactionParser.shouldAttachTransactionID(to: URL(string: "https://api.x.com/graphql/abc/FavoriteTweet")!))
+        precondition(ReaderXWebTransactionParser.shouldAttachTransactionID(to: URL(string: "https://x.com/i/api/graphql/abc/FavoriteTweet")!))
+        precondition(!ReaderXWebTransactionParser.shouldAttachTransactionID(to: URL(string: "https://caps.x.com/v2/capi/passthrough/1")!))
+        precondition(!ReaderXWebTransactionParser.shouldAttachTransactionID(to: URL(string: "https://upload.x.com/i/media/upload.json")!))
+
+        // scriptURLs filters i18n/animation bundles and resolves relative ./ imports inside /assets/.
+        let startupURL = URL(string: "https://abs.twimg.com/x-web/x-web/assets/startup-dynamic-123.js")!
+        let startupJS = #"""
+        import{a}from"./startup-core-456.js";
+        import("./messages-logged-in-ar-999.js");
+        import("./heart-flip-right-single-888.js");
+        function nc(){return eve??=W(()=>import(`./ca6455a4269de.js`).then(e=>e.default()),__vite__mapDeps([0]))}
+        function $0e(e){return async function(t,n){if(t.headers.has(`x-client-transaction-id`))return n(t)}}
+        """#
+        let parsedScripts = ReaderXWebRegistryParser.scriptURLs(in: startupJS, relativeTo: startupURL)
+        precondition(parsedScripts.contains(URL(string: "https://abs.twimg.com/x-web/x-web/assets/startup-core-456.js")!))
+        precondition(!parsedScripts.contains { $0.lastPathComponent.hasPrefix("messages-") })
+        precondition(!parsedScripts.contains { $0.lastPathComponent.hasPrefix("heart-flip-") })
+        let txURL = try require(
+            ReaderXWebTransactionParser.xWebTransactionScriptURL(in: startupJS, relativeTo: startupURL),
+            "x-web tx url"
+        )
+        precondition(txURL.absoluteString == "https://abs.twimg.com/x-web/x-web/assets/ca6455a4269de.js")
+
+        // End-to-end x-web bootstrap discovers dynamic transaction indices AND write mutation queryIDs.
+        let keyBytes = Array(UInt8(0)..<UInt8(48))
+        let rows = (0..<16).map { row in
+            (0..<11).map { column in String(10 + row + column * 10) }.joined(separator: " ")
+        }
+        let path = "M 10,30 C " + rows.joined(separator: " C ")
+        let encodedKey = Data(keyBytes).base64EncodedString()
+        let frames = (0..<4).map { index in
+            #"<svg id="loading-x-anim-\#(index)"><g><path d="M 0 0"/><path d="\#(path)"/></g></svg>"#
+        }.joined()
+        let token = "AAAAAAAAAAAAAAAAAAAA" + String(repeating: "C", count: 44)
+        let homeHTML = """
+        <meta name="twitter-site-verification" content="\(encodedKey)">
+        \(frames)
+        <script src="https://abs.twimg.com/x-web/x-web/entry-client-logged-in-aaa.js"></script>
+        """
+        let entryJS = #"""
+        const i18n = ["assets/messages-logged-in-zh-1.js", "assets/messages-logged-in-ja-2.js", "assets/heart-flip-1.js"];
+        import "./assets/startup-dynamic-123.js";
+        """#
+        let coreJS = """
+        const b = "Bearer \(token)";
+        const q1 = {queryId:"QID_FAV_FRESH_123456",operationName:"FavoriteTweet"};
+        const q2 = {queryId:"QID_UNFAV_FRESH_1234",operationName:"UnfavoriteTweet"};
+        const q3 = {queryId:"QID_RT_FRESH_1234567",operationName:"CreateRetweet"};
+        const q4 = {queryId:"QID_UNRT_FRESH_12345",operationName:"DeleteRetweet"};
+        const q5 = {queryId:"QID_BM_FRESH_1234567",operationName:"CreateBookmark"};
+        const q6 = {queryId:"QID_UNBM_FRESH_12345",operationName:"DeleteBookmark"};
+        const q7 = {queryId:"QID_CREATE_FRESH_123",operationName:"CreateTweet"};
+        const q8 = {queryId:"QID_DELETE_FRESH_123",operationName:"DeleteTweet"};
+        """
+        let txJS = #"var[ce,X]=[f(e[11],16),g(h(f(e[9],16),f(e[21],16)),f(e[27],16))];"#
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nx-xweb-tx-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cacheURL = dir.appendingPathComponent("bootstrap.json")
+
+        // Verify legacy v1 cache file is ignored so stale broken transaction keys auto-refresh.
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data(#"{"version":1,"registry":{"queryIDs":{"FavoriteTweet":"STALE_V1_QID_12345"},"bearer":"old","extraFeatures":{},"extraVariables":{}}}"#.utf8)
+            .write(to: cacheURL)
+        let cache = ReaderXWebBootstrapCache(url: cacheURL)
+        precondition(cache.loadRegistry() == nil)
+
+        let transport = ReaderXWebFixtureTransport([
+            "home": (200, homeHTML),
+            "entry-client-logged-in-aaa.js": (200, entryJS),
+            "startup-dynamic-123.js": (200, startupJS),
+            "startup-core-456.js": (200, coreJS),
+            "ca6455a4269de.js": (200, txJS),
+            "FavoriteTweet": (200, #"{"data":{"favorite_tweet":"Done"}}"#)
+        ])
+        let txProvider = ReaderXWebTransactionIDProvider(
+            sessions: ReaderXWebFixtureSession(),
+            transport: transport,
+            storage: cache
+        )
+        let source = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: transport,
+            transactionID: { method, path in await txProvider.transactionID(method: method, path: path) },
+            storage: cache,
+            onTransactionSnapshot: { snapshot in await txProvider.seed(snapshot) },
+            onInvalidateTransaction: { await txProvider.invalidate() },
+            policy: .testing
+        )
+        _ = try await source.submitSessionMutation(.like("123456", true))
+        precondition(cache.loadTransactionSnapshot()?.keyByteIndices == [11, 9, 21, 27])
+        precondition(cache.loadRegistry()?.queryIDs["FavoriteTweet"] == "QID_FAV_FRESH_123456")
+        let reqs = await transport.requests()
+        let favReq = try require(reqs.last, "fav request")
+        precondition(favReq.url?.path == "/graphql/QID_FAV_FRESH_123456/FavoriteTweet")
+        precondition(favReq.value(forHTTPHeaderField: "x-client-transaction-id")?.isEmpty == false)
+        precondition(!reqs.contains { $0.url?.lastPathComponent.hasPrefix("messages-") == true })
+
+        // Independent ReaderXWebTransactionIDProvider refresh also discovers x-web indices.
+        let standaloneTx = ReaderXWebTransactionIDProvider(
+            sessions: ReaderXWebFixtureSession(),
+            transport: transport
+        )
+        let generated = await standaloneTx.transactionID(method: "POST", path: "/graphql/QID_FAV_FRESH_123456/FavoriteTweet")
+        precondition(generated?.isEmpty == false)
+    }
+
+    private static func mutationErrorsAndIdempotentResponsesMapCleanly() async throws {
+        // 1. Idempotent code 139 (already favorited) and 327 (already retweeted) with empty `"data":{}` succeed.
+        let idemTransport = ReaderXWebFixtureTransport([
+            "FavoriteTweet": (200, #"{"errors":[{"code":139,"message":"You have already favorited this status."}],"data":{}}"#),
+            "CreateRetweet": (200, #"{"errors":[{"code":327,"message":"You have already retweeted this Tweet."}],"data":{}}"#),
+            "DeleteBookmark": (200, #"{"data":{}}"#)
+        ])
+        let idemSource = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: idemTransport,
+            bearer: "fixture-bearer",
+            policy: .testing
+        )
+        _ = try await idemSource.submitSessionMutation(.like("101", true))
+        _ = try await idemSource.submitSessionMutation(.repost("101", true))
+        _ = try await idemSource.submitSessionMutation(.bookmark("101", false))
+
+        // 2. GraphQL error codes with `"data":{}` are classified specifically (never dumped into .unknown!).
+        let errorCases: [(Int, String, ReaderWriteError)] = [
+            (200, #"{"errors":[{"code":326,"message":"Account locked"}],"data":{}}"#, .authorization),
+            (200, #"{"errors":[{"code":88,"message":"Rate limit exceeded"}],"data":{}}"#, .limited),
+            (200, #"{"errors":[{"code":226,"message":"This request looks like it might be automated"}],"data":{}}"#, .antiAutomation),
+            (200, #"{"errors":[{"code":187,"message":"Status is a duplicate."}],"data":{}}"#, .duplicate),
+            (200, #"{"errors":[{"code":186,"message":"Tweet needs to be a bit shorter."}],"data":{}}"#, .tooLong),
+            (200, #"{"errors":[{"code":433,"message":"The original Tweet author restricted who can reply to this Tweet."}],"data":{}}"#, .replyRestricted),
+            (200, #"{"errors":[{"code":385,"message":"You attempted to reply to a Tweet that is deleted or not visible to you."}],"data":{}}"#, .unavailableTarget),
+            (400, #"{"errors":[{"message":"Bad request"}]}"#, .rejected),
+            (503, "", .unknown)
+        ]
+        for (status, body, expected) in errorCases {
+            let t = ReaderXWebFixtureTransport(["CreateTweet": (status, body)])
+            let s = ReaderXWebSource(
+                sessions: ReaderXWebFixtureSession(),
+                transport: t,
+                bearer: "fixture-bearer",
+                policy: .testing
+            )
+            do {
+                _ = try await s.submitSessionMutation(.publish(text: "测试内容", replyTo: nil))
+                preconditionFailure("Expected \(expected) for status \(status) body \(body)")
+            } catch let err as ReaderWriteError {
+                precondition(err == expected, "Got \(err), expected \(expected) for \(body)")
+            }
+        }
+
+        // 3. CreateTweet unwraps TweetWithVisibilityResults AND supports two-stage schema healing (features + var).
+        actor CreateHealTransport: ReaderXWebTransport {
+            var responses: [(Int, String)]
+            var recorded = [URLRequest]()
+            init(_ responses: [(Int, String)]) { self.responses = responses }
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                recorded.append(request)
+                let (status, body) = responses.isEmpty ? (500, "") : responses.removeFirst()
+                let http = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+                return (Data(body.utf8), http)
+            }
+            func requests() -> [URLRequest] { recorded }
+        }
+        let healTransport = CreateHealTransport([
+            (400, #"{"errors":[{"message":"The following features cannot be null: new_create_feature_x"}]}"#),
+            (422, #"{"errors":[{"message":"Variable \"$__relay_internal__pv__create_flag_y\" of required type \"Boolean!\" was not provided."}]}"#),
+            (200, #"{"data":{"create_tweet":{"tweet_results":{"result":{"__typename":"TweetWithVisibilityResults","tweet":{"rest_id":"987654321"}}}}}}"#)
+        ])
+        let healSource = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: healTransport,
+            bearer: "fixture-bearer",
+            policy: .testing
+        )
+        let createdID = try await healSource.submitSessionMutation(.publish(text: "新帖", replyTo: nil))
+        precondition(createdID == "987654321")
+        let healReqs = await healTransport.requests()
+        precondition(healReqs.count == 3)
+        let lastBody = try require(healReqs.last?.httpBody, "post body")
+        let lastJSON = try require(try JSONSerialization.jsonObject(with: lastBody) as? [String: Any], "json")
+        let lastFeatures = lastJSON["features"] as? [String: Any]
+        let lastVars = lastJSON["variables"] as? [String: Any]
+        precondition(lastFeatures?["new_create_feature_x"] as? Bool == false)
+        precondition(lastVars?["__relay_internal__pv__create_flag_y"] as? Bool == false)
+    }
+
+    private static func csrfRotationOn403Code353RetriesAndPersists() async throws {
+        actor CSRFSession: ReaderXWebSessionProviding {
+            var updatedTokens = [String]()
+            func session() async -> ReaderXWebSession? {
+                ReaderXWebSession(cookieHeader: "auth_token=fixture-auth; ct0=stale-csrf", csrfToken: "stale-csrf", userID: "1")
+            }
+            func updateCSRFToken(_ token: String) async {
+                updatedTokens.append(token)
+            }
+            func tokens() -> [String] { updatedTokens }
+        }
+        actor CSRFRotatingTransport: ReaderXWebTransport {
+            var recorded = [URLRequest]()
+            var calls = 0
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                recorded.append(request)
+                calls += 1
+                if calls == 1 {
+                    let headers = ["Set-Cookie": "ct0=rotated-csrf-999; Path=/; Domain=.x.com; Secure"]
+                    let http = HTTPURLResponse(url: request.url!, statusCode: 403, httpVersion: nil, headerFields: headers)!
+                    let body = #"{"errors":[{"code":353,"message":"This request requires a matching csrf cookie and header."}]}"#
+                    return (Data(body.utf8), http)
+                }
+                let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"data":{"favorite_tweet":"Done"}}"#.utf8), http)
+            }
+            func requests() -> [URLRequest] { recorded }
+        }
+
+        let sessionProvider = CSRFSession()
+        let transport = CSRFRotatingTransport()
+        let source = ReaderXWebSource(
+            sessions: sessionProvider,
+            transport: transport,
+            bearer: "fixture-bearer",
+            policy: .testing
+        )
+        _ = try await source.submitSessionMutation(.like("555", true))
+        let reqs = await transport.requests()
+        precondition(reqs.count == 2)
+        precondition(reqs[0].value(forHTTPHeaderField: "x-csrf-token") == "stale-csrf")
+        precondition(reqs[1].value(forHTTPHeaderField: "x-csrf-token") == "rotated-csrf-999")
+        precondition(reqs[1].value(forHTTPHeaderField: "Cookie")?.contains("ct0=rotated-csrf-999") == true)
+        let persisted = await sessionProvider.tokens()
+        precondition(persisted == ["rotated-csrf-999"])
+    }
+
+    private static func pollCardPrefersCardURIAndOmitsTransactionHeaderOnCaps() async throws {
+        let json = #"""
+        {"data":{"home":{"home_timeline_urt":{"instructions":[
+          {"type":"TimelineAddEntries","entries":[
+            {"entryId":"tweet-700","content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{
+              "rest_id":"700","core":{"user_results":{"result":{"legacy":{"name":"Voter","screen_name":"voter"}}}},
+              "legacy":{"full_text":"Pick one","created_at":"Wed Oct 10 20:19:24 +0000 2018"},
+              "card":{
+                "rest_id":"card://987654321",
+                "url":"https://t.co/pollshort",
+                "legacy":{
+                  "name":"poll2choice_text_only",
+                  "url":"https://t.co/pollshort",
+                  "binding_values":[
+                    {"key":"choice1_label","value":{"string_value":"A"}},
+                    {"key":"choice1_count","value":{"string_value":"10"}},
+                    {"key":"choice2_label","value":{"string_value":"B"}},
+                    {"key":"choice2_count","value":{"string_value":"5"}},
+                    {"key":"counts_are_final","value":{"boolean_value":false}}
+                  ]
+                }
+              }
+            }}}}}
+          ]}
+        ]}}}}
+        """#
+        let obj = try require(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any], "root")
+        let page = try ReaderXWebParsing.homePage(from: obj)
+        let poll = try require(page.posts.first?.poll, "poll")
+        precondition(poll.cardURI == "card://987654321")
+        precondition(poll.cardName == "poll2choice_text_only")
+
+        let capsTransport = ReaderXWebFixtureTransport(["1": (200, #"{"card":{}}"#)])
+        let source = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: capsTransport,
+            bearer: "fixture-bearer",
+            transactionID: { _, _ in "should-not-attach-to-caps" },
+            policy: .testing
+        )
+        _ = try await source.submitSessionMutation(
+            .votePoll(tweetID: "700", cardURI: poll.cardURI!, cardName: poll.cardName!, choice: 1)
+        )
+        let capsReqs = await capsTransport.requests()
+        let voteReq = try require(capsReqs.first, "vote req")
+        precondition(voteReq.url?.host == "caps.x.com")
+        precondition(voteReq.value(forHTTPHeaderField: "x-client-transaction-id") == nil)
     }
 
     private static func require<T>(_ value: T?, _ name: String) throws -> T {

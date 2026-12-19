@@ -86,6 +86,7 @@ enum ReaderRegressionTests {
         await nativeTranslationLifecycle()
         await mediaSaveHelpersAndIsolation()
         await contentFilterAndNativeURLRouting()
+        try await requestPolicyStoreBackoffAndFreshness()
         try await ReaderResponseTests.run()
         try await ReaderXWebTests.run()
         try await ReaderWriteTests.run()
@@ -975,8 +976,11 @@ enum ReaderRegressionTests {
     private final class MockTranslator: ReaderTranslator, @unchecked Sendable {
         enum Mode { case immediate, gated, failRateLimit }
         var mode: Mode = .gated
+        var coolingDown = false
         var calls = 0
         var waiting: CheckedContinuation<ReaderTranslationResult, Error>?
+
+        @MainActor var isCoolingDown: Bool { coolingDown }
 
         @MainActor
         func translate(text: String) async throws -> ReaderTranslationResult {
@@ -1060,6 +1064,23 @@ enum ReaderRegressionTests {
         translator.complete("迟到的译文")
         await Task.yield()
         precondition(store.translations.isEmpty && store.hiddenTranslations.isEmpty)
+
+        // Auto-translate skips while provider is cooling down without consuming quota.
+        store.autoTranslateConfig = ReaderAutoTranslateConfig(
+            enabled: true, targetLanguage: "简体中文", sourceLanguageFilter: "en", dailyQuota: 5
+        )
+        translator.mode = .immediate
+        translator.coolingDown = true
+        let callsBeforeCooldown = translator.calls
+        let post4 = ReaderPost(id: "t4", author: .init(name: "A", handle: "a"), publishedAt: Date(),
+                               text: "This is an English post for cooldown testing.", languageCode: "en")
+        store.autoTranslateIfNeeded(for: post4)
+        await Task.yield()
+        precondition(translator.calls == callsBeforeCooldown && store.translations["t4"] == nil)
+        translator.coolingDown = false
+        store.autoTranslateIfNeeded(for: post4)
+        while store.translations["t4"] == .loading { await Task.yield() }
+        precondition(translator.calls == callsBeforeCooldown + 1)
     }
 
     private static func mediaSaveHelpersAndIsolation() async {
@@ -1266,5 +1287,160 @@ enum ReaderRegressionTests {
         store.updateContentFilter(ReaderContentFilter(feedKind: .video))
         precondition(store.timeline.entries.count == rawCount) // Raw pagination entries untouched
         precondition(store.filteredEntries(in: .following).count < rawCount)
+    }
+
+    private static func requestPolicyStoreBackoffAndFreshness() async throws {
+        actor PolicyFeedSource: ReaderBrowseSource, ReaderViewer, ReaderRateLimitReporting {
+            var deferBackground = false
+            var failWithLimited = false
+            var failWithOffline = false
+            var timelineCalls = 0
+            var threadCalls = 0
+            var browseCalls = [ReaderSection: Int]()
+            private var seq = 10
+
+            func setDefer(_ flag: Bool) { deferBackground = flag }
+            func setFailLimited(_ flag: Bool) { failWithLimited = flag }
+            func setFailOffline(_ flag: Bool) { failWithOffline = flag }
+            func viewerID() async throws -> String { "42" }
+            func shouldDeferBackgroundRequest(for feed: ReaderFeed) async -> Bool { deferBackground }
+            func isCoolingDown(for section: ReaderSection) async -> Bool { deferBackground }
+            func invalidateProfileCache(handle: String?) async {}
+
+            private func makePost(_ id: String) -> ReaderPost {
+                ReaderPost(id: id, author: .init(name: "A", handle: "a"), publishedAt: Date(), text: "post \(id)")
+            }
+
+            func following(account: String, request: ReaderRequest) async throws -> ReaderPage {
+                timelineCalls += 1
+                if failWithOffline { throw ReaderFailure.offline }
+                if failWithLimited { throw ReaderFailure.limited }
+                switch request {
+                case .initial:
+                    return ReaderPage(entries: [.init(id: "10", postID: "10")], posts: [makePost("10")], next: "C1", top: "T1")
+                case .newer:
+                    seq += 1
+                    let id = String(seq)
+                    return ReaderPage(entries: [.init(id: id, postID: id)], posts: [makePost(id)], next: "C1", top: "T\(seq)")
+                case .older(let cursor):
+                    let id = "older-\(cursor)"
+                    return ReaderPage(entries: [.init(id: id, postID: id)], posts: [makePost(id)], next: nil)
+                }
+            }
+
+            func thread(account: String, postID: String) async throws -> ReaderThread {
+                threadCalls += 1
+                return ReaderThread(post: makePost(postID), checkedAt: Date())
+            }
+
+            func thread(account: String, postID: String, sort: ReaderReplySort) async throws -> ReaderThread {
+                threadCalls += 1
+                return ReaderThread(post: makePost(postID), checkedAt: Date())
+            }
+
+            func browse(_ section: ReaderSection, cursor: String?) async throws -> ReaderSectionPage {
+                browseCalls[section, default: 0] += 1
+                if failWithOffline { throw ReaderFailure.offline }
+                return ReaderSectionPage(posts: [makePost("1")])
+            }
+        }
+
+        // 1. liveConservative refresh intervals (180s visible, 360s periodic, skip periodic when unread > 0)
+        let source = PolicyFeedSource()
+        let store = ReaderStore(source: source, account: "x-web", refreshPolicy: .liveConservative)
+        store.choose(.following)
+        await store.start(.following)
+        let t0 = store.timeline.checkedAt!
+        let c1 = await source.timelineCalls
+        precondition(c1 == 1)
+
+        await store.checkTimeline(.following, on: .visible, now: t0.addingTimeInterval(179))
+        await store.checkTimeline(.following, on: .interval, now: t0.addingTimeInterval(359))
+        let c2 = await source.timelineCalls
+        precondition(c2 == 1)
+
+        await store.checkTimeline(.following, on: .visible, now: t0.addingTimeInterval(180))
+        let c3 = await source.timelineCalls
+        precondition(c3 == 2 && store.timeline.newCount == 1)
+
+        // Periodic poll skips while unread newCount > 0!
+        await store.checkTimeline(.following, on: .interval, now: t0.addingTimeInterval(1000))
+        let c4 = await source.timelineCalls
+        precondition(c4 == 2)
+        store.clearNewCount(.following)
+
+        // 2. Background automatic check hitting .limited must NOT splash error banner over loaded feed
+        await source.setFailLimited(true)
+        await store.checkTimeline(.following, on: .visible, now: t0.addingTimeInterval(2000))
+        let c5 = await source.timelineCalls
+        precondition(c5 == 3)
+        precondition(store.timeline.failure == nil && !store.timeline.entries.isEmpty)
+        // Automatic backoff prevents immediate subsequent automatic checks.
+        await store.checkTimeline(.following, on: .visible, now: t0.addingTimeInterval(2010))
+        let c6 = await source.timelineCalls
+        precondition(c6 == 3)
+
+        // 3. Low remaining quota (shouldDeferBackgroundRequest == true) defers automatic checks and resumeReading
+        await source.setFailLimited(false)
+        await source.setDefer(true)
+        await store.checkTimeline(.following, on: .visible, now: t0.addingTimeInterval(5000))
+        let c7 = await source.timelineCalls
+        precondition(c7 == 3)
+
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent("nx-resume-defer-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: path) }
+        let db = try ReaderDatabase(url: path)
+        try db.write(ReaderPosition(id: "missing-old", y: 5, page: 4, postID: "12345"), key: .position, account: "42", lane: .following)
+        let deferredResumeStore = ReaderStore(source: source, account: "x-web", database: db, refreshPolicy: .liveConservative)
+        deferredResumeStore.choose(.following)
+        let callsBeforeResume = await source.timelineCalls
+        await deferredResumeStore.start(.following)
+        // Only initial page was fetched; speculative older chase deferred and surfaced resumePostID pill.
+        let callsAfterResume = await source.timelineCalls
+        precondition(callsAfterResume == callsBeforeResume + 1)
+        precondition(deferredResumeStore.timeline.olderPageCount == 0 && deferredResumeStore.timeline.resumePostID == "12345")
+        await source.setDefer(false)
+
+        // 4. loadThread(freshWithin:) skips redundant fetches within window, reloads on sort change or explicit reload
+        await store.loadThread("10", freshWithin: 45)
+        let tc1 = await source.threadCalls
+        precondition(tc1 == 1)
+        await store.loadThread("10", freshWithin: 45)
+        let tc2 = await source.threadCalls
+        precondition(tc2 == 1)
+        await store.loadThread("10", sort: .recency, freshWithin: 45)
+        let tc3 = await source.threadCalls
+        precondition(tc3 == 2)
+        await store.loadThread("10")
+        let tc4 = await source.threadCalls
+        precondition(tc4 == 3)
+
+        // 5. handleNetworkRestored retries ONLY active lane, clears stale offline on inactive sections, and debounces flaps
+        let recoverySource = PolicyFeedSource()
+        let recoveryStore = ReaderStore(source: recoverySource, account: "x-web")
+        await recoverySource.setFailOffline(true)
+        recoveryStore.choose(.following)
+        await recoveryStore.start(.following)
+        await recoveryStore.start(.recommended)
+        await recoveryStore.browse(.bookmarks)
+        precondition(recoveryStore.timeline.failure == .offline)
+        precondition(recoveryStore.recommendedTimeline.failure == .offline)
+        precondition(recoveryStore.sections[.bookmarks]?.failure == .offline)
+
+        await recoverySource.setFailOffline(false)
+        let recoveryBase = Date(timeIntervalSince1970: 1_700_000_000)
+        let callsBeforeRecovery = await recoverySource.timelineCalls
+        await recoveryStore.handleNetworkRestored(now: recoveryBase)
+        // Active lane (.following) recovered; inactive .recommended and .bookmarks did NOT eagerly fire!
+        precondition(recoveryStore.timeline.failure == nil && recoveryStore.timeline.hasLoaded)
+        let callsAfterRecovery = await recoverySource.timelineCalls
+        let bookmarkCalls = await recoverySource.browseCalls[.bookmarks]
+        precondition(callsAfterRecovery == callsBeforeRecovery + 1)
+        precondition(bookmarkCalls == 1)
+        precondition(recoveryStore.sections[.bookmarks]?.failure == nil && recoveryStore.sections[.bookmarks]?.loaded == false)
+        // Immediate second flap within 5s is debounced.
+        await recoveryStore.handleNetworkRestored(now: recoveryBase.addingTimeInterval(2))
+        let callsAfterFlap = await recoverySource.timelineCalls
+        precondition(callsAfterFlap == callsBeforeRecovery + 1)
     }
 }

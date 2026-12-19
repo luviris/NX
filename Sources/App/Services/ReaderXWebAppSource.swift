@@ -28,6 +28,33 @@ actor ReaderXWebAppSessionProvider: ReaderXWebSessionProviding {
         return ReaderXWebSession(cookieHeader: header, csrfToken: ct0.value, userID: userID)
     }
 
+    func updateCSRFToken(_ token: String) async {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        await Self.storeCSRFCookie(trimmed, in: settings)
+    }
+
+    @MainActor
+    private static func storeCSRFCookie(_ token: String, in settings: AppSettingsStore) async {
+        let store = settings.activeWebsiteDataStore().httpCookieStore
+        let existing = await loadSessionCookies(from: settings)
+        let domain = existing?["ct0"]?.domain ?? ".x.com"
+        let expires = existing?["ct0"]?.expiresDate ?? Date().addingTimeInterval(365 * 24 * 3600)
+        guard let cookie = HTTPCookie(properties: [
+            .name: "ct0",
+            .value: token,
+            .domain: domain,
+            .path: "/",
+            .secure: "TRUE",
+            .expires: expires
+        ]) else { return }
+        await withCheckedContinuation { continuation in
+            store.setCookie(cookie) {
+                continuation.resume()
+            }
+        }
+    }
+
     @MainActor
     private static func loadSessionCookies(
         from settings: AppSettingsStore
@@ -150,6 +177,11 @@ final class ReaderAppTranslator: ReaderTranslator, @unchecked Sendable {
 
     init(settings: AppSettingsStore) {
         self.settings = settings
+    }
+
+    @MainActor
+    var isCoolingDown: Bool {
+        AITranslationService.isCoolingDown(settings.translation.provider)
     }
 
     @MainActor
@@ -355,38 +387,6 @@ final class ReaderAppMediaSaver: ReaderMediaSaver {
     }
 }
 
-/// Persists NativeReader OAuth 2.0 write grants securely in iOS Keychain scoped per X viewer ID.
-struct ReaderAppKeychainTokenStore: ReaderOAuthTokenStore {
-    private static func key(for user: String) -> String {
-        "nx.reader.oauth.v1.\(user)"
-    }
-
-    func load(user: String) -> ReaderStoredOAuthGrant? {
-        guard ReaderMutation.validID(user) else { return nil }
-        let raw = KeychainStore.load(forKey: Self.key(for: user))
-        guard !raw.isEmpty, let data = raw.data(using: .utf8) else { return nil }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard let grant = try? decoder.decode(ReaderStoredOAuthGrant.self, from: data),
-              grant.user == user, !grant.accessToken.isEmpty else { return nil }
-        return grant
-    }
-
-    func save(_ grant: ReaderStoredOAuthGrant) {
-        guard ReaderMutation.validID(grant.user) else { return }
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(grant),
-              let raw = String(data: data, encoding: .utf8) else { return }
-        _ = KeychainStore.save(raw, forKey: Self.key(for: grant.user))
-    }
-
-    func clear(user: String) {
-        guard ReaderMutation.validID(user) else { return }
-        _ = KeychainStore.save("", forKey: Self.key(for: user))
-    }
-}
-
 private struct ReaderTransfersSheetHost: View {
     @ObservedObject var settings: AppSettingsStore
     @State private var showDriveSettings = false
@@ -521,7 +521,6 @@ final class ReaderXWebLiveModel: ObservableObject {
     let source: ReaderXWebSource
     let translator: ReaderAppTranslator
     let mediaSaver: ReaderAppMediaSaver
-    let tokenStore: ReaderAppKeychainTokenStore = ReaderAppKeychainTokenStore()
     @Published private(set) var videoQuality: ReaderVideoQuality = .hlsUncapped
     @Published private(set) var playbackOptions = ReaderPlaybackOptions()
     @Published private(set) var contentFilter = ReaderContentFilter()
@@ -848,7 +847,6 @@ final class ReaderXWebLiveModel: ObservableObject {
     func signOutCurrentAccount() async {
         let viewerToWipe = (try? await source.viewerID()) ?? cachedViewerID
         if let viewer = viewerToWipe {
-            tokenStore.clear(user: viewer)
             try? ReaderDatabase.open().wipeAccount(viewer)
         }
         UserDefaults.standard.removeObject(forKey: Self.viewerIDDefaultsKey(for: settings.activeAccountID))
@@ -1088,9 +1086,7 @@ final class ReaderXWebLiveModel: ObservableObject {
             mutedHandles: mutedHandles,
             mutedUntil: reader.mutedUntil,
             bodyOnly: reader.bodyOnly,
-            language: reader.language,
-            markRead: reader.markRead,
-            hideRead: reader.hideRead
+            language: reader.language
         )
         if contentFilter != next {
             contentFilter = next

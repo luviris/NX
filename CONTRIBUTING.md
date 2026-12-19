@@ -22,6 +22,7 @@ xcodegen generate --spec project.yml
 git diff --check
 for script in Sources/Resources/Scripts/*.js Extensions/SafariExtension/Resources/*.js; do node --check "$script" || exit 1; done
 node Tests/nx_web.test.cjs
+python3 -B .github/scripts/public_privacy_audit.py --strict-public
 python3 -B -m unittest discover -s Tests -p 'test_*.py'
 bash Tests/run_core.sh
 ```

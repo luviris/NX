@@ -277,12 +277,14 @@ struct GoogleDriveConfig: Codable, Equatable {
 }
 
 enum AIAPIStyle: String, Codable {
+    case bingTranslate
     case googleTranslate
     case openAICompatible
     case anthropic
 }
 
 enum AIProvider: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
+    case bingTranslate
     case googleTranslate
     case googleCloudTranslation
     case openai
@@ -297,6 +299,7 @@ enum AIProvider: String, CaseIterable, Codable, Hashable, Identifiable, Sendable
 
     var displayName: String {
         switch self {
+        case .bingTranslate: return "微软必应翻译"
         case .googleTranslate: return "谷歌翻译"
         case .googleCloudTranslation: return "Google Cloud Translation"
         case .openai: return "OpenAI"
@@ -311,6 +314,7 @@ enum AIProvider: String, CaseIterable, Codable, Hashable, Identifiable, Sendable
 
     var defaultBaseURL: String {
         switch self {
+        case .bingTranslate: return "https://edge.microsoft.com/translate/translatetext"
         case .googleTranslate: return "https://translate.googleapis.com/translate_a/single"
         case .googleCloudTranslation: return "https://translation.googleapis.com/language/translate/v2"
         case .openai: return "https://api.openai.com/v1"
@@ -325,7 +329,7 @@ enum AIProvider: String, CaseIterable, Codable, Hashable, Identifiable, Sendable
 
     var defaultModel: String {
         switch self {
-        case .googleTranslate, .googleCloudTranslation: return ""
+        case .bingTranslate, .googleTranslate, .googleCloudTranslation: return ""
         case .openai: return "gpt-4o-mini"
         case .claude: return "claude-3-5-haiku-latest"
         case .gemini: return "gemini-2.5-flash"
@@ -338,17 +342,34 @@ enum AIProvider: String, CaseIterable, Codable, Hashable, Identifiable, Sendable
 
     var apiStyle: AIAPIStyle {
         switch self {
+        case .bingTranslate: return .bingTranslate
         case .googleTranslate, .googleCloudTranslation: return .googleTranslate
         case .claude: return .anthropic
         default: return .openAICompatible
         }
     }
+
+    var isBuiltInTranslator: Bool {
+        apiStyle == .bingTranslate || apiStyle == .googleTranslate
+    }
+
+    var requiresAPIKey: Bool {
+        self != .bingTranslate && self != .googleTranslate
+    }
+
+    var supportsSummary: Bool {
+        !isBuiltInTranslator
+    }
+
+    var hasWebFallbackPage: Bool {
+        self == .bingTranslate || self == .googleTranslate
+    }
 }
 
 struct TranslationConfig: Codable, Hashable, Sendable {
-    var provider: AIProvider = .googleTranslate
-    var baseURL: String = AIProvider.googleTranslate.defaultBaseURL
-    var model: String = AIProvider.googleTranslate.defaultModel
+    var provider: AIProvider = .bingTranslate
+    var baseURL: String = AIProvider.bingTranslate.defaultBaseURL
+    var model: String = AIProvider.bingTranslate.defaultModel
     var targetLanguage: String = "简体中文"
     // Older configurations omit this preference. Story titles come from X.
     var translateExploreTitles: Bool?
@@ -357,7 +378,7 @@ struct TranslationConfig: Codable, Hashable, Sendable {
         return targetLanguage == "繁體中文" ? "zh-tw" : "zh-cn"
     }
     var displayName: String {
-        provider.apiStyle == .googleTranslate ? provider.displayName : "\(provider.displayName) · \(model)"
+        provider.isBuiltInTranslator ? provider.displayName : "\(provider.displayName) · \(model)"
     }
     var customPrompt: String = "你是一个专业的社交媒体推文翻译助手。请将用户提供的推文准确、自然地翻译为目标语言，保留原有的语气、网络梗、@用户名、#标签和换行格式，不要添加多余解释。"
 }
@@ -500,8 +521,6 @@ struct NXReader: Codable, Equatable {
     var repeatVideo = false
     var rememberPosition = true
     var iPadSidebar = false
-    var markRead = false
-    var hideRead = false
     var feed: NXFeed = .all
     var bodyOnly = false
     var language = ""

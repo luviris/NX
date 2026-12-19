@@ -3,12 +3,13 @@ import SwiftUI
 struct ReaderNotifications: View {
     @ObservedObject var store: ReaderStore
     let actions: ReaderActions
+    var active: Bool = true
     @State private var filter = ReaderNotice.Filter.all
 
     var body: some View {
         Group {
             if store.canBrowse {
-                ReaderLivePage(store: store, actions: actions, section: .notifications)
+                ReaderLivePage(store: store, actions: actions, section: .notifications, active: active)
             } else {
                 VStack(spacing: 0) {
                     ReaderNotificationTabs(filter: $filter)
@@ -70,6 +71,7 @@ struct ReaderNoticeList: View {
     let items: [ReaderNotice]
     let actions: ReaderActions
     var showEmpty = true
+    var onNearEnd: (() -> Void)? = nil
 
     var body: some View {
         LazyVStack(alignment: .leading, spacing: 0) {
@@ -77,19 +79,26 @@ struct ReaderNoticeList: View {
                 ContentUnavailableView("暂无此类通知", systemImage: "bell")
                     .padding(.top, 32)
             }
-            ForEach(items) { item in
-                if let postID = item.postID {
-                    Button { actions.open(postID) } label: {
-                        ReaderNoticeRow(item: item, showsChevron: true)
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                Group {
+                    if let postID = item.postID {
+                        Button { actions.open(postID) } label: {
+                            ReaderNoticeRow(item: item, showsChevron: true)
+                        }
+                        .buttonStyle(.plain).accessibilityHint("查看帖子")
+                    } else if let author = item.author, let openAuthor = actions.openAuthor {
+                        Button { openAuthor(author.handle) } label: {
+                            ReaderNoticeRow(item: item, showsChevron: true)
+                        }
+                        .buttonStyle(.plain).accessibilityHint("查看 @\(author.handle) 的主页")
+                    } else {
+                        ReaderNoticeRow(item: item, showsChevron: false)
                     }
-                    .buttonStyle(.plain).accessibilityHint("查看帖子")
-                } else if let author = item.author, let openAuthor = actions.openAuthor {
-                    Button { openAuthor(author.handle) } label: {
-                        ReaderNoticeRow(item: item, showsChevron: true)
+                }
+                .onAppear {
+                    if let onNearEnd, items.count >= 10, index >= items.count - 3 {
+                        onNearEnd()
                     }
-                    .buttonStyle(.plain).accessibilityHint("查看 @\(author.handle) 的主页")
-                } else {
-                    ReaderNoticeRow(item: item, showsChevron: false)
                 }
                 Divider().padding(.leading, ReaderStyle.margin + 42 + ReaderStyle.gutter)
             }

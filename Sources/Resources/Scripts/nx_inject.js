@@ -2113,7 +2113,7 @@
   }
 
   // Public timeline eligibility is positive-only. A missing privacy flag is not a public post.
-  const publicPosts = new Map(), readPosts = new Set(), autoSeen = new Set();
+  const publicPosts = new Map(), autoSeen = new Set();
   const readerTimers = new Map(), readerWatch = new WeakMap();
   let readerObserver, muteExpiry;
   function noteVisibility(target) {
@@ -2141,7 +2141,6 @@
     if (r.feed === "media" && !detail.media) return "仅看媒体";
     if (r.feed === "video" && !detail.video) return "仅看视频";
     if (r.feed === "text" && detail.media) return "仅看文字";
-    if (r.hideRead && detail.seen) return "本次已读";
     return "";
   }
 
@@ -2162,14 +2161,12 @@
       r.hideCounts ? 'article [role="group"] [data-testid="app-text-transition-container"]{display:none!important}' : '',
       r.compact || gap !== 10 ? 'article[data-testid="tweet"]{padding-block:'+(r.compact ? 4 : gap)+'px!important}' : '',
       !r.roundMedia ? 'article [data-testid="tweetPhoto"],article [data-testid="videoPlayer"]{border-radius:0!important}' : '',
-      'article[data-nx-read="1"] [data-testid="tweetText"]{opacity:.70}',
       '.nx-reader-shortcut{border:0;background:transparent;color:var(--nx-accent,#1d9bf0);font:inherit;font-size:14px;min-height:44px;padding:6px 9px;cursor:pointer}'
     ].join("\n");
     if (sheet.textContent !== css) sheet.textContent = css;
     clearTimeout(muteExpiry);
     const ms = (STATE.config.mutedEnds || 0)*1000 - Date.now();
     if (ms > 0) muteExpiry = setTimeout(() => { STATE.configVersion++; scheduleScan(); }, Math.min(ms+100,2147483647));
-    if (!r.markRead && !r.hideRead) readPosts.clear();
     if (!r.automatic) publicPosts.clear();
   }
 
@@ -2202,11 +2199,11 @@
     triggerInlineTranslation(article,textEl,text,true,lang);
   }
 
-  function watchReading(article, id, reason, readKey) {
+  function watchReading(article, id, reason) {
     const r = STATE.config.reader;
-    if (!id || !isHomeTimelineRoute() || reason || !r || !(r.automatic || r.markRead || r.hideRead) ||
+    if (!id || !isHomeTimelineRoute() || reason || !r || !r.automatic ||
         typeof IntersectionObserver !== "function") { stopReader(article); return; }
-    const version = [STATE.routeSeq, STATE.configVersion, readKey, publicPosts.has(id)].join(":");
+    const version = [STATE.routeSeq, STATE.configVersion, id, publicPosts.has(id)].join(":");
     if (readerWatch.get(article)?.version === version) return;
     stopReader(article);
     if (!readerObserver) readerObserver = new IntersectionObserver(entries => {
@@ -2216,20 +2213,13 @@
         clearTimeout(readerTimers.get(a));
         readerTimers.delete(a);
         if (!e.isIntersecting || e.intersectionRatio < 0.45) {
-          if (watch.entered && !document.hidden && Date.now() - watch.entered > 1200 && e.boundingClientRect.top < 0 &&
-              (STATE.config.reader.markRead || STATE.config.reader.hideRead)) {
-            readPosts.add(watch.readKey);
-            if (readPosts.size > 500) readPosts.delete(readPosts.values().next().value);
-          }
-          if (!e.isIntersecting) watch.entered = 0;
           continue;
         }
-        watch.entered = Date.now();
         if (STATE.config.reader.automatic)
           readerTimers.set(a,setTimeout(() => readerReady(a,watch),800));
       }
     },{threshold:[0,0.45]});
-    readerWatch.set(article,{id, readKey, version, route:STATE.routeSeq, entered:0,retries:0});
+    readerWatch.set(article,{id, version, route:STATE.routeSeq, retries:0});
     readerObserver.observe(article);
   }
 
@@ -3479,7 +3469,7 @@
     if (errorMessage) {
       box.dataset.nxState = "error";
       box.innerHTML = `<div class="nx-inline-translation-header"><span>✦ 翻译失败</span></div><div class="nx-inline-translation-body" style="color:#f4212e;">${escapeHTML(errorMessage)}</div>`;
-      if (providerLabel === "谷歌翻译") {
+      if (providerLabel === "谷歌翻译" || providerLabel === "微软必应翻译") {
         const options = document.createElement("button");
         options.type = "button";
         options.className = "nx-inline-link-btn";
@@ -3727,26 +3717,21 @@
     const pref = STATE.config.reader || {};
     const filterText = STATE.compiledRules.length ? (pref.bodyOnly ? tweetText.toLowerCase() : tweetTextForFilter(article)) : "";
     const atHome = isHomeTimelineRoute();
-    const lane = atHome && (pref.markRead || pref.hideRead) ? homeSelection() : "unknown";
-    const readKey = lane + "/" + tweetId;
-    const seen = !!tweetId && lane !== "unknown" && readPosts.has(readKey);
-    const watching = !!(pref.mutedHandles || pref.language || pref.hideRead || (pref.feed && pref.feed !== "all"));
+    const watching = !!(pref.mutedHandles || pref.language || (pref.feed && pref.feed !== "all"));
     const video = watching && !!(article.querySelector('video,[data-testid="videoPlayer"]') || STATE.tweetVideos.has(tweetId));
     const reason = watching ? readerPolicy({
-      home:atHome, seen, video, until: (STATE.config.mutedEnds||0)*1000,
+      home:atHome, video, until: (STATE.config.mutedEnds||0)*1000,
       media:video || !!article.querySelector('[data-testid="tweetPhoto"]'),
       repost:!!article.querySelector('[data-testid="socialContext"] a[href]'),
       author:(article.querySelector("time")?.closest("a")?.getAttribute("href") || "").match(/\/([a-z0-9_]+)\/status\//i)?.[1]?.toLowerCase(),
       lang:(textEl?.getAttribute("lang") || "").split("-")[0].toLowerCase()
     }, pref) : "";
-    if (seen && pref.markRead) article.dataset.nxRead = "1";
-    else delete article.dataset.nxRead;
     if (!previous || changedTweet || previous.ruleVersion !== STATE.configVersion ||
         previous.filterText !== filterText || previous.promoted !== promoted || previous.reason !== reason) {
       applyBlockRulesToTweet(article, promoted, filterText, reason);
     }
     if (atHome) {
-      watchReading(article,tweetId,reason || promoted,readKey);
+      watchReading(article,tweetId,reason || promoted);
     } else {
       stopReader(article);
     }

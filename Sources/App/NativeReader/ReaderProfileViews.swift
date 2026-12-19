@@ -257,10 +257,11 @@ struct ReaderProfileHeader: View {
 struct ReaderProfileMedia: View {
     let posts: [ReaderPost]
     let actions: ReaderActions
+    var onNearEnd: (() -> Void)? = nil
 
     var body: some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: 3), spacing: 2) {
-            ForEach(posts) { post in
+            ForEach(Array(posts.enumerated()), id: \.element.id) { index, post in
                 if let first = post.media.first {
                     Button { actions.openMedia(post.media, at: 0, sourcePermalink: post.statusPermalink) } label: {
                         ReaderThumbnail(item: first)
@@ -279,6 +280,11 @@ struct ReaderProfileMedia: View {
                     .accessibilityAction(named: "查看帖子") { actions.open(post.id) }
                     .contextMenu {
                         Button { actions.open(post.id) } label: { Label("查看帖子", systemImage: "text.bubble") }
+                    }
+                    .onAppear {
+                        if let onNearEnd, posts.count >= 18, index >= posts.count - 3 {
+                            onNearEnd()
+                        }
                     }
                 }
             }

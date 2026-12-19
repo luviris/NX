@@ -9,6 +9,11 @@ struct ReaderXWebSession: Sendable {
 
 protocol ReaderXWebSessionProviding: Sendable {
     func session() async -> ReaderXWebSession?
+    func updateCSRFToken(_ token: String) async
+}
+
+extension ReaderXWebSessionProviding {
+    func updateCSRFToken(_ token: String) async {}
 }
 
 protocol ReaderXWebTransport: Sendable {
@@ -65,27 +70,41 @@ enum ReaderXWebRegistryParser {
         }
     }
 
-    static func scriptURLs(in text: String) -> [URL] {
-        guard let base = URL(string: "https://abs.twimg.com/x-web/x-web/") else { return [] }
+    private static func isIgnoredAsset(_ filename: String) -> Bool {
+        let lower = filename.lowercased()
+        return lower.hasPrefix("messages-")
+            || lower.hasPrefix("heart-flip-")
+            || lower.hasPrefix("lottie-")
+            || lower.hasPrefix("emoji-")
+    }
+
+    static func scriptURLs(in text: String, relativeTo baseURL: URL? = nil) -> [URL] {
+        guard let xWebBase = URL(string: "https://abs.twimg.com/x-web/x-web/") else { return [] }
+        let relativeBase = baseURL ?? xWebBase
         var found = [URL]()
         var seen = Set<URL>()
-        let patterns = [
-            #"https://abs\.twimg\.com/[A-Za-z0-9_./~-]+\.js"#,
-            #"(?:\./)?assets/[A-Za-z0-9_-]+\.js"#
+        let patterns: [(String, Int, Bool)] = [
+            (#"https://abs\.twimg\.com/[A-Za-z0-9_./~-]+\.js"#, 0, false),
+            (#"(?:\./)?assets/[A-Za-z0-9_-]+\.js"#, 0, false),
+            (#"(?:from|import\s*\()\s*["'`](\./[A-Za-z0-9_.-]+\.js)["'`]"#, 1, true)
         ]
-        for pattern in patterns {
+        for (pattern, groupIndex, useRelativeBase) in patterns {
             guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
             let range = NSRange(text.startIndex..<text.endIndex, in: text)
             for match in regex.matches(in: text, range: range) {
-                guard let value = Range(match.range, in: text) else { continue }
+                guard match.numberOfRanges > groupIndex,
+                      let value = Range(match.range(at: groupIndex), in: text) else { continue }
                 let raw = String(text[value])
                 let url: URL?
                 if raw.hasPrefix("https://") {
                     url = URL(string: raw)
+                } else if useRelativeBase {
+                    url = URL(string: raw, relativeTo: relativeBase)?.absoluteURL
                 } else {
-                    url = URL(string: raw, relativeTo: base)?.absoluteURL
+                    url = URL(string: raw, relativeTo: xWebBase)?.absoluteURL
                 }
                 guard let url, url.scheme == "https", url.host == "abs.twimg.com",
+                      !isIgnoredAsset(url.lastPathComponent),
                       seen.insert(url).inserted else { continue }
                 found.append(url)
             }
@@ -99,9 +118,12 @@ enum ReaderXWebRegistryParser {
 
     private static func priority(_ name: String) -> Int {
         if name.contains("entry-client") { return 0 }
-        if name.hasPrefix("startup") { return 1 }
-        if name.hasPrefix("main.") || name.hasPrefix("api.") || name.hasPrefix("ondemand") { return 2 }
-        return 3
+        if name.hasPrefix("startup-dynamic") { return 1 }
+        if name.hasPrefix("startup") { return 2 }
+        if name.hasPrefix("main.") || name.hasPrefix("api.") || name.hasPrefix("bundle.") || name.hasPrefix("ondemand") {
+            return 3
+        }
+        return 4
     }
 
     static func queryIDs(in script: String) -> [String: String] {
@@ -241,7 +263,7 @@ protocol ReaderXWebRegistryStoring: Sendable {
 /// Never stores cookies, session tokens, user IDs or user content.
 final class ReaderXWebBootstrapCache: ReaderXWebRegistryStoring, ReaderXWebTransactionStoring, @unchecked Sendable {
     private struct Payload: Codable {
-        var version: Int = 1
+        var version: Int = 2
         var registry: ReaderXWebRegistry?
         var transaction: ReaderXWebTransactionSnapshot?
     }
@@ -316,7 +338,7 @@ final class ReaderXWebBootstrapCache: ReaderXWebRegistryStoring, ReaderXWebTrans
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let decoded = try? decoder.decode(Payload.self, from: data),
-              decoded.version == 1 else { return nil }
+              decoded.version == 2 else { return nil }
         return decoded
     }
 
@@ -353,7 +375,60 @@ struct ReaderXWebSessionWriter: ReaderWriteTransport {
     }
 }
 
-actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProviding, ReaderMediaUploading {
+struct ReaderXWebRequestPolicy: Sendable {
+    /// Maximum concurrent in-flight API calls to X endpoints.
+    var maxConcurrentRequests: Int
+    /// Token-bucket burst allowance before pacing engages (keeps 1-2 call user actions instant).
+    var burstCapacity: Int
+    /// Sustained spacing between API dispatches once burst tokens are consumed.
+    var refillInterval: TimeInterval
+    /// Extra pacing delay when an endpoint's remaining quota drops to or below `lowRemainingThreshold`.
+    var lowQuotaDelay: TimeInterval
+    /// Remaining quota threshold below which background/automatic requests defer and interactive calls slow down.
+    var lowRemainingThreshold: Int
+    /// Minimum interval between forced `/home` + JS registry refreshes triggered by 404/422.
+    var registryRefreshCooldown: TimeInterval
+    /// How long to remember an operation that still returns 404 after a fresh registry sync.
+    var unsupportedOperationTTL: TimeInterval
+    /// Cache TTL for resolved profile headers (`UserByRestId` / `UserByScreenName`) across tab switches.
+    var profileCacheTTL: TimeInterval
+    /// Base backoff for transient burst 429s when `x-rate-limit-remaining > 0`.
+    var burst429BaseDelay: TimeInterval
+    /// Maximum backoff for transient burst 429s when `x-rate-limit-remaining > 0`.
+    var burst429MaxDelay: TimeInterval
+    /// Maximum cooldown for true window exhaustion (`x-rate-limit-remaining == 0` or explicit `Retry-After`).
+    var hard429MaxDelay: TimeInterval
+
+    static let live = ReaderXWebRequestPolicy(
+        maxConcurrentRequests: 2,
+        burstCapacity: 2,
+        refillInterval: 0.30,
+        lowQuotaDelay: 0.75,
+        lowRemainingThreshold: 5,
+        registryRefreshCooldown: 300,
+        unsupportedOperationTTL: 900,
+        profileCacheTTL: 300,
+        burst429BaseDelay: 15,
+        burst429MaxDelay: 60,
+        hard429MaxDelay: 900
+    )
+
+    static let testing = ReaderXWebRequestPolicy(
+        maxConcurrentRequests: 2,
+        burstCapacity: 100,
+        refillInterval: 0,
+        lowQuotaDelay: 0,
+        lowRemainingThreshold: 5,
+        registryRefreshCooldown: 300,
+        unsupportedOperationTTL: 900,
+        profileCacheTTL: 300,
+        burst429BaseDelay: 15,
+        burst429MaxDelay: 60,
+        hard429MaxDelay: 900
+    )
+}
+
+actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProviding, ReaderMediaUploading, ReaderRateLimitReporting {
     private static let userAgent: String = {
         let os = ProcessInfo.processInfo.operatingSystemVersion
         let major = max(17, os.majorVersion)
@@ -378,10 +453,17 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         "Bookmarks", "SearchByRawQuery"
     ]
 
+    private static let writeOperations: Set<String> = [
+        "FavoriteTweet", "UnfavoriteTweet",
+        "CreateRetweet", "DeleteRetweet",
+        "CreateBookmark", "DeleteBookmark",
+        "CreateTweet", "DeleteTweet"
+    ]
+
     private static let defaultQueryIDs: [String: String] = [
         "HomeLatestTimeline": "lAKISuk_McyDUlhS2Zmv4A",
         "HomeTimeline": "Dw2wl35E3OV4X6UlEAf0bg",
-        "TweetDetail": "97JF30KziU00483E_8elBA",
+        "TweetDetail": "lAupyVZsL-_LtGuRfwzAaQ",
         "UserByRestId": "mxaYWwt52eAb6OAzYHMVzg",
         "UserByScreenName": "AMIBMjtxEEATh4z8V9GtRg",
         "UserTweets": "mN2hRhHZqFTDnh7vOo1O7A",
@@ -392,25 +474,55 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         "Bookmarks": "-o3LMml9J5Q8INq3-2dxlw",
         "SearchByRawQuery": "4wKDHuoq6WAjrJg21z5VAg",
         "FavoriteTweet": "lI07N6Otwv1PhnEgXILM7A",
-        "UnfavoriteTweet": "ZYKSe-w7KEslx3Jh4gwBtg",
-        "CreateRetweet": "ojPdsZsimiJrUGLR1sjUtA",
-        "DeleteRetweet": "iQtK4dl5hBmXewYZuEOKVw",
+        "UnfavoriteTweet": "ZYKSe-w7KEslx3JhSIk5LA",
+        "CreateRetweet": "mbRO74GrOvSfRcJnlMapnQ",
+        "DeleteRetweet": "ZyZigVsNiFO6v1dEks1eWg",
         "CreateBookmark": "aoDbu3RHznuiSkQ9aNM67Q",
         "DeleteBookmark": "Wlmlj2-xzyS1GN3a6cj-mQ",
-        "CreateTweet": "a1p9RWpkYKBjWv_I3WzS-A",
-        "DeleteTweet": "VaenaVgh5q5ih7kvyVjgtg",
+        "CreateTweet": "l4hk8uVGvR-a8kzQ4nOhPA",
+        "CreateNoteTweet": "seOZkIS8AysCGfPo6yYPVA",
+        "DeleteTweet": "nxpZCY2K-I6QoFHAHeojFQ",
         "ListLatestTweetsTimeline": "2TemLyqrMpTeAmysdbnVqw",
         "ListsManagementPageTimeline": "R6o3R_S8_j44hF2-r-c0-A",
-        "Followers": "gC_lyAxZOptAMWOAW5zesw",
-        "Following": "t-BPOrgpBjcmJboRmFX_EA",
-        "BookmarkSearchTimeline": "6u3-b5qK50hF6c5H4L1k0A",
-        "ExplorePage": "kheq_s7x8s5m1t0h4x2c3A"
+        "Followers": "RE3xM4v1QcKYtlhEEcEuig",
+        "Following": "28TzLNUpOoduwH1w8n3vlw",
+        "BookmarkSearchTimeline": "3oJut4IhGMVdPga7KzAbRw",
+        "ExplorePage": "pacRL-pH8WzSkAzhWAJoGQ"
     ]
 
     private static let timelineFeatures = #"{"rweb_video_screen_enabled":false,"rweb_cashtags_enabled":true,"profile_label_improvements_pcf_label_in_post_enabled":true,"responsive_web_profile_redirect_enabled":true,"rweb_tipjar_consumption_enabled":false,"verified_phone_label_enabled":false,"creator_subscriptions_tweet_preview_api_enabled":true,"responsive_web_graphql_timeline_navigation_enabled":true,"responsive_web_graphql_exclude_directive_enabled":true,"responsive_web_graphql_skip_user_profile_image_extensions_enabled":false,"premium_content_api_read_enabled":false,"communities_web_enable_tweet_community_results_fetch":true,"c9s_tweet_anatomy_moderator_badge_enabled":true,"responsive_web_grok_analyze_button_fetch_trends_enabled":false,"responsive_web_grok_analyze_post_followups_enabled":true,"rweb_cashtags_composer_attachment_enabled":true,"responsive_web_jetfuel_frame":true,"rweb_sports_post_context_enabled":true,"x_elections_post_context_enabled":true,"responsive_web_grok_share_attachment_enabled":true,"responsive_web_grok_annotations_enabled":true,"articles_preview_enabled":true,"responsive_web_edit_tweet_api_enabled":true,"rweb_conversational_replies_downvote_enabled":false,"graphql_is_translatable_rweb_tweet_is_translatable_enabled":true,"view_counts_everywhere_api_enabled":true,"longform_notetweets_consumption_enabled":true,"responsive_web_twitter_article_tweet_consumption_enabled":true,"content_disclosure_indicator_enabled":true,"content_disclosure_ai_generated_indicator_enabled":true,"responsive_web_grok_show_grok_translated_post":true,"responsive_web_grok_analysis_button_from_backend":true,"post_ctas_fetch_enabled":true,"freedom_of_speech_not_reach_fetch_enabled":true,"standardized_nudges_misinfo":true,"tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled":true,"longform_notetweets_rich_text_read_enabled":true,"longform_notetweets_inline_media_enabled":true,"responsive_web_nested_quote_preview_enabled":true,"responsive_web_grok_image_annotation_enabled":true,"responsive_web_grok_imagine_annotation_enabled":true,"responsive_web_made_on_x_label_enabled":false,"responsive_web_grok_community_note_auto_translation_is_enabled":true,"responsive_web_enhance_cards_enabled":false,"rweb_video_timestamps_enabled":true,"tweet_awards_web_tipping_enabled":false,"tweetypie_unmention_optimization_enabled":true,"responsive_web_media_download_video_enabled":false}"#
 
+    private static let createTweetFeatures: String = ReaderXWebRegistryParser.mergedFeaturesJSON(
+        base: timelineFeatures,
+        extras: [
+            "creator_subscriptions_quote_tweet_preview_enabled": false,
+            "responsive_web_grok_bio_auto_translation_is_enabled": false,
+            "responsive_web_twitter_article_notes_tab_enabled": true
+        ]
+    )
+
     private static let tweetFieldToggles =
         #"{"withArticleRichContentState":true,"withArticlePlainText":false,"withGrokAnalyze":false,"withDisallowedReplyControls":false}"#
+
+    private struct RateLimitBucket {
+        var limit: Int?
+        var remaining: Int?
+        var resetAt: Date?
+        var blockedUntil: Date?
+        var consecutive429Count = 0
+    }
+
+    private struct CachedProfile {
+        let userID: String
+        let author: ReaderPost.Author
+        let details: ReaderProfileDetails
+        let fetchedAt: Date
+    }
+
+    private static let bootstrapBucket = "__bootstrap__"
+    private static let optionalOperations: Set<String> = [
+        "ExplorePage", "BookmarkSearchTimeline", "UserRepliesTimeline", "SearchByRawQuery"
+    ]
 
     private let sessions: any ReaderXWebSessionProviding
     private let transport: any ReaderXWebTransport
@@ -420,16 +532,35 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
     private let onTransactionSnapshot: (@Sendable (ReaderXWebTransactionSnapshot) async -> Void)?
     private let onInvalidateTransaction: (@Sendable () async -> Void)?
     private let diagnostics: (any ReaderDiagnosticsReporting)?
+    private let policy: ReaderXWebRequestPolicy
+    private let now: @Sendable () -> Date
+    private let sleep: @Sendable (TimeInterval) async throws -> Void
     private var registry: ReaderXWebRegistry
     private var refreshTask: Task<ReaderXWebRegistry, Error>?
+    private var lastForceRefreshAttemptAt: Date?
+    private var lastWriteRefreshAttemptAt: Date?
+    private var rotatedCSRFSource: String?
+    private var rotatedCSRFToken: String?
+    private var unsupportedOperations = [String: Date]()
     private var seenTweetIDs = [ReaderFeed: [String]]()
     private var seenTweetIDSets = [ReaderFeed: Set<String>]()
-    private var rateLimitedUntil = [String: Date]()
+    private var rateLimits = [String: RateLimitBucket]()
+    private var resolvedUserIDs = [String: String]()
+    private var cachedProfiles = [String: CachedProfile]()
+    private var inFlightUserLookups = [String: Task<(String, ReaderPost.Author, ReaderProfileDetails), Error>]()
     private var activeUserID: String?
+    private var activeRequestCount = 0
+    private var slotWaiters = [(id: UUID, continuation: CheckedContinuation<Void, Error>)]()
+    private var cancelledSlotWaiters = Set<UUID>()
+    private var nextTokenAllowedAt: Date = .distantPast
     private enum SearchError: Error { case endpointMissing }
     private struct HTTPFailure: Error {
         let failure: ReaderFailure
         let status: Int
+    }
+    private struct MutationFailure: Error {
+        let writeError: ReaderWriteError
+        let status: Int?
     }
 
     private static func isUnavailableOrNotFound(_ error: Error) -> Bool {
@@ -449,7 +580,14 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         registryLifetime: TimeInterval = 24 * 3600,
         onTransactionSnapshot: (@Sendable (ReaderXWebTransactionSnapshot) async -> Void)? = nil,
         onInvalidateTransaction: (@Sendable () async -> Void)? = nil,
-        diagnostics: (any ReaderDiagnosticsReporting)? = nil
+        diagnostics: (any ReaderDiagnosticsReporting)? = nil,
+        policy: ReaderXWebRequestPolicy = .live,
+        now: @escaping @Sendable () -> Date = { Date() },
+        sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
+            guard seconds > 0 else { return }
+            let nanos = UInt64(min(seconds, 30) * 1_000_000_000)
+            try await Task.sleep(nanoseconds: nanos)
+        }
     ) {
         self.sessions = sessions
         self.transport = transport
@@ -459,9 +597,12 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         self.onTransactionSnapshot = onTransactionSnapshot
         self.onInvalidateTransaction = onInvalidateTransaction
         self.diagnostics = diagnostics
+        self.policy = policy
+        self.now = now
+        self.sleep = sleep
         var seeded = Self.defaultQueryIDs
         var resolvedBearer = bearer
-        var resolvedSyncedAt: Date? = bearer == nil ? nil : Date()
+        var resolvedSyncedAt: Date? = bearer == nil ? nil : now()
         var extraFeatures: [String: Bool] = [:]
         var extraVariables: [String: [String: Bool]] = [:]
         if let cached = storage?.loadRegistry() {
@@ -496,13 +637,292 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         activeUserID = nil
         seenTweetIDs.removeAll()
         seenTweetIDSets.removeAll()
-        rateLimitedUntil.removeAll()
+        rateLimits.removeAll()
+        resolvedUserIDs.removeAll()
+        cachedProfiles.removeAll()
+        unsupportedOperations.removeAll()
+        lastForceRefreshAttemptAt = nil
+        lastWriteRefreshAttemptAt = nil
+        rotatedCSRFSource = nil
+        rotatedCSRFToken = nil
+        nextTokenAllowedAt = .distantPast
     }
 
     func clearBootstrapCache() async {
         registry = ReaderXWebRegistry(queryIDs: Self.defaultQueryIDs, bearer: nil, syncedAt: nil)
+        lastForceRefreshAttemptAt = nil
+        lastWriteRefreshAttemptAt = nil
+        unsupportedOperations.removeAll()
         storage?.saveRegistry(nil)
         await onInvalidateTransaction?()
+    }
+
+    func invalidateProfileCache(handle: String?) async {
+        if let handle {
+            let key = "handle:\(handle.lowercased())"
+            if let existing = cachedProfiles.removeValue(forKey: key) {
+                cachedProfiles.removeValue(forKey: "id:\(existing.userID)")
+            }
+        } else if let uid = activeUserID {
+            if let existing = cachedProfiles.removeValue(forKey: "id:\(uid)") {
+                cachedProfiles.removeValue(forKey: "handle:\(existing.author.handle.lowercased())")
+            }
+        } else {
+            cachedProfiles.removeAll()
+        }
+    }
+
+    func shouldDeferBackgroundRequest(for feed: ReaderFeed) async -> Bool {
+        let op = feed == .following ? "HomeLatestTimeline" : "HomeTimeline"
+        let current = now()
+        if isBucketBlocked(Self.bootstrapBucket, at: current) || isBucketBlocked(op, at: current) {
+            return true
+        }
+        return isLowRemainingQuota(for: op, at: current)
+    }
+
+    func isCoolingDown(for section: ReaderSection) async -> Bool {
+        let current = now()
+        if isBucketBlocked(Self.bootstrapBucket, at: current) { return true }
+        let bucket: String
+        switch section {
+        case .media: bucket = "HomeLatestTimeline"
+        case .bookmarks: bucket = "Bookmarks"
+        case .bookmarkSearch: bucket = "BookmarkSearchTimeline"
+        case .list: bucket = "ListLatestTweetsTimeline"
+        case .explore: bucket = "guide"
+        case .followers: bucket = "Followers"
+        case .following: bucket = "Following"
+        case .notifications: bucket = "notifications/all"
+        case .accounts: bucket = "search/typeahead"
+        case .search: bucket = Self.searchOperation
+        case .profile(_, let tab):
+            switch tab {
+            case .posts: bucket = "UserTweets"
+            case .replies: bucket = "UserRepliesTimeline"
+            case .media: bucket = "UserMedia"
+            case .likes: bucket = "Likes"
+            }
+        }
+        return isBucketBlocked(bucket, at: current)
+    }
+
+    func rateLimitBlockedUntil(for bucket: String) -> Date? {
+        guard let until = rateLimits[bucket]?.blockedUntil, until > now() else { return nil }
+        return until
+    }
+
+    private func isBucketBlocked(_ bucket: String, at current: Date) -> Bool {
+        guard let until = rateLimits[bucket]?.blockedUntil else { return false }
+        return until > current
+    }
+
+    private func isLowRemainingQuota(for bucket: String, at current: Date) -> Bool {
+        guard policy.lowRemainingThreshold > 0,
+              let state = rateLimits[bucket],
+              let remaining = state.remaining,
+              remaining <= policy.lowRemainingThreshold else {
+            return false
+        }
+        if let resetAt = state.resetAt, resetAt <= current {
+            return false
+        }
+        return true
+    }
+
+    private func cancelSlotWaiter(_ id: UUID) {
+        if let idx = slotWaiters.firstIndex(where: { $0.id == id }) {
+            let waiter = slotWaiters.remove(at: idx)
+            waiter.continuation.resume(throwing: CancellationError())
+        } else {
+            cancelledSlotWaiters.insert(id)
+        }
+    }
+
+    private func acquireRequestSlot(bucket: String, exemptFromPacing: Bool) async throws {
+        try Task.checkCancellation()
+        let maxConcurrent = max(1, policy.maxConcurrentRequests)
+        if activeRequestCount >= maxConcurrent {
+            let waiterID = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    if Task.isCancelled || cancelledSlotWaiters.remove(waiterID) != nil {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    slotWaiters.append((waiterID, continuation))
+                }
+            } onCancel: {
+                Task { await self.cancelSlotWaiter(waiterID) }
+            }
+            cancelledSlotWaiters.remove(waiterID)
+            if Task.isCancelled {
+                releaseRequestSlot()
+                throw CancellationError()
+            }
+        } else {
+            activeRequestCount += 1
+        }
+
+        guard !exemptFromPacing else { return }
+        let current = now()
+        var delay: TimeInterval = 0
+        if policy.refillInterval > 0 {
+            let burstWindow = Double(max(0, policy.burstCapacity - 1)) * policy.refillInterval
+            let earliestAllowed = nextTokenAllowedAt.addingTimeInterval(-burstWindow)
+            if current < earliestAllowed {
+                delay = earliestAllowed.timeIntervalSince(current)
+            }
+            nextTokenAllowedAt = max(nextTokenAllowedAt, current).addingTimeInterval(policy.refillInterval)
+        }
+        if isLowRemainingQuota(for: bucket, at: current), policy.lowQuotaDelay > 0 {
+            delay += policy.lowQuotaDelay
+        }
+        if delay > 0 {
+            do {
+                try await sleep(delay)
+                try Task.checkCancellation()
+            } catch {
+                releaseRequestSlot()
+                throw error
+            }
+        }
+    }
+
+    private func releaseRequestSlot() {
+        if !slotWaiters.isEmpty {
+            let next = slotWaiters.removeFirst()
+            next.continuation.resume()
+        } else {
+            activeRequestCount = max(0, activeRequestCount - 1)
+        }
+    }
+
+    private func sendGoverned(
+        _ request: URLRequest,
+        bucket: String,
+        exemptFromPacing: Bool = false
+    ) async throws -> (Data, HTTPURLResponse) {
+        if isBucketBlocked(bucket, at: now()) {
+            throw HTTPFailure(failure: .limited, status: 429)
+        }
+        try await acquireRequestSlot(bucket: bucket, exemptFromPacing: exemptFromPacing)
+        defer { releaseRequestSlot() }
+        if isBucketBlocked(bucket, at: now()) {
+            throw HTTPFailure(failure: .limited, status: 429)
+        }
+        let (data, response) = try await transport.send(request)
+        observeRateLimitHeaders(bucket: bucket, response: response)
+        return (data, response)
+    }
+
+    private static func parseRetryAfter(_ header: String?, now: Date) -> TimeInterval? {
+        guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        if let seconds = TimeInterval(raw), seconds.isFinite, seconds > 0 {
+            return seconds
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss z"
+        if let date = formatter.date(from: raw), date > now {
+            return date.timeIntervalSince(now)
+        }
+        return nil
+    }
+
+    private func observeRateLimitHeaders(bucket: String, response: HTTPURLResponse) {
+        let current = now()
+        var state = rateLimits[bucket] ?? RateLimitBucket()
+        if let rawLimit = response.value(forHTTPHeaderField: "x-rate-limit-limit"),
+           let limit = Int(rawLimit.trimmingCharacters(in: .whitespacesAndNewlines)), limit >= 0 {
+            state.limit = limit
+        }
+        var headerRemaining: Int?
+        if let rawRem = response.value(forHTTPHeaderField: "x-rate-limit-remaining"),
+           let rem = Int(rawRem.trimmingCharacters(in: .whitespacesAndNewlines)), rem >= 0 {
+            headerRemaining = rem
+            state.remaining = rem
+        }
+        var headerResetAt: Date?
+        if let rawReset = response.value(forHTTPHeaderField: "x-rate-limit-reset"),
+           let epoch = TimeInterval(rawReset.trimmingCharacters(in: .whitespacesAndNewlines)),
+           epoch.isFinite, epoch > 0 {
+            let date = Date(timeIntervalSince1970: epoch)
+            headerResetAt = date
+            state.resetAt = date
+        }
+        if (200...299).contains(response.statusCode) {
+            state.consecutive429Count = 0
+            state.blockedUntil = nil
+            rateLimits[bucket] = state
+            return
+        }
+        if response.statusCode == 429 {
+            applyRateLimitBackoff(
+                to: &state,
+                response: response,
+                headerRemaining: headerRemaining,
+                headerResetAt: headerResetAt,
+                now: current
+            )
+            rateLimits[bucket] = state
+            return
+        }
+        if state.limit != nil || state.remaining != nil || state.resetAt != nil {
+            rateLimits[bucket] = state
+        }
+    }
+
+    private func recordBodyRateLimit(bucket: String, response: HTTPURLResponse?) {
+        let current = now()
+        var state = rateLimits[bucket] ?? RateLimitBucket()
+        let headerRemaining = response?
+            .value(forHTTPHeaderField: "x-rate-limit-remaining")
+            .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let headerResetAt = response?
+            .value(forHTTPHeaderField: "x-rate-limit-reset")
+            .flatMap { TimeInterval($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            .flatMap { ($0.isFinite && $0 > 0) ? Date(timeIntervalSince1970: $0) : nil }
+        applyRateLimitBackoff(
+            to: &state,
+            response: response,
+            headerRemaining: headerRemaining,
+            headerResetAt: headerResetAt,
+            now: current
+        )
+        rateLimits[bucket] = state
+    }
+
+    private func applyRateLimitBackoff(
+        to state: inout RateLimitBucket,
+        response: HTTPURLResponse?,
+        headerRemaining: Int?,
+        headerResetAt: Date?,
+        now current: Date
+    ) {
+        state.consecutive429Count += 1
+        let cooldown: TimeInterval
+        if let retrySeconds = Self.parseRetryAfter(response?.value(forHTTPHeaderField: "Retry-After"), now: current) {
+            cooldown = min(policy.hard429MaxDelay, max(2, retrySeconds))
+        } else if let rem = headerRemaining, rem == 0,
+                  let resetAt = headerResetAt, resetAt > current {
+            // Confirmed 15-minute window exhaustion from X server headers.
+            cooldown = min(policy.hard429MaxDelay, max(5, resetAt.timeIntervalSince(current)))
+        } else if let rem = headerRemaining, rem > 0 {
+            // Transient edge / burst 429 while window quota remains: short escalating backoff,
+            // never lock the user out for the full 15-minute x-rate-limit-reset window.
+            let exp = policy.burst429BaseDelay * pow(2.0, Double(min(state.consecutive429Count - 1, 3)))
+            cooldown = min(policy.burst429MaxDelay, max(5, exp))
+        } else if let resetAt = headerResetAt, resetAt > current, resetAt.timeIntervalSince(current) <= 120 {
+            cooldown = max(10, resetAt.timeIntervalSince(current))
+        } else {
+            let exp = 20.0 * pow(2.0, Double(min(state.consecutive429Count - 1, 3)))
+            cooldown = min(180, max(10, exp))
+        }
+        state.blockedUntil = current.addingTimeInterval(cooldown)
     }
 
     func bootstrapStatus() -> ReaderBootstrapStatus {
@@ -524,6 +944,18 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             let elapsed = Int(max(0, ProcessInfo.processInfo.systemUptime - started) * 1000)
             diagnostics?.record(operation: operation, elapsedMs: elapsed, outcome: .succeeded(cacheHit: false))
             return value
+        } catch let mutation as MutationFailure {
+            let elapsed = Int(max(0, ProcessInfo.processInfo.systemUptime - started) * 1000)
+            let failure: ReaderFailure
+            switch mutation.writeError {
+            case .authorization, .account: failure = .forbidden
+            case .limited, .antiAutomation: failure = .limited
+            case .offline: failure = .offline
+            default: failure = .unavailable
+            }
+            diagnostics?.record(operation: operation, elapsedMs: elapsed,
+                                outcome: .failed(failure: failure, http: mutation.status, error: nil))
+            throw mutation.writeError
         } catch let http as HTTPFailure {
             let elapsed = Int(max(0, ProcessInfo.processInfo.systemUptime - started) * 1000)
             diagnostics?.record(operation: operation, elapsedMs: elapsed,
@@ -680,7 +1112,8 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                         features: nil,
                         fieldToggles: nil,
                         session: session,
-                        forcePOST: true
+                        forcePOST: true,
+                        isMutation: true
                     )
                     return nil
                 case .repost(let id, let add):
@@ -689,7 +1122,15 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                     let vars: [String: Any] = add
                         ? ["tweet_id": id, "dark_request": false]
                         : ["source_tweet_id": id, "dark_request": false]
-                    _ = try await graphQL(operation: op, variables: vars, features: nil, fieldToggles: nil, session: session, forcePOST: true)
+                    _ = try await graphQL(
+                        operation: op,
+                        variables: vars,
+                        features: nil,
+                        fieldToggles: nil,
+                        session: session,
+                        forcePOST: true,
+                        isMutation: true
+                    )
                     return nil
                 case .bookmark(let id, let add):
                     guard ReaderMutation.validID(id) else { throw ReaderWriteError.invalid }
@@ -699,7 +1140,8 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                         features: nil,
                         fieldToggles: nil,
                         session: session,
-                        forcePOST: true
+                        forcePOST: true,
+                        isMutation: true
                     )
                     return nil
                 case .deletePost(let id):
@@ -710,7 +1152,8 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                         features: nil,
                         fieldToggles: nil,
                         session: session,
-                        forcePOST: true
+                        forcePOST: true,
+                        isMutation: true
                     )
                     return nil
                 case .follow(let targetUserID, let add):
@@ -723,10 +1166,24 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                         throw ReaderWriteError.unknown
                     }
                     let formBody = Data("include_profile_interstitial_type=1&skip_status=true&user_id=\(targetUserID)".utf8)
-                    var req = await authorizedRequest(endpoint, method: "POST", body: formBody, bearer: bearer, session: session)
-                    req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-                    let (_, resp) = try await transport.send(req)
-                    try mapWriteStatus(resp.statusCode)
+                    let (data, resp) = try await sendWithCSRFRetry(
+                        bucket: "friendships",
+                        session: session
+                    ) { activeSession in
+                        var req = await self.authorizedRequest(
+                            endpoint,
+                            method: "POST",
+                            body: formBody,
+                            bearer: bearer,
+                            session: activeSession
+                        )
+                        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+                        return req
+                    }
+                    try mapWriteResponse(status: resp.statusCode, data: data)
+                    if let cached = cachedProfiles.removeValue(forKey: "id:\(targetUserID)") {
+                        cachedProfiles.removeValue(forKey: "handle:\(cached.author.handle.lowercased())")
+                    }
                     return nil
                 case .votePoll(let tweetID, let cardURI, let cardName, let choice):
                     guard ReaderMutation.validID(tweetID), !cardURI.isEmpty, (1...4).contains(choice) else {
@@ -746,10 +1203,22 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                         URLQueryItem(name: "twitter:string:selected_choice", value: String(choice))
                     ]
                     let encoded = comps.percentEncodedQuery ?? ""
-                    var req = await authorizedRequest(endpoint, method: "POST", body: Data(encoded.utf8), bearer: bearer, session: session)
-                    req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-                    let (_, resp) = try await transport.send(req)
-                    try mapWriteStatus(resp.statusCode)
+                    let bodyData = Data(encoded.utf8)
+                    let (data, resp) = try await sendWithCSRFRetry(
+                        bucket: "caps",
+                        session: session
+                    ) { activeSession in
+                        var req = await self.authorizedRequest(
+                            endpoint,
+                            method: "POST",
+                            body: bodyData,
+                            bearer: bearer,
+                            session: activeSession
+                        )
+                        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+                        return req
+                    }
+                    try mapWriteResponse(status: resp.statusCode, data: data)
                     return nil
                 case .publish(let text, let replyTo, let quoteID):
                     return try await createTweet(
@@ -759,39 +1228,62 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                 case .publishRich(let payload):
                     return try await createTweet(payload: payload, session: session)
                 }
+            } catch let mutation as MutationFailure {
+                throw mutation
             } catch let writeErr as ReaderWriteError {
-                throw writeErr
+                throw MutationFailure(writeError: writeErr, status: nil)
             } catch let http as HTTPFailure {
+                let mapped: ReaderWriteError
                 switch http.failure {
-                case .forbidden: throw ReaderWriteError.authorization
-                case .limited: throw ReaderWriteError.limited
-                case .offline: throw ReaderWriteError.offline
-                default: throw ReaderWriteError.rejected
+                case .forbidden: mapped = .authorization
+                case .limited: mapped = .limited
+                case .offline: mapped = .offline
+                default:
+                    mapped = (400..<500).contains(http.status) ? .rejected : .unknown
                 }
+                throw MutationFailure(writeError: mapped, status: http.status)
             } catch let failure as ReaderFailure {
+                let mapped: ReaderWriteError
                 switch failure {
-                case .forbidden: throw ReaderWriteError.authorization
-                case .limited: throw ReaderWriteError.limited
-                case .offline: throw ReaderWriteError.offline
-                default: throw ReaderWriteError.unknown
+                case .forbidden: mapped = .authorization
+                case .limited: mapped = .limited
+                case .offline: mapped = .offline
+                default: mapped = .unknown
                 }
+                throw MutationFailure(writeError: mapped, status: nil)
             } catch {
                 if let urlError = error as? URLError,
                    urlError.code == .notConnectedToInternet || urlError.code == .networkConnectionLost {
-                    throw ReaderWriteError.offline
+                    throw MutationFailure(writeError: .offline, status: nil)
                 }
-                throw ReaderWriteError.unknown
+                throw MutationFailure(writeError: .unknown, status: nil)
             }
         }
     }
 
-    private func mapWriteStatus(_ status: Int) throws {
+    private func mapWriteResponse(status: Int, data: Data) throws {
+        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let errors = object?["errors"] as? [[String: Any]] ?? []
+        if !errors.isEmpty, let specific = Self.classifyMutationErrors(errors, operation: nil) {
+            if case .limited = specific {
+                throw MutationFailure(writeError: .limited, status: 429)
+            }
+            if !(200..<300).contains(status) {
+                throw MutationFailure(writeError: specific, status: status)
+            }
+        }
         switch status {
         case 200..<300: return
-        case 401: throw ReaderWriteError.authorization
-        case 429: throw ReaderWriteError.limited
-        case 400..<500: throw ReaderWriteError.rejected
-        default: throw ReaderWriteError.unknown
+        case 401: throw MutationFailure(writeError: .authorization, status: status)
+        case 403:
+            let codes = Set(errors.compactMap { $0["code"] as? Int })
+            if !codes.isDisjoint(with: [32, 64, 239, 326, 353]) {
+                throw MutationFailure(writeError: .authorization, status: status)
+            }
+            throw MutationFailure(writeError: .rejected, status: status)
+        case 429: throw MutationFailure(writeError: .limited, status: status)
+        case 400..<500: throw MutationFailure(writeError: .rejected, status: status)
+        default: throw MutationFailure(writeError: .unknown, status: status)
         }
     }
 
@@ -805,7 +1297,8 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                 "media_entities": payload.mediaIDs.map { ["media_id": $0, "tagged_users": []] },
                 "possibly_sensitive": false
             ],
-            "semantic_annotation_ids": []
+            "semantic_annotation_ids": [],
+            "disallowed_reply_options": NSNull()
         ]
         if let replyTo = payload.replyTo {
             guard ReaderMutation.validID(replyTo) else { throw ReaderWriteError.invalid }
@@ -829,20 +1322,38 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         let response = try await graphQL(
             operation: "CreateTweet",
             variables: variables,
-            features: Self.timelineFeatures,
+            features: Self.createTweetFeatures,
             fieldToggles: nil,
             session: session,
-            forcePOST: true
+            forcePOST: true,
+            isMutation: true
         )
-        if let data = response["data"] as? [String: Any],
-           let created = data["create_tweet"] as? [String: Any],
-           let results = created["tweet_results"] as? [String: Any],
-           let result = results["result"] as? [String: Any],
-           let id = result["rest_id"] as? String,
-           ReaderMutation.validID(id) {
+        if let id = Self.extractCreatedTweetID(from: response) {
             return id
         }
+        if let errors = response["errors"] as? [[String: Any]], !errors.isEmpty,
+           let classified = Self.classifyMutationErrors(errors, operation: "CreateTweet") {
+            throw MutationFailure(writeError: classified, status: 200)
+        }
         throw ReaderWriteError.unknown
+    }
+
+    private static func extractCreatedTweetID(from response: [String: Any]) -> String? {
+        guard let data = response["data"] as? [String: Any] else { return nil }
+        for containerKey in ["create_tweet", "notetweet_create"] {
+            guard let created = data[containerKey] as? [String: Any],
+                  let results = created["tweet_results"] as? [String: Any],
+                  let rawResult = results["result"] as? [String: Any] else { continue }
+            let result = (rawResult["tweet"] as? [String: Any]) ?? rawResult
+            if let id = result["rest_id"] as? String, ReaderMutation.validID(id) {
+                return id
+            }
+            if let legacy = result["legacy"] as? [String: Any],
+               let id = legacy["id_str"] as? String, ReaderMutation.validID(id) {
+                return id
+            }
+        }
+        return nil
     }
 
     private func createPollCard(options: [String], durationMinutes: Int, session: ReaderXWebSession) async throws -> String {
@@ -866,10 +1377,12 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         var comps = URLComponents()
         comps.queryItems = [URLQueryItem(name: "card_data", value: cardJSON)]
         let formBody = Data((comps.percentEncodedQuery ?? "").utf8)
-        var req = await authorizedRequest(endpoint, method: "POST", body: formBody, bearer: bearer, session: session)
-        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        let (data, resp) = try await transport.send(req)
-        try mapWriteStatus(resp.statusCode)
+        let (data, resp) = try await sendWithCSRFRetry(bucket: "caps", session: session) { activeSession in
+            var req = await self.authorizedRequest(endpoint, method: "POST", body: formBody, bearer: bearer, session: activeSession)
+            req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            return req
+        }
+        try mapWriteResponse(status: resp.statusCode, data: data)
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let cardURI = obj["card_uri"] as? String, !cardURI.isEmpty else {
             throw ReaderWriteError.unknown
@@ -895,16 +1408,18 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             URLQueryItem(name: "media_type", value: mimeType),
             URLQueryItem(name: "media_category", value: category)
         ]
-        var initReq = await authorizedRequest(
-            uploadURL,
-            method: "POST",
-            body: Data((initComps.percentEncodedQuery ?? "").utf8),
-            bearer: bearer,
-            session: session
-        )
-        initReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        let (initData, initResp) = try await transport.send(initReq)
-        try mapWriteStatus(initResp.statusCode)
+        let (initData, initResp) = try await sendWithCSRFRetry(bucket: "media/upload", session: session) { activeSession in
+            var initReq = await self.authorizedRequest(
+                uploadURL,
+                method: "POST",
+                body: Data((initComps.percentEncodedQuery ?? "").utf8),
+                bearer: bearer,
+                session: activeSession
+            )
+            initReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            return initReq
+        }
+        try mapWriteResponse(status: initResp.statusCode, data: initData)
         guard let initObj = try? JSONSerialization.jsonObject(with: initData) as? [String: Any],
               let mediaID = (initObj["media_id_string"] as? String) ?? (initObj["media_id"] as? NSNumber)?.stringValue,
               ReaderMutation.validID(mediaID) else {
@@ -932,8 +1447,8 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
 
             var appendReq = await authorizedRequest(uploadURL, method: "POST", body: multipart, bearer: bearer, session: session)
             appendReq.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-            let (_, appendResp) = try await transport.send(appendReq)
-            try mapWriteStatus(appendResp.statusCode)
+            let (appendData, appendResp) = try await sendGoverned(appendReq, bucket: "media/upload", exemptFromPacing: true)
+            try mapWriteResponse(status: appendResp.statusCode, data: appendData)
             offset = end
             segmentIndex += 1
         }
@@ -952,8 +1467,8 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             session: session
         )
         finReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        let (finData, finResp) = try await transport.send(finReq)
-        try mapWriteStatus(finResp.statusCode)
+        let (finData, finResp) = try await sendGoverned(finReq, bucket: "media/upload", exemptFromPacing: true)
+        try mapWriteResponse(status: finResp.statusCode, data: finData)
 
         // 4. STATUS polling if async video processing is required
         if var info = ((try? JSONSerialization.jsonObject(with: finData)) as? [String: Any])?["processing_info"] as? [String: Any] {
@@ -970,8 +1485,8 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                 ]
                 guard let url = statusURL?.url else { break }
                 let statusReq = await readRequest(url, bearer: bearer, session: session)
-                let (sData, sResp) = try await transport.send(statusReq)
-                try mapWriteStatus(sResp.statusCode)
+                let (sData, sResp) = try await sendGoverned(statusReq, bucket: "media/upload", exemptFromPacing: true)
+                try mapWriteResponse(status: sResp.statusCode, data: sData)
                 guard let nextInfo = ((try? JSONSerialization.jsonObject(with: sData)) as? [String: Any])?["processing_info"] as? [String: Any] else {
                     break
                 }
@@ -987,7 +1502,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                "alt_text": ["text": String(alt.prefix(1000))]
            ]) {
             let metaReq = await authorizedRequest(metaURL, method: "POST", body: metaBody, bearer: bearer, session: session)
-            _ = try? await transport.send(metaReq)
+            _ = try? await sendGoverned(metaReq, bucket: "media/metadata", exemptFromPacing: true)
         }
         return mediaID
     }
@@ -1065,15 +1580,10 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             let resolvedID: String
             if let userID, ReaderMutation.validID(userID) {
                 resolvedID = userID
+            } else if let cached = resolvedUserIDs[handle.lowercased()] {
+                resolvedID = cached
             } else {
-                let userPayload = try await graphQL(
-                    operation: "UserByScreenName",
-                    variables: ["screen_name": handle, "withSafetyModeUserFields": true],
-                    features: Self.timelineFeatures,
-                    fieldToggles: nil,
-                    session: session
-                )
-                let (uid, _, _) = try ReaderXWebParsing.user(from: userPayload)
+                let (uid, _, _) = try await resolveUserProfile(handle: handle, session: session)
                 resolvedID = uid
             }
             let isFollowers: Bool
@@ -1101,7 +1611,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             url.percentEncodedQuery = url.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
             guard let endpoint = url.url else { throw ReaderFailure.malformed }
             let request = await readRequest(endpoint, bearer: bearer, session: session)
-            let (data, response) = try await transport.send(request)
+            let (data, response) = try await sendGoverned(request, bucket: "search/typeahead")
             try validate(status: response.statusCode)
             guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let users = result["users"] as? [[String: Any]] else { throw ReaderFailure.malformed }
@@ -1119,17 +1629,18 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             }
             return try await search(term, order: order, cursor: cursor, session: session)
         case .profile(let handle, let tab):
-            var lookup: [String: Any] = ["withSafetyModeUserFields": true]
-            if let handle { lookup["screen_name"] = handle }
-            else if let id = session.userID { lookup["userId"] = id }
-            else { throw ReaderFailure.forbidden }
-            let user = try await graphQL(operation: handle == nil ? "UserByRestId" : "UserByScreenName",
-                                         variables: lookup, features: Self.timelineFeatures,
-                                         fieldToggles: nil, session: session)
-            let (uid, author, details) = try ReaderXWebParsing.user(from: user)
-            if handle == nil, uid != session.userID { throw ReaderFailure.forbidden }
-            profile = author
-            profileDetails = details
+            let uid: String
+            if cursor != nil, handle == nil {
+                guard let id = session.userID else { throw ReaderFailure.forbidden }
+                uid = id
+            } else if cursor != nil, let handle, let cachedUID = resolvedUserIDs[handle.lowercased()] {
+                uid = cachedUID
+            } else {
+                let (resolvedUID, author, details) = try await resolveUserProfile(handle: handle, session: session)
+                uid = resolvedUID
+                profile = author
+                profileDetails = details
+            }
             switch tab {
             case .posts:
                 operation = "UserTweets"
@@ -1264,6 +1775,67 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         return ReaderSectionPage(searchScope: scope, posts: posts, references: references + page.posts)
     }
 
+    private func resolveUserProfile(
+        handle: String?,
+        session: ReaderXWebSession
+    ) async throws -> (String, ReaderPost.Author, ReaderProfileDetails) {
+        let cacheKey: String
+        var lookup: [String: Any] = ["withSafetyModeUserFields": true]
+        if let handle {
+            cacheKey = "handle:\(handle.lowercased())"
+            lookup["screen_name"] = handle
+        } else if let id = session.userID {
+            cacheKey = "id:\(id)"
+            lookup["userId"] = id
+        } else {
+            throw ReaderFailure.forbidden
+        }
+
+        let currentTime = now()
+        if policy.profileCacheTTL > 0,
+           let cached = cachedProfiles[cacheKey],
+           currentTime.timeIntervalSince(cached.fetchedAt) < policy.profileCacheTTL {
+            return (cached.userID, cached.author, cached.details)
+        }
+        if let existing = inFlightUserLookups[cacheKey] {
+            return try await existing.value
+        }
+
+        let op = handle == nil ? "UserByRestId" : "UserByScreenName"
+        let lookupVars = lookup
+        let task = Task<(String, ReaderPost.Author, ReaderProfileDetails), Error> {
+            let user = try await self.graphQL(
+                operation: op,
+                variables: lookupVars,
+                features: Self.timelineFeatures,
+                fieldToggles: nil,
+                session: session
+            )
+            let parsed = try ReaderXWebParsing.user(from: user)
+            if handle == nil, parsed.0 != session.userID { throw ReaderFailure.forbidden }
+            return parsed
+        }
+        inFlightUserLookups[cacheKey] = task
+        defer { inFlightUserLookups.removeValue(forKey: cacheKey) }
+
+        let (resolvedUID, author, details) = try await task.value
+        resolvedUserIDs[author.handle.lowercased()] = resolvedUID
+        if let handle { resolvedUserIDs[handle.lowercased()] = resolvedUID }
+        if policy.profileCacheTTL > 0 {
+            if cachedProfiles.count > 128 {
+                let cutoff = now().addingTimeInterval(-policy.profileCacheTTL)
+                cachedProfiles = cachedProfiles.filter { $0.value.fetchedAt > cutoff }
+            }
+            let entry = CachedProfile(userID: resolvedUID, author: author, details: details, fetchedAt: now())
+            cachedProfiles["id:\(resolvedUID)"] = entry
+            cachedProfiles["handle:\(author.handle.lowercased())"] = entry
+            if let handle {
+                cachedProfiles["handle:\(handle.lowercased())"] = entry
+            }
+        }
+        return (resolvedUID, author, details)
+    }
+
     private func notifications(session: ReaderXWebSession, cursor: String?) async throws -> ReaderSectionPage {
         let current = try await ensureRegistry(session: session, force: false)
         guard let bearer = current.bearer,
@@ -1276,7 +1848,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         url.queryItems = items
         guard let endpoint = url.url else { throw ReaderFailure.unavailable }
         let request = await readRequest(endpoint, bearer: bearer, session: session)
-        let (data, response) = try await transport.send(request)
+        let (data, response) = try await sendGoverned(request, bucket: "notifications/all")
         try validate(status: response.statusCode)
         return try ReaderXWebParsing.notifications(from: data)
     }
@@ -1286,12 +1858,27 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         guard let bearer = current.bearer else { throw ReaderFailure.unavailable }
         if let guideURL = URL(string: "https://api.x.com/2/guide.json?include_profile_interstitial_type=1&include_blocking=1&include_blocked_by=1&include_followed_by=1&include_want_retweets=1&include_mute_edge=1&include_can_dm=1&skip_status=1&cards_platform=Web-12&include_cards=1&include_ext_alt_text=true&include_quote_count=true&include_reply_count=1&tweet_mode=extended&include_entities=true&include_user_entities=true&include_ext_media_color=true&send_error_codes=true&simple_quoted_tweet=true&count=20&candidate_source=trends&include_page_configuration=false&entity_tokens=false") {
             let req = await readRequest(guideURL, bearer: bearer, session: session)
-            if let (data, resp) = try? await transport.send(req), (200...299).contains(resp.statusCode),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                let parsed = ReaderXWebParsing.trends(from: obj)
-                if !parsed.isEmpty {
-                    return ReaderSectionPage(trends: parsed)
+            do {
+                let (data, resp) = try await sendGoverned(req, bucket: "guide")
+                if resp.statusCode == 429 {
+                    throw HTTPFailure(failure: .limited, status: 429)
                 }
+                if resp.statusCode == 401 || resp.statusCode == 403 {
+                    throw HTTPFailure(failure: .forbidden, status: resp.statusCode)
+                }
+                if (200...299).contains(resp.statusCode),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    let parsed = ReaderXWebParsing.trends(from: obj)
+                    if !parsed.isEmpty {
+                        return ReaderSectionPage(trends: parsed)
+                    }
+                }
+            } catch let http as HTTPFailure where http.failure == .limited || http.failure == .forbidden {
+                throw http
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Fall back to ExplorePage only on non-auth, non-rate-limit errors.
             }
         }
         let payload = try await graphQL(
@@ -1310,18 +1897,29 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         features: String?,
         fieldToggles: String?,
         session: ReaderXWebSession,
-        forcePOST: Bool = false
+        forcePOST: Bool = false,
+        isMutation: Bool = false
     ) async throws -> [String: Any] {
-        var allowSchemaHeal = true
+        var remainingSchemaHeals = 2
         var allowRefresh = true
         var forceRefreshNext = false
-        if let until = rateLimitedUntil[operation], until > Date() {
+        var dynamicFeaturesBase = features
+        let entryTime = now()
+        if isBucketBlocked(operation, at: entryTime) {
             throw HTTPFailure(failure: .limited, status: 429)
+        }
+        if !isMutation, let until = unsupportedOperations[operation], until > entryTime {
+            if operation == Self.searchOperation { throw SearchError.endpointMissing }
+            throw HTTPFailure(failure: .unavailable, status: 404)
         }
         while true {
             let current: ReaderXWebRegistry
             do {
-                current = try await ensureRegistry(session: session, force: forceRefreshNext)
+                current = try await ensureRegistry(
+                    session: session,
+                    force: forceRefreshNext,
+                    requiredOperation: forceRefreshNext ? operation : nil
+                )
             } catch let http as HTTPFailure where http.failure == .forbidden || http.failure == .limited {
                 throw http
             } catch ReaderFailure.forbidden {
@@ -1344,42 +1942,49 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                     effectiveVariables[key] = value
                 }
             }
-            let effectiveFeatures = features.map {
+            let effectiveFeatures = dynamicFeaturesBase.map {
                 ReaderXWebRegistryParser.mergedFeaturesJSON(base: $0, extras: current.extraFeatures)
             }
-            guard let request = await makeRequest(
-                operation: operation,
-                queryID: queryID,
-                variables: effectiveVariables,
-                features: effectiveFeatures,
-                fieldToggles: fieldToggles,
-                bearer: bearer,
-                session: session,
-                forcePOST: forcePOST
-            ) else { throw ReaderFailure.unavailable }
-
-            let (data, http) = try await transport.send(request)
-            if http.statusCode == 429 {
-                recordRateLimit(operation: operation, response: http)
+            let (data, http) = try await sendWithCSRFRetry(
+                bucket: operation,
+                session: session
+            ) { activeSession in
+                guard let req = await self.makeRequest(
+                    operation: operation,
+                    queryID: queryID,
+                    variables: effectiveVariables,
+                    features: effectiveFeatures,
+                    fieldToggles: fieldToggles,
+                    bearer: bearer,
+                    session: activeSession,
+                    forcePOST: forcePOST
+                ) else { throw ReaderFailure.unavailable }
+                return req
             }
             let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            if operation == Self.searchOperation, http.statusCode == 404,
-               !allowRefresh { throw SearchError.endpointMissing }
+            if http.statusCode == 404, !allowRefresh {
+                if !isMutation, Self.optionalOperations.contains(operation), policy.unsupportedOperationTTL > 0 {
+                    unsupportedOperations[operation] = now().addingTimeInterval(policy.unsupportedOperationTTL)
+                }
+                if operation == Self.searchOperation { throw SearchError.endpointMissing }
+            }
 
-            if allowSchemaHeal,
+            if remainingSchemaHeals > 0,
                [400, 422].contains(http.statusCode) || isQueryError(object) {
                 var healed = false
-                if features != nil {
-                    let missing = ReaderXWebRegistryParser.missingFeatures(in: object)
-                    if !missing.isEmpty {
-                        if registry.extraFeatures.count >= 64 {
-                            // Evict oldest accumulated flags so 422 self-healing never freezes permanently.
-                            registry.extraFeatures.removeAll()
-                        }
-                        for key in missing where registry.extraFeatures[key] == nil && registry.extraFeatures.count < 64 {
-                            registry.extraFeatures[key] = false
-                            healed = true
-                        }
+                let missing = ReaderXWebRegistryParser.missingFeatures(in: object)
+                if !missing.isEmpty {
+                    if dynamicFeaturesBase == nil {
+                        dynamicFeaturesBase = "{}"
+                        healed = true
+                    }
+                    if registry.extraFeatures.count >= 64 {
+                        // Evict oldest accumulated flags so 422 self-healing never freezes permanently.
+                        registry.extraFeatures.removeAll()
+                    }
+                    for key in missing where registry.extraFeatures[key] == nil && registry.extraFeatures.count < 64 {
+                        registry.extraFeatures[key] = false
+                        healed = true
                     }
                 }
                 let missingVars = ReaderXWebRegistryParser.missingBooleanVariables(in: object)
@@ -1396,40 +2001,130 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                     storage?.saveRegistry(registry)
                     diagnostics?.record(operation: .bootstrap, elapsedMs: 0,
                                         outcome: .schemaRetry(http: http.statusCode))
-                    allowSchemaHeal = false
+                    remainingSchemaHeals -= 1
                     continue
                 }
             }
 
             let retryable = [404, 422].contains(http.statusCode) || isQueryError(object)
             if retryable, allowRefresh {
-                diagnostics?.record(operation: .bootstrap, elapsedMs: 0,
-                                    outcome: .registryRefresh(http: http.statusCode))
-                await onInvalidateTransaction?()
-                allowRefresh = false
-                forceRefreshNext = true
-                continue
+                let currentNow = now()
+                let isWriteOp = isMutation || Self.writeOperations.contains(operation)
+                let lastRefresh = isWriteOp ? lastWriteRefreshAttemptAt : lastForceRefreshAttemptAt
+                let cooldown = isWriteOp ? min(policy.registryRefreshCooldown, 60) : policy.registryRefreshCooldown
+                let canForceRefresh = !isBucketBlocked(Self.bootstrapBucket, at: currentNow)
+                    && (lastRefresh == nil || currentNow.timeIntervalSince(lastRefresh!) >= cooldown)
+                if canForceRefresh {
+                    diagnostics?.record(operation: .bootstrap, elapsedMs: 0,
+                                        outcome: .registryRefresh(http: http.statusCode))
+                    if isWriteOp {
+                        lastWriteRefreshAttemptAt = currentNow
+                    } else {
+                        lastForceRefreshAttemptAt = currentNow
+                    }
+                    allowRefresh = false
+                    forceRefreshNext = true
+                    continue
+                } else {
+                    if http.statusCode == 404 {
+                        if !isMutation, Self.optionalOperations.contains(operation), policy.unsupportedOperationTTL > 0 {
+                            unsupportedOperations[operation] = currentNow.addingTimeInterval(policy.unsupportedOperationTTL)
+                        }
+                        if operation == Self.searchOperation { throw SearchError.endpointMissing }
+                    }
+                }
             }
-            return try decode(object, status: http.statusCode, rawData: data, response: http)
+            do {
+                return try decode(
+                    object,
+                    status: http.statusCode,
+                    rawData: data,
+                    response: http,
+                    mutationOperation: isMutation ? operation : nil
+                )
+            } catch let failure as HTTPFailure where failure.failure == .limited && http.statusCode != 429 {
+                recordBodyRateLimit(bucket: operation, response: http)
+                throw failure
+            } catch let mutation as MutationFailure where mutation.writeError == .limited && http.statusCode != 429 {
+                recordBodyRateLimit(bucket: operation, response: http)
+                throw mutation
+            }
         }
     }
 
-    private func recordRateLimit(operation: String, response: HTTPURLResponse) {
-        let now = Date()
-        if let retryAfter = response.value(forHTTPHeaderField: "Retry-After"),
-           let seconds = TimeInterval(retryAfter.trimmingCharacters(in: .whitespacesAndNewlines)),
-           seconds.isFinite, seconds > 0 {
-            rateLimitedUntil[operation] = now.addingTimeInterval(min(900, max(5, seconds)))
-            return
+    private func effectiveSession(_ base: ReaderXWebSession) -> ReaderXWebSession {
+        guard let rotated = rotatedCSRFToken,
+              !rotated.isEmpty,
+              rotatedCSRFSource == base.csrfToken,
+              rotated != base.csrfToken else {
+            return base
         }
-        if let resetRaw = response.value(forHTTPHeaderField: "x-rate-limit-reset"),
-           let epoch = TimeInterval(resetRaw.trimmingCharacters(in: .whitespacesAndNewlines)),
-           epoch > now.timeIntervalSince1970 {
-            let delay = min(900, max(5, epoch - now.timeIntervalSince1970))
-            rateLimitedUntil[operation] = now.addingTimeInterval(delay)
-            return
+        let updatedCookie = Self.replacingCookie(named: "ct0", with: rotated, in: base.cookieHeader)
+        return ReaderXWebSession(cookieHeader: updatedCookie, csrfToken: rotated, userID: base.userID)
+    }
+
+    private static func replacingCookie(named name: String, with value: String, in header: String) -> String {
+        var replaced = false
+        var parts = header.split(separator: ";").map { raw -> String in
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("\(name)=") {
+                replaced = true
+                return "\(name)=\(value)"
+            }
+            return trimmed
+        }.filter { !$0.isEmpty }
+        if !replaced {
+            parts.append("\(name)=\(value)")
         }
-        rateLimitedUntil[operation] = now.addingTimeInterval(30)
+        return parts.joined(separator: "; ")
+    }
+
+    private static func extractRotatedCSRFToken(from response: HTTPURLResponse) -> String? {
+        guard let url = response.url else { return nil }
+        var headers: [String: String] = [:]
+        for (rawKey, rawValue) in response.allHeaderFields {
+            guard let key = rawKey as? String, let value = rawValue as? String else { continue }
+            headers[key] = value
+        }
+        for cookie in HTTPCookie.cookies(withResponseHeaderFields: headers, for: url) {
+            if cookie.name == "ct0", !cookie.value.isEmpty {
+                return cookie.value
+            }
+        }
+        return nil
+    }
+
+    private static func responseContainsCSRFError(_ data: Data) -> Bool {
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let errors = object["errors"] as? [[String: Any]] else { return false }
+        return errors.contains { error in
+            if (error["code"] as? Int) == 353 { return true }
+            let message = (error["message"] as? String ?? "").lowercased()
+            return message.contains("csrf")
+        }
+    }
+
+    private func sendWithCSRFRetry(
+        bucket: String,
+        session: ReaderXWebSession,
+        exemptFromPacing: Bool = false,
+        buildRequest: (ReaderXWebSession) async throws -> URLRequest
+    ) async throws -> (Data, HTTPURLResponse) {
+        let initialSession = effectiveSession(session)
+        let firstRequest = try await buildRequest(initialSession)
+        let (data, response) = try await sendGoverned(firstRequest, bucket: bucket, exemptFromPacing: exemptFromPacing)
+        guard response.statusCode == 403,
+              Self.responseContainsCSRFError(data),
+              let freshToken = Self.extractRotatedCSRFToken(from: response),
+              freshToken != initialSession.csrfToken else {
+            return (data, response)
+        }
+        rotatedCSRFSource = session.csrfToken
+        rotatedCSRFToken = freshToken
+        await sessions.updateCSRFToken(freshToken)
+        let refreshedSession = effectiveSession(session)
+        let retryRequest = try await buildRequest(refreshedSession)
+        return try await sendGoverned(retryRequest, bucket: bucket, exemptFromPacing: true)
     }
 
     private func makeRequest(
@@ -1491,13 +2186,14 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         bearer: String,
         session: ReaderXWebSession
     ) async -> URLRequest {
+        let activeSession = effectiveSession(session)
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.httpShouldHandleCookies = false
         request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
-        request.setValue(session.cookieHeader, forHTTPHeaderField: "Cookie")
-        request.setValue(session.csrfToken, forHTTPHeaderField: "x-csrf-token")
+        request.setValue(activeSession.cookieHeader, forHTTPHeaderField: "Cookie")
+        request.setValue(activeSession.csrfToken, forHTTPHeaderField: "x-csrf-token")
         request.setValue("OAuth2Session", forHTTPHeaderField: "x-twitter-auth-type")
         request.setValue("yes", forHTTPHeaderField: "x-twitter-active-user")
         request.setValue(Self.clientLanguage, forHTTPHeaderField: "x-twitter-client-language")
@@ -1511,7 +2207,8 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             request.httpBody = body
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        if let value = await transactionID?(method, url.path), !value.isEmpty {
+        if ReaderXWebTransactionParser.shouldAttachTransactionID(to: url),
+           let value = await transactionID?(method, url.path), !value.isEmpty {
             request.setValue(value, forHTTPHeaderField: "x-client-transaction-id")
         }
         return request
@@ -1527,12 +2224,89 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         }
     }
 
+    private static func isIdempotentMutationSuccess(
+        errors: [[String: Any]],
+        operation: String
+    ) -> Bool {
+        let codes = Set(errors.compactMap { $0["code"] as? Int })
+        let messages = errors.compactMap { ($0["message"] as? String)?.lowercased() }
+        switch operation {
+        case "FavoriteTweet":
+            return codes.contains(139) || messages.contains { $0.contains("already favorited") }
+        case "CreateRetweet":
+            return codes.contains(327) || messages.contains { $0.contains("already retweeted") }
+        case "CreateBookmark":
+            return messages.contains { $0.contains("already bookmarked") }
+        case "UnfavoriteTweet":
+            return messages.contains { $0.contains("not favorited") || $0.contains("already unfavorited") }
+        case "DeleteRetweet":
+            return messages.contains { $0.contains("not retweeted") || $0.contains("already unretweeted") }
+        case "DeleteBookmark":
+            return messages.contains { $0.contains("not bookmarked") || $0.contains("bookmark does not exist") }
+        default:
+            return false
+        }
+    }
+
+    private static func classifyMutationErrors(
+        _ errors: [[String: Any]],
+        operation: String?
+    ) -> ReaderWriteError? {
+        let codes = Set(errors.compactMap { $0["code"] as? Int })
+        let messages = errors.compactMap { ($0["message"] as? String)?.lowercased() }
+        if !codes.isDisjoint(with: [32, 64, 239, 326, 353]) {
+            return .authorization
+        }
+        if !codes.isDisjoint(with: [88, 185, 344]) {
+            return .limited
+        }
+        if codes.contains(226) || messages.contains(where: { $0.contains("automated") }) {
+            return .antiAutomation
+        }
+        if codes.contains(187) || messages.contains(where: { $0.contains("duplicate") }) {
+            return .duplicate
+        }
+        if codes.contains(186) || messages.contains(where: { $0.contains("bit shorter") || $0.contains("too long") }) {
+            return .tooLong
+        }
+        if codes.contains(433) || messages.contains(where: { $0.contains("restricted who can reply") || $0.contains("reply") && $0.contains("not allowed") }) {
+            return .replyRestricted
+        }
+        if !codes.isDisjoint(with: [136, 144, 179, 385]) {
+            return .unavailableTarget
+        }
+        if !codes.isDisjoint(with: [158, 160, 162, 386]) {
+            return .rejected
+        }
+        if operation != nil && !errors.isEmpty {
+            return .rejected
+        }
+        return nil
+    }
+
     private func decode(
         _ object: [String: Any]?,
         status: Int,
         rawData: Data? = nil,
-        response: HTTPURLResponse? = nil
+        response: HTTPURLResponse? = nil,
+        mutationOperation: String? = nil
     ) throws -> [String: Any] {
+        if let mutationOperation, !(200...299).contains(status) {
+            if let errors = object?["errors"] as? [[String: Any]], !errors.isEmpty,
+               let classified = Self.classifyMutationErrors(errors, operation: mutationOperation) {
+                throw MutationFailure(writeError: classified, status: status)
+            }
+            if status == 401 || status == 403 {
+                throw MutationFailure(writeError: .authorization, status: status)
+            }
+            if status == 429 {
+                throw MutationFailure(writeError: .limited, status: 429)
+            }
+            if (400..<500).contains(status) {
+                throw MutationFailure(writeError: .rejected, status: status)
+            }
+            throw MutationFailure(writeError: .unknown, status: status)
+        }
         try validate(status: status)
         if let responsePath = response?.url?.path.lowercased(),
            responsePath.contains("/i/flow/login") || responsePath == "/login" {
@@ -1546,9 +2320,22 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             }
             throw ReaderFailure.malformed
         }
+        let dataMap = object["data"] as? [String: Any]
+        let hasData = (dataMap?.isEmpty == false)
         if let errors = object["errors"] as? [[String: Any]], !errors.isEmpty {
-            let codes = Set(errors.compactMap { $0["code"] as? Int })
-            if object["data"] == nil {
+            if let mutationOperation {
+                if Self.isIdempotentMutationSuccess(errors: errors, operation: mutationOperation) {
+                    return object
+                }
+                if mutationOperation == "CreateTweet" && Self.extractCreatedTweetID(from: object) != nil {
+                    return object
+                }
+                if !hasData, let classified = Self.classifyMutationErrors(errors, operation: mutationOperation) {
+                    throw MutationFailure(writeError: classified, status: status)
+                }
+            }
+            if !hasData {
+                let codes = Set(errors.compactMap { $0["code"] as? Int })
                 if !codes.isDisjoint(with: [32, 64, 239, 326, 353]) {
                     throw HTTPFailure(failure: .forbidden, status: status)
                 }
@@ -1558,7 +2345,11 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                 throw ReaderFailure.malformed
             }
         }
-        guard let data = object["data"] as? [String: Any], !data.isEmpty else {
+        if mutationOperation != nil && dataMap != nil {
+            // Void/toggle mutations (like/bookmark/delete) may return HTTP 200 with `"data":{}` and no errors.
+            return object
+        }
+        guard hasData else {
             throw ReaderFailure.malformed
         }
         return object
@@ -1573,14 +2364,23 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         }
     }
 
-    private func ensureRegistry(session: ReaderXWebSession, force: Bool) async throws -> ReaderXWebRegistry {
+    private func ensureRegistry(
+        session: ReaderXWebSession,
+        force: Bool,
+        requiredOperation: String? = nil
+    ) async throws -> ReaderXWebRegistry {
+        let currentNow = now()
         if !force, registry.bearer != nil,
            let synced = registry.syncedAt,
-           Date().timeIntervalSince(synced) < registryLifetime {
+           currentNow.timeIntervalSince(synced) < registryLifetime {
             return registry
         }
+        if isBucketBlocked(Self.bootstrapBucket, at: currentNow) {
+            if registry.bearer != nil { return registry }
+            throw HTTPFailure(failure: .limited, status: 429)
+        }
         if let task = refreshTask { return try await task.value }
-        let task = Task { try await self.fetchRegistry(session: session) }
+        let task = Task { try await self.fetchRegistry(session: session, requiredOperation: requiredOperation) }
         refreshTask = task
         defer { refreshTask = nil }
         let fresh = try await task.value
@@ -1589,17 +2389,26 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         return fresh
     }
 
-    private func fetchRegistry(session: ReaderXWebSession) async throws -> ReaderXWebRegistry {
+    private func fetchRegistry(
+        session: ReaderXWebSession,
+        requiredOperation: String? = nil
+    ) async throws -> ReaderXWebRegistry {
         let started = ProcessInfo.processInfo.systemUptime
         guard let homeURL = URL(string: "https://x.com/home") else { throw ReaderFailure.unavailable }
+        let activeSession = effectiveSession(session)
         var home = URLRequest(url: homeURL)
         home.httpShouldHandleCookies = false
         home.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         home.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
-        home.setValue(session.cookieHeader, forHTTPHeaderField: "Cookie")
+        home.setValue(activeSession.cookieHeader, forHTTPHeaderField: "Cookie")
         let (homeData, homeResponse): (Data, HTTPURLResponse)
         do {
-            (homeData, homeResponse) = try await transport.send(home)
+            (homeData, homeResponse) = try await sendGoverned(home, bucket: Self.bootstrapBucket)
+        } catch let http as HTTPFailure {
+            let elapsed = Int(max(0, ProcessInfo.processInfo.systemUptime - started) * 1000)
+            diagnostics?.record(operation: .bootstrap, elapsedMs: elapsed,
+                                outcome: .failed(failure: http.failure, http: http.status, error: nil))
+            throw http
         } catch {
             let elapsed = Int(max(0, ProcessInfo.processInfo.systemUptime - started) * 1000)
             diagnostics?.record(operation: .bootstrap, elapsedMs: elapsed,
@@ -1611,12 +2420,16 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             let elapsed = Int(max(0, ProcessInfo.processInfo.systemUptime - started) * 1000)
             let failure: ReaderFailure = (homeResponse.statusCode == 401 || homeResponse.statusCode == 403)
                 ? .forbidden : (homeResponse.statusCode == 429 ? .limited : .unavailable)
+            if failure == .forbidden {
+                await onInvalidateTransaction?()
+            }
             diagnostics?.record(operation: .bootstrap, elapsedMs: elapsed,
                                 outcome: .failed(failure: failure, http: homeResponse.statusCode, error: nil))
             throw HTTPFailure(failure: failure, status: homeResponse.statusCode)
         }
 
         var dynamicIndices: [Int]?
+        var seededTransactionWithDynamicIndices = false
         if let ondemandURL = ReaderXWebTransactionParser.ondemandScriptURL(in: html) {
             var ondemandReq = URLRequest(url: ondemandURL)
             ondemandReq.httpShouldHandleCookies = false
@@ -1627,16 +2440,15 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                 dynamicIndices = ReaderXWebTransactionParser.indices(fromOndemandScript: script)
             }
         }
-        if let snapshot = ReaderXWebTransactionParser.snapshot(from: html, keyByteIndices: dynamicIndices) {
-            await onTransactionSnapshot?(snapshot)
-        }
 
         var queue = ReaderXWebRegistryParser.scriptURLs(in: html)
+        let hasXWebScripts = queue.contains { $0.path.contains("/x-web/") }
         var seen = Set<URL>()
         var ids = registry.queryIDs
         var discovered = ReaderXWebRegistryParser.queryIDs(in: html)
         var discoveredBearer = ReaderXWebRegistryParser.bearer(in: html)
-        while !queue.isEmpty, seen.count < 64 {
+        while !queue.isEmpty, seen.count < 48 {
+            if Task.isCancelled { break }
             let url = queue.removeFirst()
             guard seen.insert(url).inserted else { continue }
             var request = URLRequest(url: url)
@@ -1649,18 +2461,57 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             if discoveredBearer == nil {
                 discoveredBearer = ReaderXWebRegistryParser.bearer(in: script)
             }
-            let hasAllCoreOps = Self.coreOperations.allSatisfy { discovered[$0] != nil }
-            if (discoveredBearer ?? registry.bearer) != nil, hasAllCoreOps {
+            if dynamicIndices == nil,
+               let txURL = ReaderXWebTransactionParser.xWebTransactionScriptURL(in: script, relativeTo: url) {
+                var txReq = URLRequest(url: txURL)
+                txReq.httpShouldHandleCookies = false
+                txReq.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+                if let (txData, txResp) = try? await transport.send(txReq),
+                   (200...299).contains(txResp.statusCode),
+                   let txScript = String(data: txData, encoding: .utf8),
+                   let parsedIndices = ReaderXWebTransactionParser.indices(fromOndemandScript: txScript) {
+                    dynamicIndices = parsedIndices
+                    if let snapshot = ReaderXWebTransactionParser.snapshot(
+                        from: html,
+                        keyByteIndices: parsedIndices,
+                        loadedAt: now()
+                    ) {
+                        await onTransactionSnapshot?(snapshot)
+                        seededTransactionWithDynamicIndices = true
+                    }
+                }
+            }
+            let hasAllCoreOps = Self.coreOperations.allSatisfy { op in
+                if op == "UserRepliesTimeline" {
+                    return discovered["UserRepliesTimeline"] != nil || discovered["UserTweetsAndReplies"] != nil
+                }
+                return discovered[op] != nil
+            }
+            let hasAllWriteOps = Self.writeOperations.allSatisfy { discovered[$0] != nil }
+            let hasTargetOp = requiredOperation.map { discovered[$0] != nil } ?? true
+            let hasTxIndices = dynamicIndices != nil || !hasXWebScripts
+            if (discoveredBearer ?? registry.bearer) != nil,
+               hasAllCoreOps, hasAllWriteOps, hasTargetOp, hasTxIndices {
                 break
             }
-            for next in ReaderXWebRegistryParser.scriptURLs(in: script) where !seen.contains(next) {
+            for next in ReaderXWebRegistryParser.scriptURLs(in: script, relativeTo: url) where !seen.contains(next) {
                 queue.append(next)
             }
+        }
+
+        if !seededTransactionWithDynamicIndices,
+           let snapshot = ReaderXWebTransactionParser.snapshot(
+               from: html,
+               keyByteIndices: dynamicIndices,
+               loadedAt: now()
+           ) {
+            await onTransactionSnapshot?(snapshot)
         }
 
         var updatedExtraVars = registry.extraVariables
         for (op, newID) in discovered where ids[op] != newID {
             updatedExtraVars.removeValue(forKey: op)
+            unsupportedOperations.removeValue(forKey: op)
         }
         let updatedExtraFeatures = registry.extraFeatures.count >= 48 ? [:] : registry.extraFeatures
         ids.merge(discovered) { _, new in new }
@@ -1675,7 +2526,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         return ReaderXWebRegistry(
             queryIDs: ids,
             bearer: bearer,
-            syncedAt: Date(),
+            syncedAt: now(),
             extraFeatures: updatedExtraFeatures,
             extraVariables: updatedExtraVars
         )
@@ -1847,7 +2698,7 @@ enum ReaderXWebParsing {
                 let cType = ((content["cursorType"] as? String) ?? (content["cursor_type"] as? String))?.lowercased() ?? ""
                 if cType == "bottom" || entryID.hasPrefix("cursor-bottom"),
                    let val = content["value"] as? String, !val.isEmpty {
-                    nextCursor = val
+                    nextCursor = (val == "0" || val.hasPrefix("0|")) ? nil : val
                     continue
                 }
                 if let itemContent = content["itemContent"] as? Object,
@@ -2521,7 +3372,13 @@ enum ReaderXWebParsing {
             let isFinal = boolValue("counts_are_final") ?? false
             let endsAt = parseISO8601(stringValue("end_datetime_utc"))
             let selected = stringValue("selected_choice").flatMap(Int.init)
-            let cardURI = (card["url"] as? String) ?? (legacy["url"] as? String)
+            let candidateURIs = [
+                card["rest_id"] as? String,
+                card["url"] as? String,
+                legacy["url"] as? String,
+                stringValue("card_url")
+            ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            let cardURI = candidateURIs.first(where: { $0.hasPrefix("card://") }) ?? candidateURIs.first
             let rawCardName = legacy["name"] as? String
             return (nil, ReaderPost.Poll(choices: choices, isFinal: isFinal, endsAt: endsAt, selectedChoice: selected,
                                          cardURI: cardURI, cardName: rawCardName))

@@ -56,6 +56,8 @@ final class GoogleWebQueue {
 /// Automatic translation requests use a POST body and do not accept cookies.
 enum GoogleTranslate {
     static let languages = ["简体中文", "繁體中文", "English", "日本語", "한국어"]
+    static let fallbackBaseURL = "https://clients5.google.com/translate_a/t"
+    private static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
     private static let codes = ["简体中文": "zh-CN", "繁體中文": "zh-TW", "English": "en",
                                 "日本語": "ja", "한국어": "ko"]
 
@@ -69,6 +71,12 @@ enum GoogleTranslate {
         return url.url
     }
 
+    private static func formBody(for text: String) -> Data? {
+        let safe = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+        guard let encoded = text.addingPercentEncoding(withAllowedCharacters: safe) else { return nil }
+        return Data("q=\(encoded.replacingOccurrences(of: "%20", with: "+"))".utf8)
+    }
+
     static func request(text: String, target: String) -> URLRequest? {
         guard let code = codes[target], !text.isEmpty,
               var url = URLComponents(string: AIProvider.googleTranslate.defaultBaseURL) else { return nil }
@@ -77,15 +85,34 @@ enum GoogleTranslate {
             URLQueryItem(name: "tl", value: code), URLQueryItem(name: "dt", value: "t"),
             URLQueryItem(name: "dj", value: "1")
         ]
-        let safe = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
-        guard let endpoint = url.url,
-              let encoded = text.addingPercentEncoding(withAllowedCharacters: safe) else { return nil }
+        guard let endpoint = url.url, let body = formBody(for: text) else { return nil }
         var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.httpMethod = "POST"
         request.httpShouldHandleCookies = false
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.httpBody = Data("q=\(encoded.replacingOccurrences(of: "%20", with: "+"))".utf8)
+        request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.httpBody = body
+        return request
+    }
+
+    /// Same-vendor Google Translate secondary endpoint used when `translate_a/single` is throttled or transiently failing.
+    static func fallbackRequest(text: String, target: String) -> URLRequest? {
+        guard let code = codes[target], !text.isEmpty,
+              var url = URLComponents(string: fallbackBaseURL) else { return nil }
+        url.queryItems = [
+            URLQueryItem(name: "client", value: "dict-chrome-ex"),
+            URLQueryItem(name: "sl", value: "auto"),
+            URLQueryItem(name: "tl", value: code)
+        ]
+        guard let endpoint = url.url, let body = formBody(for: text) else { return nil }
+        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.httpMethod = "POST"
+        request.httpShouldHandleCookies = false
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.httpBody = body
         return request
     }
 
@@ -127,12 +154,26 @@ enum GoogleTranslate {
 
     static func decode(_ data: Data) -> String? {
         struct Reply: Decodable {
-            struct Sentence: Decodable { let trans: String }
+            struct Sentence: Decodable { let trans: String? }
             let sentences: [Sentence]
         }
         guard let reply = try? JSONDecoder().decode(Reply.self, from: data) else { return nil }
-        let text = reply.sentences.map(\.trans).joined()
+        let translated = reply.sentences.compactMap(\.trans)
+        guard !translated.isEmpty else { return nil }
+        let text = translated.joined()
         return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
+    }
+
+    static func decodeFallback(_ data: Data) -> String? {
+        if let pairs = try? JSONDecoder().decode([[String]].self, from: data) {
+            let text = pairs.compactMap(\.first).joined()
+            return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
+        }
+        if let strings = try? JSONDecoder().decode([String].self, from: data) {
+            let text = strings.joined()
+            return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
+        }
+        return nil
     }
 
     static func decodeCloud(_ data: Data) -> String? {

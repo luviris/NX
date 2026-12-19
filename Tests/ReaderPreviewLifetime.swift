@@ -13,7 +13,6 @@ final class ReaderXWebLiveModel: ObservableObject {
     let source: Int
     let translator = 0
     let mediaSaver = 0
-    let tokenStore = 0
     let cachedViewerID: String? = nil
     let videoQuality = 0
     let playbackOptions = 0
@@ -84,7 +83,6 @@ struct ReaderPreview: View {
     let source: Int
     var translator: Int = 0
     var mediaSaver: Int = 0
-    var tokenStore: Int = 0
     var cachedViewerID: String? = nil
     var onViewerIDResolved: ((String) -> Void)? = nil
     var playerItemFactory: Int = 0

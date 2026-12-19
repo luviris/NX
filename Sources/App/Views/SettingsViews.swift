@@ -404,7 +404,7 @@ struct ExternalShieldSettingsView: View {
             } header: {
                 Text("剪贴板链接")
             } footer: {
-                Text("开启后，回到 NX 时会提示“剪贴板有网页链接”。点“粘贴”才会读取链接。关闭后不再检测。")
+                Text("开启后，仅在启动 NX 时提示一次“剪贴板有网页链接”。点“粘贴”才会读取链接。关闭后不再检测。")
             }
         }
         .navigationTitle(NXSetting.links.rawValue)
@@ -531,7 +531,7 @@ struct AITranslationSettingsView: View {
     @ObservedObject var settings: AppSettingsStore
     var readerMode: Bool = false
 
-    private var isGoogle: Bool { settings.translation.provider.apiStyle == .googleTranslate }
+    private var isBuiltInTranslator: Bool { settings.translation.provider.isBuiltInTranslator }
     @State private var isTesting = false
     @State private var testStatusMessage: String?
     @State private var testSucceeded = false
@@ -559,7 +559,7 @@ struct AITranslationSettingsView: View {
                     }
                 }
 
-                if !isGoogle {
+                if !isBuiltInTranslator {
                     TextField("Base URL", text: $settings.translation.baseURL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -568,8 +568,12 @@ struct AITranslationSettingsView: View {
                     TextField("模型名称", text: $settings.translation.model)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                } else if settings.translation.provider == .bingTranslate {
+                    Text("无需 API Key，默认推荐。翻译时文字将发送给微软必应翻译服务，免配置且更少触发共享网络限流。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 } else if settings.translation.provider == .googleTranslate {
-                    Text("无需 API Key。翻译时文字将发送给谷歌翻译网页服务，服务繁忙时可能暂时限制请求。")
+                    Text("无需 API Key。翻译时文字将发送给谷歌翻译网页服务；若共享出口触发限流，建议改用微软必应翻译或配置 AI 模型。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 } else {
@@ -579,7 +583,7 @@ struct AITranslationSettingsView: View {
                 }
             }
 
-            if settings.translation.provider != .googleTranslate { keySection }
+            if settings.translation.provider.requiresAPIKey { keySection }
 
             Section("连接测试") {
                 Button {
@@ -606,14 +610,19 @@ struct AITranslationSettingsView: View {
                             .foregroundStyle(testSucceeded ? Color.secondary : Color.red)
                     }
                     if !testSucceeded {
-                        GoogleTranslationPageButton(text: "Hello, world!", settings: settings)
+                        FreeTranslationPageButton(text: "Hello, world!", settings: settings)
+                        if settings.translation.provider == .googleTranslate {
+                            Button("改用微软必应翻译（推荐）") {
+                                settings.selectProvider(.bingTranslate)
+                            }
+                        }
                     }
                 }
             }
 
             Section("翻译偏好") {
                 Picker("目标语言", selection: $settings.translation.targetLanguage) {
-                    ForEach(GoogleTranslate.languages, id: \.self) { lang in
+                    ForEach(BingTranslate.languages, id: \.self) { lang in
                         Text(lang).tag(lang)
                     }
                 }
@@ -621,7 +630,7 @@ struct AITranslationSettingsView: View {
                 .id(NXSetting.translateTo)
                 Toggle("推文内嵌显示翻译（关闭则弹窗）", isOn: $settings.enhancements.inlineTranslation)
 
-                if !isGoogle {
+                if !isBuiltInTranslator {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("系统提示词 (System Prompt)")
                             .font(.caption)

@@ -19,7 +19,7 @@ struct ReaderList: UIViewControllerRepresentable {
 
     func updateUIViewController(_ controller: Controller, context: Context) {
         controller.onScrollCollapse = onScrollCollapse
-        controller.update(store, actions: actions, scrollRequest: scrollRequest, scrollTargetID: scrollTargetID)
+        controller.scheduleUpdateFromSwiftUI(store, actions: actions, scrollRequest: scrollRequest, scrollTargetID: scrollTargetID)
     }
 
     @MainActor
@@ -63,7 +63,6 @@ struct ReaderList: UIViewControllerRepresentable {
             let collapsedReason: String?
             let hasGap: Bool
             let loadingGap: Bool
-            let isRead: Bool
         }
         private static let maxCachedHeights = 400
         private static let readableColumnMaxWidth: CGFloat = 720
@@ -79,18 +78,27 @@ struct ReaderList: UIViewControllerRepresentable {
         private var appliedStorePosition: ReaderPosition?
         fileprivate var lastScrollRequest = 0
         private var appeared = false
+        private var isAppearing = false
         private var saveTask: Task<Void, Never>?
         private var saveDeadline: CFAbsoluteTime = 0
         private var isProgrammaticScrolling = false
         private weak var store: ReaderStore?
         private var actions: ReaderActions?
+        private var appliedStyle: ReaderStyle?
         private let footer = UIButton(type: .system)
         private var displayingNewRows = false
         private var displayedSession: UUID?
         private var appliedRevision: UInt64?
         private var moving = false
         private var deferredUpdate: (ReaderActions, Int, String?)?
+        private var pendingSwiftUIUpdate: (ReaderStore, ReaderActions, Int, String?)?
+        private var scheduledSwiftUIFlush = false
         private var queuedCursor: String?
+        private var lastPrefetchAt: CFAbsoluteTime = 0
+
+        deinit {
+            saveTask?.cancel()
+        }
 
         private var isNetworkLane: Bool {
             column == .following || column == .recommended
@@ -178,7 +186,10 @@ struct ReaderList: UIViewControllerRepresentable {
 
         @discardableResult
         private func restore(_ anchor: ReaderPosition) -> Bool {
-            guard let row = rows.firstIndex(where: { $0.entry.id == anchor.id }) else { return false }
+            guard isViewLoaded, tableView.window != nil, tableView.bounds.height > 0,
+                  let row = rows.firstIndex(where: { $0.entry.id == anchor.id }),
+                  tableView.numberOfRows(inSection: 0) == rows.count,
+                  row < tableView.numberOfRows(inSection: 0) else { return false }
             let index = IndexPath(row: row, section: 0)
             let inset = tableView.adjustedContentInset
             // Resolve new self-sizing rows before computing the final offset.
@@ -193,11 +204,18 @@ struct ReaderList: UIViewControllerRepresentable {
             return true
         }
 
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            isAppearing = true
+            flushPendingSwiftUIUpdateIfVisible()
+        }
+
         override func viewWillDisappear(_ animated: Bool) {
             stopHiddenMovie(leaving: true)
             if moving { finishScrolling() }
             savePosition()
             appeared = false
+            isAppearing = false
             syncScrollsToTop()
             super.viewWillDisappear(animated)
             returnAnchor = anchor
@@ -205,14 +223,41 @@ struct ReaderList: UIViewControllerRepresentable {
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
-            if let saved = returnAnchor ?? store?.position(in: column), !tableView.isDragging {
+            isAppearing = false
+            appeared = true
+            flushPendingSwiftUIUpdateIfVisible()
+            if let saved = returnAnchor ?? store?.position(in: column), !tableView.isDragging,
+               tableView.window != nil, !rows.isEmpty {
                 tableView.layoutIfNeeded()
                 if restore(saved) { appliedStorePosition = saved }
             }
             returnAnchor = nil
-            appeared = true
             syncScrollsToTop()
             autoPlayBestVisibleVideoIfNeeded()
+            autoTranslateVisibleRowsIfSettled()
+        }
+
+        func scheduleUpdateFromSwiftUI(_ store: ReaderStore, actions: ReaderActions, scrollRequest: Int, scrollTargetID: String? = nil) {
+            self.store = store
+            if self.actions == nil {
+                self.actions = actions
+            }
+            pendingSwiftUIUpdate = (store, actions, scrollRequest, scrollTargetID)
+            guard appeared || isAppearing, isViewLoaded, tableView.window != nil else { return }
+            guard !scheduledSwiftUIFlush else { return }
+            scheduledSwiftUIFlush = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.scheduledSwiftUIFlush = false
+                self.flushPendingSwiftUIUpdateIfVisible()
+            }
+        }
+
+        private func flushPendingSwiftUIUpdateIfVisible() {
+            guard appeared || isAppearing, isViewLoaded, tableView.window != nil,
+                  let (store, actions, scrollRequest, scrollTargetID) = pendingSwiftUIUpdate else { return }
+            pendingSwiftUIUpdate = nil
+            update(store, actions: actions, scrollRequest: scrollRequest, scrollTargetID: scrollTargetID)
         }
 
         @objc private func savePosition() { rememberPosition(manual: false) }
@@ -257,6 +302,20 @@ struct ReaderList: UIViewControllerRepresentable {
             }
             if let row = tableView.indexPathsForVisibleRows?.map(\.row).max() { prefetch(near: row) }
             autoPlayBestVisibleVideoIfNeeded()
+            autoTranslateVisibleRowsIfSettled()
+        }
+
+        private func autoTranslateVisibleRowsIfSettled() {
+            guard appeared, !moving, !displayingNewRows,
+                  UIApplication.shared.applicationState == .active,
+                  let autoTranslate = actions?.autoTranslateOnDwell else { return }
+            for indexPath in (tableView.indexPathsForVisibleRows ?? []).sorted()
+            where rows.indices.contains(indexPath.row) {
+                let row = rows[indexPath.row]
+                if row.collapsedReason == nil {
+                    autoTranslate(row.post)
+                }
+            }
         }
 
         private func autoPlayBestVisibleVideoIfNeeded() {
@@ -374,6 +433,7 @@ struct ReaderList: UIViewControllerRepresentable {
             if displayedSession != store.generation {
                 displayedSession = store.generation
                 appliedRevision = nil
+                appliedStyle = nil
                 returnAnchor = nil
                 appliedStorePosition = nil
                 deferredUpdate = nil
@@ -383,7 +443,8 @@ struct ReaderList: UIViewControllerRepresentable {
                 deferredUpdate = (actions, scrollRequest, scrollTargetID)
                 return
             }
-            let styleChanged = self.actions?.style != actions.style
+            let previousStyle = appliedStyle
+            let styleChanged = previousStyle != actions.style
             self.actions = actions
             // Busy indicators, timers, read counts and navigation do not change card content.
             let next: [Row]
@@ -401,14 +462,13 @@ struct ReaderList: UIViewControllerRepresentable {
                                translationHidden: store.hiddenTranslations.contains(post.id),
                                collapsedReason: item.collapsedReason,
                                hasGap: timelineState?.gaps[entry.id] != nil,
-                               loadingGap: timelineState?.loadingGaps.contains(entry.id) == true,
-                               isRead: store.isPostRead(post.id))
+                               loadingGap: timelineState?.loadingGaps.contains(entry.id) == true)
                 }
                 appliedRevision = store.listRevision
             }
             if styleChanged || rows != next {
                 let previous = rows
-                let saved = anchor
+                let saved = returnAnchor ?? anchor
                 let diff = Self.diffOperation(
                     previousIDs: previous.map(\.entry.id),
                     nextIDs: next.map(\.entry.id)
@@ -418,23 +478,35 @@ struct ReaderList: UIViewControllerRepresentable {
                     return false
                 }()
                 var restoredForAccessibility = false
+                let canApplyIncrementalDiff = !styleChanged
+                    && tableView.window != nil
+                    && tableView.numberOfRows(inSection: 0) == previous.count
                 rows = next
                 displayingNewRows = true
                 UIView.performWithoutAnimation {
                     if styleChanged {
                         heights.removeAll()
-                        // Page-style tabs can retain the traits from when this table was first hosted.
                         let style = actions.style
-                        traitOverrides.userInterfaceStyle = UIUserInterfaceStyle(style.scheme)
-                        traitOverrides.accessibilityContrast = UIAccessibilityContrast(style.contrast)
-                        traitOverrides.preferredContentSizeCategory = UIContentSizeCategory(style.typeSize)
+                        appliedStyle = style
                         tableView.backgroundColor = style.surface.canvasUIColor
                         tableView.separatorColor = .label.withAlphaComponent(style.contrast == .increased ? 0.24 : 0.1)
                         updateSeparatorInsets()
                         refreshControl?.tintColor = UIColor(style.tint)
                         footer.tintColor = UIColor(style.tint)
+                        // Sync UIKit row count before trait updates so data-source queries never see stale indices.
                         tableView.reloadData()
-                    } else {
+                        // Page-style tabs can retain the traits from when this table was first hosted.
+                        // Never read traitOverrides getters directly (UIKit throws if no override is set yet).
+                        if previousStyle?.scheme != style.scheme {
+                            traitOverrides.userInterfaceStyle = UIUserInterfaceStyle(style.scheme)
+                        }
+                        if previousStyle?.contrast != style.contrast {
+                            traitOverrides.accessibilityContrast = UIAccessibilityContrast(style.contrast)
+                        }
+                        if previousStyle?.typeSize != style.typeSize {
+                            traitOverrides.preferredContentSizeCategory = UIContentSizeCategory(style.typeSize)
+                        }
+                    } else if canApplyIncrementalDiff {
                         switch diff {
                         case .sameOrder:
                             let changed = next.indices.filter { previous[$0] != next[$0] }
@@ -454,10 +526,14 @@ struct ReaderList: UIViewControllerRepresentable {
                         case .reload:
                             tableView.reloadData()
                         }
+                    } else {
+                        tableView.reloadData()
                     }
-                    tableView.layoutIfNeeded()
-                    if (styleChanged || !isAppendOnly), let saved, !tableView.isDragging {
-                        restoredForAccessibility = restore(saved)
+                    if tableView.window != nil {
+                        tableView.layoutIfNeeded()
+                        if (styleChanged || !isAppendOnly), let saved, !tableView.isDragging {
+                            restoredForAccessibility = restore(saved)
+                        }
                     }
                 }
                 displayingNewRows = false
@@ -465,7 +541,7 @@ struct ReaderList: UIViewControllerRepresentable {
                     rescueVoiceOverFocus(for: saved.id)
                 }
             }
-            if appeared, let saved = store.position(in: column), appliedStorePosition != saved,
+            if appeared, tableView.window != nil, let saved = store.position(in: column), appliedStorePosition != saved,
                !tableView.isDragging, !tableView.isDecelerating, !rows.isEmpty {
                 tableView.layoutIfNeeded()
                 if restore(saved) {
@@ -473,7 +549,8 @@ struct ReaderList: UIViewControllerRepresentable {
                     rescueVoiceOverFocus(for: saved.id)
                 }
             }
-            if scrollRequest != lastScrollRequest, !rows.isEmpty {
+            if scrollRequest != lastScrollRequest, !rows.isEmpty,
+               tableView.window != nil, tableView.numberOfRows(inSection: 0) == rows.count {
                 lastScrollRequest = scrollRequest
                 if store.position(in: column) != appliedStorePosition { rememberPosition(manual: true) }
                 let animated = !UIAccessibility.isReduceMotionEnabled
@@ -521,7 +598,8 @@ struct ReaderList: UIViewControllerRepresentable {
         }
 
         override func tableView(_ tableView: UITableView, estimatedHeightForRowAt indexPath: IndexPath) -> CGFloat {
-            heights[rows[indexPath.row].entry.id] ?? tableView.estimatedRowHeight
+            guard rows.indices.contains(indexPath.row) else { return tableView.estimatedRowHeight }
+            return heights[rows[indexPath.row].entry.id] ?? tableView.estimatedRowHeight
         }
 
         override func tableView(_ tableView: UITableView, willDisplay cell: UITableViewCell,
@@ -538,8 +616,12 @@ struct ReaderList: UIViewControllerRepresentable {
             }
             if moving { prefetch(near: indexPath.row) }
             let row = rows[indexPath.row]
-            if row.collapsedReason == nil {
-                actions?.autoTranslateOnDwell?(row.post)
+            if appeared && !moving && !displayingNewRows && row.collapsedReason == nil,
+               let autoTranslate = actions?.autoTranslateOnDwell {
+                let post = row.post
+                DispatchQueue.main.async {
+                    autoTranslate(post)
+                }
             }
         }
 
@@ -599,6 +681,8 @@ struct ReaderList: UIViewControllerRepresentable {
         private func prefetch(near row: Int) {
             guard isNetworkLane, appeared, !displayingNewRows, let store, store.lane == column,
                   store.generation == displayedSession, rows.indices.contains(row) else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            guard now - lastPrefetchAt >= 1.5 else { return }
             let state = store.state(for: column)
             let rawRow = state.entries.firstIndex(where: { $0.id == rows[row].entry.id }) ?? row
             let nearFilteredEnd = store.contentFilter.isActive && state.pending == nil &&
@@ -606,6 +690,7 @@ struct ReaderList: UIViewControllerRepresentable {
             guard (state.shouldPrefetch(visibleRow: rawRow) || nearFilteredEnd),
                   let cursor = state.next, queuedCursor != cursor else { return }
             queuedCursor = cursor
+            lastPrefetchAt = now
             let session = store.generation
             Task { [weak self, weak store] in
                 guard let self else { return }
@@ -613,16 +698,22 @@ struct ReaderList: UIViewControllerRepresentable {
                 guard appeared, UIApplication.shared.applicationState == .active,
                       let store, store.lane == column, session == store.generation,
                       store.state(for: column).next == cursor else { return }
+                if await store.shouldDeferBackgroundRequest(for: column) { return }
                 await store.more(column)
             }
         }
 
         override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
             let cell = tableView.dequeueReusableCell(withIdentifier: "post", for: indexPath)
+            guard rows.indices.contains(indexPath.row) else {
+                cell.contentConfiguration = nil
+                return cell
+            }
             let row = rows[indexPath.row]
             if let actions {
-                cell.backgroundConfiguration = .clear()
-                cell.backgroundColor = actions.style.surface.canvasUIColor
+                var background = UIBackgroundConfiguration.clear()
+                background.backgroundColor = actions.style.surface.canvasUIColor
+                cell.backgroundConfiguration = background
                 cell.contentConfiguration = UIHostingConfiguration {
                     VStack(spacing: 0) {
                         if let reason = row.collapsedReason {
@@ -633,8 +724,7 @@ struct ReaderList: UIViewControllerRepresentable {
                         } else {
                             ReaderCard(post: row.post, quoted: row.quoted, saved: row.saved,
                                        actions: actions, sharedBy: row.entry.sharedBy, inlinePlayback: actions.playback,
-                                       translation: row.translation, translationHidden: row.translationHidden,
-                                       isRead: row.isRead)
+                                       translation: row.translation, translationHidden: row.translationHidden)
                                 .tint(actions.style.tint)
                         }
                         if row.hasGap {

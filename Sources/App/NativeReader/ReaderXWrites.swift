@@ -1,20 +1,26 @@
 import Foundation
 import Combine
 
-// The write transport only accepts a separate, user-authorized API grant.
+// The write transport uses the signed-in X web session.
 enum ReaderWriteError: Error, Equatable {
     case authorization, account, rejected, limited, offline, unknown, invalid, storage
+    case duplicate, tooLong, replyRestricted, unavailableTarget, antiAutomation
 
     var message: String {
         switch self {
-        case .authorization: return "请先授权 X 写入，或在 X 中确认。"
-        case .account: return "当前账号与授权账号不一致，已停止操作。"
+        case .authorization: return "请先登录 X 账号，或在 X 中确认。"
+        case .account: return "当前登录账号状态不一致，已停止操作。"
         case .rejected: return "X 未接受本次操作，请检查内容和权限。"
         case .limited: return "X 暂时限制了操作，请稍后再试。"
         case .offline: return "当前没有网络，未提交。"
         case .unknown: return "结果待核对，请先重新读取，避免重复提交。"
         case .invalid: return "无效的目标或内容。"
         case .storage: return "本机保存失败，已暂停提交。"
+        case .duplicate: return "相同内容刚刚已提交，请勿重复发送。"
+        case .tooLong: return "内容超出当前账号字数限制，请精简后再发。"
+        case .replyRestricted: return "作者限制了回复范围，当前无法回复此帖。"
+        case .unavailableTarget: return "原帖已删除、不可见或受限，无法完成互动。"
+        case .antiAutomation: return "X 触发了安全风控拦截，请稍后再试或在 X 网页中操作一次。"
         }
     }
 }
@@ -197,105 +203,25 @@ enum ReaderMutation: Equatable, Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func request(user: String) throws -> URLRequest {
+    func validate(user: String) throws {
         guard Self.validID(user) else { throw ReaderWriteError.invalid }
-        var path = "users/\(user)/"
-        var body: [String: Any]?
         switch self {
-        case .like(let id, let add), .bookmark(let id, let add), .repost(let id, let add), .follow(let id, let add):
+        case .like(let id, _), .bookmark(let id, _), .repost(let id, _), .follow(let id, _), .deletePost(let id):
             guard Self.validID(id) else { throw ReaderWriteError.invalid }
-            let field: String
-            switch self {
-            case .like: path += "likes"; field = "tweet_id"
-            case .bookmark: path += "bookmarks"; field = "tweet_id"
-            case .repost: path += "retweets"; field = "tweet_id"
-            default: path += "following"; field = "target_user_id"
-            }
-            if add { body = [field: id] } else { path += "/" + id }
         case .publish(let text, let parent, let quoteID):
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ReaderWriteError.invalid }
-            path = "tweets"
-            body = ["text": text]
-            if let parent {
-                guard Self.validID(parent) else { throw ReaderWriteError.invalid }
-                body?["reply"] = ["in_reply_to_tweet_id": parent]
-            }
-            if let quoteID {
-                guard Self.validID(quoteID) else { throw ReaderWriteError.invalid }
-                body?["quote_tweet_id"] = quoteID
-            }
+            if let parent, !Self.validID(parent) { throw ReaderWriteError.invalid }
+            if let quoteID, !Self.validID(quoteID) { throw ReaderWriteError.invalid }
         case .publishRich(let payload):
             let hasText = !payload.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             guard hasText || !payload.mediaIDs.isEmpty else { throw ReaderWriteError.invalid }
-            path = "tweets"
-            var map: [String: Any] = ["text": payload.text]
-            if let parent = payload.replyTo {
-                guard Self.validID(parent) else { throw ReaderWriteError.invalid }
-                map["reply"] = ["in_reply_to_tweet_id": parent]
-            }
-            if let quoteID = payload.quoteID {
-                guard Self.validID(quoteID) else { throw ReaderWriteError.invalid }
-                map["quote_tweet_id"] = quoteID
-            }
-            if !payload.mediaIDs.isEmpty {
-                map["media"] = ["media_ids": payload.mediaIDs]
-            }
-            if payload.pollOptions.count >= 2 {
-                map["poll"] = [
-                    "options": payload.pollOptions,
-                    "duration_minutes": max(5, min(10_080, payload.pollDurationMinutes))
-                ]
-            }
-            body = map
-        case .deletePost(let id):
-            guard Self.validID(id) else { throw ReaderWriteError.invalid }
-            path = "tweets/" + id
-            body = nil
+            if let parent = payload.replyTo, !Self.validID(parent) { throw ReaderWriteError.invalid }
+            if let quoteID = payload.quoteID, !Self.validID(quoteID) { throw ReaderWriteError.invalid }
         case .votePoll(let tweetID, let cardURI, _, let choice):
             guard Self.validID(tweetID), !cardURI.isEmpty, (1...4).contains(choice) else {
                 throw ReaderWriteError.invalid
             }
-            throw ReaderWriteError.authorization
         }
-        guard let endpointURL = URL(string: "https://api.x.com/2/" + path) else {
-            throw ReaderWriteError.invalid
-        }
-        var request = URLRequest(url: endpointURL, timeoutInterval: 20)
-        request.httpMethod = body == nil ? "DELETE" : "POST"
-        if let body {
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
-        return request
-    }
-
-    func receipt(status: Int, data: Data) throws -> String? {
-        switch status {
-        case 401: throw ReaderWriteError.authorization
-        case 429: throw ReaderWriteError.limited
-        case 408: throw ReaderWriteError.unknown
-        case 400..<500: throw ReaderWriteError.rejected
-        case 200..<300: break
-        default: throw ReaderWriteError.unknown
-        }
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              root["errors"] == nil, let object = root["data"] as? [String: Any] else {
-            throw ReaderWriteError.unknown
-        }
-        switch self {
-        case .publish, .publishRich:
-            guard let id = object["id"] as? String, Self.validID(id) else { throw ReaderWriteError.unknown }
-            return id
-        case .deletePost:
-            guard object["deleted"] as? Bool == true else { throw ReaderWriteError.unknown }
-        case .votePoll:
-            return nil
-        case .like(_, let value): guard object["liked"] as? Bool == value else { throw ReaderWriteError.unknown }
-        case .bookmark(_, let value): guard object["bookmarked"] as? Bool == value else { throw ReaderWriteError.unknown }
-        case .repost(_, let value): guard object["retweeted"] as? Bool == value else { throw ReaderWriteError.unknown }
-        case .follow(_, let value): guard object["following"] as? Bool == value else { throw ReaderWriteError.unknown }
-        }
-        return nil
     }
 }
 
@@ -340,18 +266,13 @@ final class ReaderWriter: ObservableObject {
     @Published var message: String?
     private let identity: any ReaderViewer
     private var storage: ReaderDatabase?
-    let tokenStore: (any ReaderOAuthTokenStore)?
     private var generation = UUID()
 
-    init(identity: any ReaderViewer, storage: ReaderDatabase? = nil,
-         tokenStore: (any ReaderOAuthTokenStore)? = nil) {
+    init(identity: any ReaderViewer, storage: ReaderDatabase? = nil) {
         self.identity = identity
         self.storage = storage
-        self.tokenStore = tokenStore
     }
 
-    var isPersistedGrant: Bool { tokenStore != nil && transport is ReaderXGrant }
-    var isSessionTransport: Bool { transport != nil && !(transport is ReaderXGrant) }
     var canUploadMedia: Bool { identity is any ReaderMediaUploading }
 
     func reset() {
@@ -378,14 +299,11 @@ final class ReaderWriter: ObservableObject {
                 if storage == nil { storage = try ReaderDatabase.open() }
                 state = try storage?.read(.outbox, account: id) ?? ReaderOutbox()
                 viewer = id
-                if transport == nil, let stored = tokenStore?.load(user: id), stored.user == id {
-                    transport = ReaderXGrant(stored: stored, tokenStore: tokenStore)
-                }
-                if transport == nil,
-                   let sessionProvider = identity as? any ReaderSessionWriteProviding,
-                   let sessionTransport = sessionProvider.makeSessionWriteTransport(userID: id) {
-                    transport = sessionTransport
-                }
+            }
+            if transport == nil,
+               let sessionProvider = identity as? any ReaderSessionWriteProviding,
+               let sessionTransport = sessionProvider.makeSessionWriteTransport(userID: id) {
+                transport = sessionTransport
             }
             return true
         } catch {
@@ -401,9 +319,6 @@ final class ReaderWriter: ObservableObject {
     func connect(_ grant: (any ReaderWriteTransport)?) {
         guard !busy else { return }
         guard grant == nil || grant?.user == viewer else { message = ReaderWriteError.account.message; return }
-        if grant == nil, let viewer {
-            tokenStore?.clear(user: viewer)
-        }
         transport = grant
         message = nil
     }
@@ -489,7 +404,7 @@ final class ReaderWriter: ObservableObject {
         defer { if generation == session { busy = false } }
         guard await prepare(), generation == session, transport.user == viewer else { return nil }
         if case .publish(let text, _, _) = action, state.drafts[action.key] != text { return nil }
-        do { _ = try action.request(user: transport.user) }
+        do { try action.validate(user: transport.user) }
         catch { message = ReaderWriteError.invalid.message; return nil }
         var next = state
         next.unresolved[action.key] = Date()
@@ -523,7 +438,6 @@ final class ReaderWriter: ObservableObject {
             guard generation == session else { return nil }
             let failure = error as? ReaderWriteError ?? .unknown
             if failure == .authorization {
-                if let viewer { tokenStore?.clear(user: viewer) }
                 self.transport = nil
             }
             if failure != .unknown {
@@ -581,7 +495,12 @@ final class ReaderWriter: ObservableObject {
         guard let activeTransport = transport else {
             throw ReaderWriteError.authorization
         }
-        return try await activeTransport.submit(action)
+        do {
+            return try await activeTransport.submit(action)
+        } catch let error as ReaderWriteError where error == .authorization {
+            transport = nil
+            throw error
+        }
     }
 
     func uploadMedia(data: Data, mimeType: String, isVideo: Bool, altText: String?) async throws -> String {

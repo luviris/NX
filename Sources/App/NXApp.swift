@@ -171,7 +171,6 @@ private struct LiveReaderPreview: View {
             source: model.source,
             translator: model.translator,
             mediaSaver: model.mediaSaver,
-            tokenStore: model.tokenStore,
             cachedViewerID: model.cachedViewerID,
             onViewerIDResolved: { model.rememberViewerID($0) },
             playerItemFactory: model.makePlayerItemFactory(),

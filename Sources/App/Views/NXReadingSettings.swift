@@ -58,12 +58,10 @@ struct NXReadingSettings: View {
             }
 
             Section {
-                Toggle("淡化本次已读", isOn: $settings.reader.markRead).disabled(!settings.enhancements.recordBrowsingHistory)
-                    .id(NXSetting.position)
-                Toggle("折叠本次已读", isOn: $settings.reader.hideRead).disabled(!settings.enhancements.recordBrowsingHistory)
                 Toggle("保留分栏阅读位置", isOn: $settings.reader.rememberPosition)
                     .disabled(!settings.enhancements.recordHomeSnapshots)
                     .onChange(of: settings.reader.rememberPosition) { _, on in if !on { settings.forgetSpots() } }
+                    .id(NXSetting.position)
                 Picker("正文快捷键", selection: $settings.reader.quickAction) {
                     Text("关闭").tag("off")
                     Text("加入或移出稍后看").tag("later")
@@ -74,19 +72,15 @@ struct NXReadingSettings: View {
             } header: {
                 Text("阅读习惯 · 当前账号")
             } footer: {
-                if !settings.enhancements.recordBrowsingHistory {
-                    Text("开启“历史与快照”中的浏览历史，才能使用本次已读标记。")
-                }
                 if !settings.enhancements.recordHomeSnapshots {
                     Text("开启“历史与快照”中的首页快照，才能保留阅读位置。")
                 }
             }
 
             Section {
-                Button("重置筛选、作者静音与已读选项") {
+                Button("重置筛选与作者静音") {
                     var r = settings.reader
                     r.feed = .all; r.language = ""; r.mutedHandles = ""; r.mutedUntil = nil
-                    r.markRead = false; r.hideRead = false
                     settings.reader = r
                 }
             }

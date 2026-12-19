@@ -12,6 +12,7 @@ struct CoreRegressionTests {
         try prioritizingPreservesVariantsWithSharedURI()
         try mediaPlaylistStillRewritesRelativeURIs()
         try translationIdentityUsesTheExactHTTPSEndpoint()
+        try bingTranslationRequestAndReply()
         try googleTranslationDefaultsAndLegacySettings()
         try googleTranslationRequestAndReply()
         try googleCloudIsOptIn()
@@ -29,7 +30,7 @@ struct CoreRegressionTests {
         try progressIsPerClip()
         try appearanceIsPortable()
         try runtimeIdentifiersIsolateDistinctBundleIDs()
-        print("21 NX core regression tests passed")
+        print("22 NX core regression tests passed")
         try await OptimizationRegressionTests.run()
         try await ReaderRegressionTests.run()
     }
@@ -150,9 +151,51 @@ struct CoreRegressionTests {
         try expect(endpoint("http://ai.example.test/v1"), nil, "reject insecure translation endpoints")
     }
 
+    private static func bingTranslationRequestAndReply() throws {
+        let message = "A+B & C=?\n你好 🎉"
+        let fixedConfig = TranslationConfig(provider: .bingTranslate, baseURL: "https://unrelated.example")
+        let endpoint = try require(AITranslationEndpoint(config: fixedConfig), "Bing endpoint")
+        try expect(endpoint.url.absoluteString, AIProvider.bingTranslate.defaultBaseURL, "fixed Bing endpoint")
+        try expect(AIProvider.bingTranslate.requiresAPIKey, false, "Bing is keyless")
+        try expect(AIProvider.bingTranslate.supportsSummary, false, "Bing is translation-only")
+
+        for (target, code) in zip(BingTranslate.languages, ["zh-Hans", "zh-Hant", "en", "ja", "ko"]) {
+            let page = try require(BingTranslate.page(text: message, target: target), "user initiated Bing page")
+            try expect(page.host, "www.bing.com", "web fallback uses Bing")
+            try expect(page.scheme, "https", "Bing web fallback requires HTTPS")
+            let query = URLComponents(url: page, resolvingAgainstBaseURL: false)?.queryItems
+            try expect(query?.first(where: { $0.name == "text" })?.value, message, "Bing page round trip")
+            try expect(query?.first(where: { $0.name == "to" })?.value, code, "Bing page target language")
+            try expect(page.query?.contains("+"), false, "encode literal plus in Bing page")
+
+            let request = try require(BingTranslate.request(text: message, target: target), "Bing request")
+            try expect(request.httpMethod, "POST", "send Bing text in body")
+            try expect(request.url?.host, "edge.microsoft.com", "exact Bing Edge host")
+            try expect(request.url?.query?.contains("to=" + code), true, "Bing target language")
+            try expect(request.url?.query?.contains("text="), false, "Bing URL has no text")
+            try expect(request.httpShouldHandleCookies, false, "Bing cookie free")
+            try expect(request.value(forHTTPHeaderField: "Authorization"), nil, "Bing keyless")
+            try expect(request.value(forHTTPHeaderField: "User-Agent")?.contains("Safari"), true, "Bing browser UA")
+            let payload = try JSONDecoder().decode([String].self, from: request.httpBody ?? Data())
+            try expect(payload, [message], "Bing JSON array body round trip")
+        }
+
+        let sample = Data(#"[{"detectedLanguage":{"language":"en","score":0.95},"translations":[{"text":"第一行\n第二行","to":"zh-Hans"}]}]"#.utf8)
+        try expect(BingTranslate.decode(sample), "第一行\n第二行", "decode Bing translation")
+        try expect(BingTranslate.decode(Data(#"[{"translations":[]}]"#.utf8)), nil, "reject empty Bing translations")
+        try expect(BingTranslate.decode(Data(#"[{"translations":[{"text":"   "}]}]"#.utf8)), nil, "reject blank Bing translation")
+        try expect(BingTranslate.decode(Data("not json".utf8)), nil, "reject malformed Bing reply")
+
+        let long = String(repeating: "这是一个句子。👩🏽‍💻\n", count: 700)
+        try expect(BingTranslate.page(text: long, target: "简体中文"), nil, "chunk before opening Bing website")
+        let chunks = BingTranslate.chunks(long)
+        try expect(chunks.allSatisfy { $0.utf16.count <= 4000 }, true, "bound Bing chunks")
+        try expect(chunks.joined(), long, "preserve Bing text across chunks")
+    }
+
     private static func googleTranslationDefaultsAndLegacySettings() throws {
         var config = TranslationConfig()
-        try expect(config.provider, .googleTranslate, "new installs use Google Translate")
+        try expect(config.provider, .bingTranslate, "new installs use Microsoft Bing Translate")
         try expect(config.exploreTitleLanguage, "zh-cn", "Chinese Explore titles")
         config.targetLanguage = "繁體中文"
         try expect(config.exploreTitleLanguage, "zh-tw", "traditional Chinese titles")
@@ -166,6 +209,9 @@ struct CoreRegressionTests {
         try expect(original.customPrompt, "keep", "preserve user prompt")
         try expect(AITranslationEndpoint(config: original)?.url.absoluteString,
                    "https://ai.example.test/v1/chat/completions", "retain configured URL")
+        let savedGoogle = #"{"provider":"googleTranslate","baseURL":"https://translate.googleapis.com/translate_a/single","model":"","targetLanguage":"简体中文","customPrompt":""}"#
+        let googleDecoded = try JSONDecoder().decode(TranslationConfig.self, from: Data(savedGoogle.utf8))
+        try expect(googleDecoded.provider, .googleTranslate, "preserve saved Google Translate preference")
     }
 
     private static func googleTranslationRequestAndReply() throws {
@@ -185,14 +231,32 @@ struct CoreRegressionTests {
             try expect(request.url?.query?.contains("q="), false, "URL has no text")
             try expect(request.httpShouldHandleCookies, false, "cookie free")
             try expect(request.value(forHTTPHeaderField: "Authorization"), nil, "keyless")
+            try expect(request.value(forHTTPHeaderField: "Content-Type"), "application/x-www-form-urlencoded; charset=utf-8", "UTF-8 form header")
+            try expect(request.value(forHTTPHeaderField: "User-Agent")?.contains("Safari"), true, "browser UA")
             let form = String(decoding: request.httpBody ?? Data(), as: UTF8.self)
             try expect(form.contains("%2B"), true, "encode literal plus")
             try expect(form.replacingOccurrences(of: "+", with: " ").removingPercentEncoding,
                        "q=" + message, "form round trip")
+
+            let fallback = try require(GoogleTranslate.fallbackRequest(text: message, target: target), "Google fallback request")
+            try expect(fallback.httpMethod, "POST", "fallback sends text in body")
+            try expect(fallback.url?.host, "clients5.google.com", "same-vendor Google fallback host")
+            try expect(fallback.url?.query?.contains("tl=" + code), true, "fallback target language")
+            try expect(fallback.url?.query?.contains("q="), false, "fallback URL has no text")
+            try expect(fallback.httpShouldHandleCookies, false, "fallback cookie free")
+            try expect(fallback.value(forHTTPHeaderField: "X-Goog-Api-Key"), nil, "fallback keyless")
+            let fallbackForm = String(decoding: fallback.httpBody ?? Data(), as: UTF8.self)
+            try expect(fallbackForm.replacingOccurrences(of: "+", with: " ").removingPercentEncoding,
+                       "q=" + message, "fallback form round trip")
         }
         let data = Data(#"{"sentences":[{"trans":"第一行\n"},{"trans":"第二行"}]}"#.utf8)
         try expect(GoogleTranslate.decode(data), "第一行\n第二行", "preserve all rows")
+        let withTranslit = Data(#"{"sentences":[{"trans":"你好"},{"src_translit":"hello"}]}"#.utf8)
+        try expect(GoogleTranslate.decode(withTranslit), "你好", "ignore metadata entries without trans")
         try expect(GoogleTranslate.decode(Data(#"{"sentences":[{}]}"#.utf8)), nil, "reject incomplete response")
+        try expect(GoogleTranslate.decodeFallback(Data(#"[["你好世界！","en"]]"#.utf8)), "你好世界！", "decode clients5 pair response")
+        try expect(GoogleTranslate.decodeFallback(Data(#"["你好世界！"]"#.utf8)), "你好世界！", "decode clients5 string array")
+        try expect(GoogleTranslate.decodeFallback(Data(#"[[]]"#.utf8)), nil, "reject empty clients5 response")
         let long = String(repeating: "这是一个句子。👩🏽‍💻\n", count: 700)
         try expect(GoogleTranslate.page(text: long, target: "简体中文"), nil, "chunk before opening website")
         let chunks = GoogleTranslate.chunks(long)
@@ -361,6 +425,13 @@ struct CoreRegressionTests {
         try expect(config.valid,true,"style valid")
         let fields = try JSONSerialization.jsonObject(with:encoded) as! [String:Any]
         try expect(Set(fields.keys),Set(["schema","accent","scheme","size","line","chrome","tabs","labels","compact","black","serif","rounded","spacing"]),"only appearance fields")
+        let legacyReader = try JSONDecoder().decode(
+            NXReader.self,
+            from: Data(#"{"resumeVideo":true,"seekStep":15,"scrub":true,"repeatVideo":false,"rememberPosition":false,"iPadSidebar":false,"markRead":true,"hideRead":true,"feed":"media","bodyOnly":false,"language":"zh","mutedHandles":"@a","hideCounts":false,"compact":false,"black":false,"serif":false,"roundMedia":true,"automatic":false,"autoLanguage":"en","dailyLimit":30,"quickAction":"off","spacing":10}"#.utf8)
+        )
+        try expect(legacyReader.feed, .media, "legacy reader ignores removed read flags")
+        try expect(legacyReader.rememberPosition, false, "legacy reader preserves position preference")
+        try expect(legacyReader.seekStep, 15, "legacy reader preserves seek step")
     }
 
     private static func runtimeIdentifiersIsolateDistinctBundleIDs() throws {
@@ -368,7 +439,7 @@ struct CoreRegressionTests {
         try expect(KeychainStore.serviceIdentifier(bundleID: nil), "org.nx.app.secrets", "nil bundle keychain fallback")
         try expect(KeychainStore.serviceIdentifier(bundleID: "   "), "org.nx.app.secrets", "blank bundle keychain fallback")
         try expect(KeychainStore.serviceIdentifier(bundleID: "org.nx.app"), "org.nx.app.secrets", "main bundle keychain")
-        // Distinct bundle IDs never share Keychain service, background session, or OAuth callback namespaces.
+        // Distinct bundle IDs never share Keychain service or background session namespaces.
         let altBundle = "org.example.parallel"
         try expect(KeychainStore.serviceIdentifier(bundleID: altBundle), "\(altBundle).secrets", "parallel keychain isolation")
         try expect(
@@ -392,8 +463,5 @@ struct CoreRegressionTests {
             bundleID: altBundle, proxyEnabled: true, proxyFingerprint: "abc123"
         )
         try expect(mainProxyBg != altProxyBg, true, "proxy background sessions must differ across bundle IDs")
-        try expect(ReaderXOAuth.callbackScheme(bundleID: nil), "org.nx.app", "nil oauth fallback")
-        try expect(ReaderXOAuth.callbackScheme(bundleID: "org.nx.app"), "org.nx.app", "main oauth callback scheme")
-        try expect(ReaderXOAuth.callbackScheme(bundleID: altBundle), altBundle, "parallel oauth callback scheme")
     }
 }

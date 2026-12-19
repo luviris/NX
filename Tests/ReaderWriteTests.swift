@@ -42,58 +42,70 @@ private actor PublicationFixture: ReaderBrowseSource {
     }
 }
 
+private actor SessionWriteFixture: ReaderViewer, ReaderSessionWriteProviding {
+    nonisolated let user: String
+    var calls = 0
+    var failNextAuth = false
+    init(_ user: String = "42") { self.user = user }
+    func viewerID() async throws -> String { user }
+    func setFailNextAuth(_ flag: Bool) { failNextAuth = flag }
+
+    nonisolated func makeSessionWriteTransport(userID: String) -> (any ReaderWriteTransport)? {
+        SessionTransport(user: userID, owner: self)
+    }
+
+    func perform(_ action: ReaderMutation) async throws -> String? {
+        calls += 1
+        if failNextAuth {
+            failNextAuth = false
+            throw ReaderWriteError.authorization
+        }
+        if case .publish = action { return "99" }
+        return nil
+    }
+
+    private struct SessionTransport: ReaderWriteTransport {
+        let user: String
+        let owner: SessionWriteFixture
+        func submit(_ action: ReaderMutation) async throws -> String? {
+            try await owner.perform(action)
+        }
+    }
+}
+
 @MainActor
 enum ReaderWriteTests {
     static func run() async throws {
-        let oauth = ReaderXOAuth(client: "fixture")
-        let authURL = oauth.authorizationURL!
-        let params = URLComponents(url: authURL, resolvingAgainstBaseURL: false)!.queryItems!
-        precondition(params.contains(.init(name: "code_challenge_method", value: "S256")))
-        precondition(!authURL.absoluteString.contains("follows.write"))
-        let query = "?state=" + oauth.state + "&code=a%2Bb"
-        let request = try oauth.exchange(for: URL(string: ReaderXOAuth.callback + query)!)
-        precondition(String(decoding: request.httpBody!, as: UTF8.self).contains("code=a%2Bb"))
-        for url in ["org.nx.app://wrong/x" + query, ReaderXOAuth.callback + "?code=1&state=wrong",
-                    ReaderXOAuth.callback + query + "&state=x", ReaderXOAuth.callback + query + "&code=2"] {
-            do { _ = try oauth.exchange(for: URL(string: url)!); preconditionFailure() }
-            catch ReaderWriteError.authorization {}
-        }
-
         for add in [true, false] {
-            for (action, suffix, flag) in [(ReaderMutation.bookmark("7", add), "bookmarks", "bookmarked"),
-                                           (.like("7", add), "likes", "liked"),
-                                           (.follow("7", add), "following", "following")] {
-                let request = try action.request(user: "42")
-                precondition(request.url?.path == "/2/users/42/" + suffix + (add ? "" : "/7"))
-                precondition(request.httpMethod == (add ? "POST" : "DELETE"))
-                precondition((request.httpBody != nil) == add)
-                if let body = request.httpBody {
-                    let object = try JSONSerialization.jsonObject(with: body) as! [String: String]
-                    precondition(object[suffix == "following" ? "target_user_id" : "tweet_id"] == "7")
-                }
-                let data = try JSONSerialization.data(withJSONObject: ["data": [flag: add]])
-                _ = try action.receipt(status: 200, data: data)
-                do { _ = try action.receipt(status: 200, data: Data("{}".utf8)); preconditionFailure() }
-                catch ReaderWriteError.unknown {}
+            for action in [ReaderMutation.bookmark("7", add), .like("7", add), .repost("7", add), .follow("7", add)] {
+                try action.validate(user: "42")
             }
         }
-        for bad in [ReaderMutation.like("../", false), .bookmark("file:1", true), .publish(text: " ", replyTo: nil)] {
-            do { _ = try bad.request(user: "42"); preconditionFailure() } catch ReaderWriteError.invalid {}
+        try ReaderMutation.deletePost("7").validate(user: "42")
+        try ReaderMutation.votePoll(tweetID: "7", cardURI: "card://1", cardName: "poll2choice", choice: 2).validate(user: "42")
+        try ReaderMutation.publishRich(ReaderComposePayload(text: "", mediaIDs: ["100"])).validate(user: "42")
+        for bad in [
+            ReaderMutation.like("../", false),
+            .bookmark("file:1", true),
+            .repost("abc", true),
+            .follow("", true),
+            .deletePost("bad"),
+            .publish(text: " ", replyTo: nil),
+            .publish(text: "ok", replyTo: "bad"),
+            .publish(text: "ok", replyTo: nil, quoteID: "bad"),
+            .publishRich(ReaderComposePayload(text: "   ")),
+            .votePoll(tweetID: "7", cardURI: "", cardName: "poll2", choice: 1),
+            .votePoll(tweetID: "7", cardURI: "card://1", cardName: "poll2", choice: 5)
+        ] {
+            do { try bad.validate(user: "42"); preconditionFailure() } catch ReaderWriteError.invalid {}
         }
+        do { try ReaderMutation.like("7", true).validate(user: "bad"); preconditionFailure() } catch ReaderWriteError.invalid {}
+
         let text = "中文 & A+B\n#试验"
         let reply = ReaderMutation.publish(text: text, replyTo: "7")
-        let body = try reply.request(user: "42").httpBody!
-        let object = try JSONSerialization.jsonObject(with: body) as! [String: Any]
-        precondition((object["reply"] as? [String: String])?["in_reply_to_tweet_id"] == "7")
+        try reply.validate(user: "42")
         let url = URLComponents(url: reply.composeURL!, resolvingAgainstBaseURL: false)!
         precondition(url.queryItems?.first?.value == text && url.queryItems?.last?.value == "7")
-        let result = try reply.receipt(status: 201, data: Data(#"{"data":{"id":"93"}}"#.utf8))
-        precondition(result == "93")
-        for (status, failure) in [(401, ReaderWriteError.authorization), (403, .rejected), (429, .limited),
-                                  (408, .unknown), (503, .unknown), (201, .unknown)] {
-            do { _ = try reply.receipt(status: status, data: Data()); preconditionFailure() }
-            catch let error as ReaderWriteError { precondition(error == failure) }
-        }
         let now = Date()
         func post(_ id: String, parent: String? = "7") -> ReaderPost {
             ReaderPost(id: id, author: .init(name: "Test", handle: "tester"), publishedAt: now,
@@ -181,54 +193,33 @@ enum ReaderWriteTests {
         let discarded = await late.value
         precondition(discarded == nil && reopened.state.drafts.isEmpty && reopened.transport == nil)
 
-        // Repost / undo repost + quote post mutations + OAuth refresh & token store persistence
-        precondition(oauth.authorizationURL!.absoluteString.contains("offline.access"))
-        let refreshReq = ReaderXOAuth.refreshRequest(client: "fixture", refreshToken: "rt+1")!
-        precondition(refreshReq.httpMethod == "POST")
-        let refreshBody = String(decoding: refreshReq.httpBody!, as: UTF8.self)
-        precondition(refreshBody.contains("grant_type=refresh_token") && refreshBody.contains("refresh_token=rt%2B1"))
-
-        for add in [true, false] {
-            let repost = ReaderMutation.repost("7", add)
-            let req = try repost.request(user: "42")
-            precondition(req.url?.path == "/2/users/42/retweets" + (add ? "" : "/7"))
-            precondition(req.httpMethod == (add ? "POST" : "DELETE"))
-            let receiptData = try JSONSerialization.data(withJSONObject: ["data": ["retweeted": add]])
-            _ = try repost.receipt(status: 200, data: receiptData)
-        }
+        // Repost / undo repost + quote post mutations + direct session transport recovery
         precondition(ReaderMutation.repostIntentURL(postID: "7")?.absoluteString == "https://x.com/intent/retweet?tweet_id=7")
         precondition(ReaderMutation.repostIntentURL(postID: "bad") == nil)
 
         let quote = ReaderMutation.publish(text: "好观点", replyTo: nil, quoteID: "77")
         precondition(quote.key == "quote.77")
-        let quoteBody = try JSONSerialization.jsonObject(with: quote.request(user: "42").httpBody!) as! [String: Any]
-        precondition(quoteBody["quote_tweet_id"] as? String == "77" && quoteBody["text"] as? String == "好观点")
+        try quote.validate(user: "42")
         let quoteURL = URLComponents(url: quote.composeURL!, resolvingAgainstBaseURL: false)!
         precondition(quoteURL.queryItems?.contains(.init(name: "url", value: "https://x.com/i/status/77")) == true)
 
-        final class MemoryTokenStore: ReaderOAuthTokenStore, @unchecked Sendable {
-            private let lock = NSLock()
-            private var map = [String: ReaderStoredOAuthGrant]()
-            func load(user: String) -> ReaderStoredOAuthGrant? {
-                lock.lock(); defer { lock.unlock() }; return map[user]
-            }
-            func save(_ grant: ReaderStoredOAuthGrant) {
-                lock.lock(); map[grant.user] = grant; lock.unlock()
-            }
-            func clear(user: String) {
-                lock.lock(); map[user] = nil; lock.unlock()
-            }
+        let sessionSource = SessionWriteFixture("42")
+        let sessionWriter = ReaderWriter(identity: sessionSource, storage: db)
+        let prepared = await sessionWriter.prepare()
+        precondition(prepared && sessionWriter.transport?.user == "42")
+        await sessionSource.setFailNextAuth(true)
+        do {
+            _ = try await sessionWriter.submitDirect(.like("7", true))
+            preconditionFailure("Expected authorization failure to clear stale session transport")
+        } catch ReaderWriteError.authorization {
+            precondition(sessionWriter.transport == nil)
         }
-        let tokenStore = MemoryTokenStore()
-        tokenStore.save(ReaderStoredOAuthGrant(user: "42", clientID: "fixture", accessToken: "tok1",
-                                               refreshToken: "ref1", expiresAt: Date().addingTimeInterval(3600)))
-        let persistedWriter = ReaderWriter(identity: api, storage: db, tokenStore: tokenStore)
-        let prepared = await persistedWriter.prepare()
-        precondition(prepared)
-        precondition(persistedWriter.transport?.user == "42" && persistedWriter.isPersistedGrant)
-        persistedWriter.connect(nil)
-        precondition(persistedWriter.transport == nil && tokenStore.load(user: "42") == nil)
+        // Subsequent prepare/submitDirect seamlessly re-attaches the basic session transport.
+        _ = try await sessionWriter.submitDirect(.like("7", true))
+        precondition(sessionWriter.transport?.user == "42")
+        let sessionCalls = await sessionSource.calls
+        precondition(sessionCalls == 2)
 
-        print("NX interaction, draft, read-back and OAuth regressions passed")
+        print("NX interaction, draft, read-back and session-write regressions passed")
     }
 }

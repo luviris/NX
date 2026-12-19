@@ -5,7 +5,7 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 swiftc -swift-version 5 -whole-module-optimization -Onone \
   -parse-as-library \
-  Sources/App/NativeReader/{ReaderStore,ReaderSamples,ReaderDatabase,ReaderProgress,ReaderImport,ReaderXWebSource,ReaderXWebTransaction,ReaderXWrites,ReaderXOAuth}.swift \
+  Sources/App/NativeReader/{ReaderStore,ReaderSamples,ReaderDatabase,ReaderProgress,ReaderImport,ReaderXWebSource,ReaderXWebTransaction,ReaderXWrites}.swift \
   Tests/NXProductionTests.swift \
   -o "$out/nx-production-tests"
 "$out/nx-production-tests"

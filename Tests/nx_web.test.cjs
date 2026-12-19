@@ -546,24 +546,26 @@ const checks = [
       assert.deepEqual(moves,aligned?[200,86]:[],mode);
     }
   }],
-  ['L17 • Google inline failure offers a manual sheet only on the same page', () => {
-    const a=setup(), text='Hello, world! 👩🏽‍💻', box={
-      classList:{remove(){}},dataset:{},isConnected:true,appendChild(node){this.button=node;}
-    };
-    a.doc.createElement=()=>({addEventListener(name,fn){this[name]=fn;}});
-    a.triggerInlineTranslation({querySelector:()=>box},{},text);
-    const request=a.msgs('translateInline')[0];
-    a.win.__nxReceiveTranslation(request.requestId,'','429','谷歌翻译');
-    const click={preventDefault(){},stopPropagation(){},isTrusted:false};
-    box.button.click(click);
-    assert.equal(a.msgs('translate').length,0);
-    click.isTrusted=true;
-    box.button.click(click);
-    assert.deepEqual(a.msgs('translate').map(m=>m.text),[text]);
-    a.navigate('/other');
-    box.button.click(click);
-    assert.equal(a.msgs('translate').length,1);
-    assert.equal(a.s.inlineTranslations.size,0);
+  ['L17 • Free web translator inline failure offers a manual sheet only on the same page', () => {
+    for (const provider of ['谷歌翻译', '微软必应翻译']) {
+      const a=setup(), text='Hello, world! 👩🏽‍💻', box={
+        classList:{remove(){}},dataset:{},isConnected:true,appendChild(node){this.button=node;}
+      };
+      a.doc.createElement=()=>({addEventListener(name,fn){this[name]=fn;}});
+      a.triggerInlineTranslation({querySelector:()=>box},{},text);
+      const request=a.msgs('translateInline')[0];
+      a.win.__nxReceiveTranslation(request.requestId,'','429',provider);
+      const click={preventDefault(){},stopPropagation(){},isTrusted:false};
+      box.button.click(click);
+      assert.equal(a.msgs('translate').length,0);
+      click.isTrusted=true;
+      box.button.click(click);
+      assert.deepEqual(a.msgs('translate').map(m=>m.text),[text]);
+      a.navigate('/other');
+      box.button.click(click);
+      assert.equal(a.msgs('translate').length,1);
+      assert.equal(a.s.inlineTranslations.size,0);
+    }
   }],
   ['L14 • only a confirmed empty sports route may reload once, never a draft or failed request', () => {
     const a = setup('https://x.com/explore/tabs/sports'), path=a.win.location.pathname, storage = new Map();
@@ -1486,12 +1488,12 @@ const checks = [
     assert.equal(policy({...data,lang:'ja'},{language:'zh'}),'语言筛选');
     assert.equal(policy({...data,repost:true},{feed:'original'}),'转帖');
   }],
-  ['R2 • author mute handles case, expiry and read fallback', () => {
-    const {policy} = setup(), data = {home:true,author:'nx',until:2500,seen:true};
-    const filter = {mutedHandles:'foo，@NX,bar',hideRead:true};
+  ['R2 • author mute handles case and expiry', () => {
+    const {policy} = setup(), data = {home:true,author:'nx',until:2500};
+    const filter = {mutedHandles:'foo，@NX,bar'};
     assert.equal(policy(data,filter,2499),'已静音作者');
-    assert.equal(policy(data,filter,2500),'本次已读');
-    assert.equal(policy({...data,author:'nxx',seen:false},filter,2499),'');
+    assert.equal(policy(data,filter,2500),'');
+    assert.equal(policy({...data,author:'nxx'},filter,2499),'');
   }],
   ['R3 • automatic translation requires positive public metadata and revokes stale data', () => {
     const a = setup(), id = '123456789';

@@ -1,6 +1,5 @@
 import SwiftUI
 import PhotosUI
-import AuthenticationServices
 import UniformTypeIdentifiers
 
 private struct ReaderXPageKey: EnvironmentKey {
@@ -34,95 +33,6 @@ private struct ReaderHandoff: View {
     }
 }
 
-@MainActor
-private final class ReaderOAuthWindow: NSObject, ASWebAuthenticationPresentationContextProviding {
-    let window: UIWindow
-    init(_ window: UIWindow) { self.window = window }
-    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor { window }
-}
-
-struct ReaderConnect: View {
-    @ObservedObject var writer: ReaderWriter
-    @Environment(\.dismiss) private var dismiss
-    @AppStorage("nx.xOAuthClient") private var client = ""
-    @State private var session: ASWebAuthenticationSession?
-    @State private var anchor: ReaderOAuthWindow?
-    @State private var working = false
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    if writer.isPersistedGrant {
-                        Label("已启用官方 OAuth 2.0 写入授权（令牌已存钥匙串）", systemImage: "checkmark.seal.fill")
-                            .foregroundStyle(.green)
-                        Button("切回默认会话原生写入并清除 OAuth 令牌", role: .destructive) {
-                            writer.connect(nil)
-                            Task { _ = await writer.prepare() }
-                        }
-                    } else {
-                        if writer.isSessionTransport {
-                            Label("当前已开启默认会话原生互动（零配置直连）", systemImage: "bolt.circle.fill")
-                                .foregroundStyle(.blue)
-                        }
-                        TextField("可选：Native App 的 Client ID", text: $client)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        Button("绑定官方 OAuth 2.0 高级写入") { Task { await connect() } }
-                            .disabled(working || client.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        if working { ProgressView() }
-                    }
-                } header: { Text("互动写入模式") } footer: {
-                    Text("默认使用当前已登录的 X 会话执行原生点赞、转发、书签、回复、引用、投票、发帖与删帖，无需额外配置。如需切换为官方 OAuth 2.0 授权，可在此填写开发者 Client ID。")
-                }
-                Section("OAuth 回调地址") { Text(ReaderXOAuth.callback).textSelection(.enabled) }
-                if let message = writer.message { Text(message) }
-            }
-            .navigationTitle("X 互动写入").navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("完成") { dismiss() }.disabled(working) }
-            .interactiveDismissDisabled(working)
-            .task { _ = await writer.prepare() }
-        }
-    }
-
-    @MainActor private func connect() async {
-        guard !working else { return }
-        working = true
-        defer { working = false; session = nil; anchor = nil }
-        guard await writer.prepare(), let viewer = writer.viewer,
-              let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
-                .first(where: { $0.activationState == .foregroundActive })?.keyWindow else { return }
-        let flow = ReaderXOAuth(client: client.trimmingCharacters(in: .whitespacesAndNewlines))
-        guard let authURL = flow.authorizationURL else {
-            writer.message = ReaderWriteError.authorization.message
-            return
-        }
-        anchor = ReaderOAuthWindow(window)
-        let callback: URL? = await withCheckedContinuation { continuation in
-            var waiting = true
-            @MainActor func finish(_ url: URL?) {
-                guard waiting else { return }
-                waiting = false
-                continuation.resume(returning: url)
-            }
-            let login = ASWebAuthenticationSession(url: authURL,
-                                                   callbackURLScheme: ReaderXOAuth.callbackScheme) { url, _ in
-                Task { @MainActor in finish(url) }
-            }
-            login.presentationContextProvider = anchor
-            session = login
-            if !login.start() { finish(nil) }
-        }
-        guard let callback else { return }
-        do {
-            let grant = try await ReaderXGrant.authorize(flow, callback: callback, viewer: viewer,
-                                                         tokenStore: writer.tokenStore)
-            if await writer.prepare() { writer.connect(grant) }
-        } catch {
-            writer.message = (error as? ReaderWriteError ?? .authorization).message
-        }
-    }
-}
-
 enum ReaderInteraction {
     case reply, repost, quote, like, bookmark
 
@@ -143,7 +53,7 @@ struct ReaderInteractionRequest: Identifiable {
     let action: ReaderInteraction
 }
 
-/// Executes Like / Bookmark / Repost optimistically & concurrently via native session or OAuth transport,
+/// Executes Like / Bookmark / Repost optimistically & concurrently via the signed-in native session transport,
 /// opening the rich composer sheet for Reply & Quote and falling back to X web only if unauthenticated.
 struct ReaderInteractionPresenter: ViewModifier {
     @ObservedObject var store: ReaderStore
@@ -223,13 +133,14 @@ struct ReaderInteractionPresenter: ViewModifier {
             return
         }
         let target = store.post(item.post.id) ?? item.post
+        request = nil
         switch item.action {
         case .like:
-            _ = await store.toggleLikeOptimistic(target)
+            Task { _ = await store.toggleLikeOptimistic(target) }
         case .repost:
-            _ = await store.toggleRepostOptimistic(target)
+            Task { _ = await store.toggleRepostOptimistic(target) }
         case .bookmark:
-            _ = await store.toggleBookmarkOptimistic(target)
+            Task { _ = await store.toggleBookmarkOptimistic(target) }
         case .reply, .quote:
             break
         }

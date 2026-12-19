@@ -48,11 +48,20 @@ struct TranslationSheetView: View {
                                 Text(errorMessage)
                                     .font(.subheadline)
                                     .foregroundStyle(.red)
-                                GoogleTranslationPageButton(text: request.originalText, settings: settings)
-                                Button("重试") {
-                                    startTranslation(bypassCache: true)
+                                FreeTranslationPageButton(text: request.originalText, settings: settings)
+                                HStack(spacing: 10) {
+                                    Button("重试") {
+                                        startTranslation(bypassCache: true)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    if settings.translation.provider == .googleTranslate {
+                                        Button("改用微软必应翻译") {
+                                            settings.selectProvider(.bingTranslate)
+                                            startTranslation(bypassCache: true)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                    }
                                 }
-                                .buttonStyle(.bordered)
                             }
                         } else {
                             Text(translatedText)
@@ -142,18 +151,43 @@ struct TranslationSheetView: View {
     }
 }
 
-/// Offered only after a failed free Google request. Text enters the Google page
-/// URL after a native tap. No X data store, script bridge or history is shared.
-struct GoogleTranslationPageButton: View {
+/// Offered only after a failed free web translation request. Text enters the provider
+/// page URL only after an explicit native tap. No X data store, script bridge or history is shared.
+struct FreeTranslationPageButton: View {
     let text: String
     let settings: AppSettingsStore
     @State private var presented = false
     @State private var part = 0
     @State private var failed = false
 
+    private var provider: AIProvider { settings.translation.provider }
+
+    private var buttonTitle: String {
+        provider == .bingTranslate ? "用必应翻译网页版查看" : "用谷歌翻译网页版查看"
+    }
+
+    private var sheetTitle: String {
+        provider == .bingTranslate ? "必应翻译网页版" : "谷歌翻译网页版"
+    }
+
+    private var unavailableTitle: String {
+        provider == .bingTranslate ? "暂时无法载入必应翻译" : "暂时无法载入谷歌翻译"
+    }
+
+    private func fallbackURL(for chunk: String) -> URL? {
+        switch provider {
+        case .bingTranslate:
+            return BingTranslate.page(text: chunk, target: settings.translation.targetLanguage)
+        case .googleTranslate:
+            return GoogleTranslate.page(text: chunk, target: settings.translation.targetLanguage)
+        default:
+            return nil
+        }
+    }
+
     var body: some View {
-        if settings.translation.provider == .googleTranslate {
-            Button("用谷歌翻译网页版查看") {
+        if provider.hasWebFallbackPage {
+            Button(buttonTitle) {
                 part = 0
                 failed = false
                 presented = true
@@ -171,14 +205,14 @@ struct GoogleTranslationPageButton: View {
                             .onChange(of: part) { _, _ in failed = false }
                         }
                         if failed || !parts.indices.contains(part) {
-                            ContentUnavailableView("暂时无法载入谷歌翻译", systemImage: "network.slash")
+                            ContentUnavailableView(unavailableTitle, systemImage: "network.slash")
                             Button("重新加载") { failed = false }
-                        } else if let url = GoogleTranslate.page(text: parts[part], target: settings.translation.targetLanguage) {
-                            GoogleTranslationPage(url: url, settings: settings, failed: $failed)
+                        } else if let url = fallbackURL(for: parts[part]) {
+                            FreeTranslationWebPage(url: url, settings: settings, failed: $failed)
                                 .id(part)
                         }
                     }
-                    .navigationTitle("谷歌翻译网页版")
+                    .navigationTitle(sheetTitle)
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
@@ -191,7 +225,7 @@ struct GoogleTranslationPageButton: View {
     }
 }
 
-private struct GoogleTranslationPage: UIViewRepresentable {
+private struct FreeTranslationWebPage: UIViewRepresentable {
     let url: URL
     let settings: AppSettingsStore
     @Binding var failed: Bool

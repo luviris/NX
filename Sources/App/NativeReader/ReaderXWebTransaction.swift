@@ -12,7 +12,8 @@ struct ReaderXWebTransactionSnapshot: Codable, Equatable, Sendable {
     var keyByteIndices: [Int]? = nil
 
     var isValid: Bool {
-        keyBytes.count > 34 && !animationKey.isEmpty
+        let maxIndex = max(5, keyByteIndices?.max() ?? 34)
+        return keyBytes.count > maxIndex && !animationKey.isEmpty
     }
 }
 
@@ -34,8 +35,13 @@ actor ReaderXWebTransactionIDProvider: ReaderXWebTransactionIDProviding {
     private let lifetime: TimeInterval
     private let storage: (any ReaderXWebTransactionStoring)?
     private let diagnostics: (any ReaderDiagnosticsReporting)?
+    private let now: @Sendable () -> Date
+    private let failureBaseCooldown: TimeInterval
+    private let failureMaxCooldown: TimeInterval
     private var snapshot: ReaderXWebTransactionSnapshot?
     private var loadedAt: Date?
+    private var failedUntil: Date?
+    private var consecutiveFailures = 0
     private var loadTask: Task<ReaderXWebTransactionSnapshot?, Never>?
 
     init(
@@ -43,13 +49,19 @@ actor ReaderXWebTransactionIDProvider: ReaderXWebTransactionIDProviding {
         transport: any ReaderXWebTransport = ReaderXWebURLSessionTransport(),
         lifetime: TimeInterval = 6 * 3600,
         storage: (any ReaderXWebTransactionStoring)? = nil,
-        diagnostics: (any ReaderDiagnosticsReporting)? = nil
+        diagnostics: (any ReaderDiagnosticsReporting)? = nil,
+        now: @escaping @Sendable () -> Date = { Date() },
+        failureBaseCooldown: TimeInterval = 30,
+        failureMaxCooldown: TimeInterval = 300
     ) {
         self.sessions = sessions
         self.transport = transport
         self.lifetime = lifetime
         self.storage = storage
         self.diagnostics = diagnostics
+        self.now = now
+        self.failureBaseCooldown = max(0, failureBaseCooldown)
+        self.failureMaxCooldown = max(failureBaseCooldown, failureMaxCooldown)
         if let cached = storage?.loadTransactionSnapshot(), cached.isValid {
             self.snapshot = cached
             self.loadedAt = cached.loadedAt
@@ -70,6 +82,8 @@ actor ReaderXWebTransactionIDProvider: ReaderXWebTransactionIDProviding {
         guard fresh.isValid else { return }
         snapshot = fresh
         loadedAt = fresh.loadedAt
+        failedUntil = nil
+        consecutiveFailures = 0
         storage?.saveTransactionSnapshot(fresh)
     }
 
@@ -78,6 +92,8 @@ actor ReaderXWebTransactionIDProvider: ReaderXWebTransactionIDProviding {
         loadTask = nil
         snapshot = nil
         loadedAt = nil
+        failedUntil = nil
+        consecutiveFailures = 0
         storage?.saveTransactionSnapshot(nil)
     }
 
@@ -87,8 +103,12 @@ actor ReaderXWebTransactionIDProvider: ReaderXWebTransactionIDProviding {
     }
 
     private func currentSnapshot() async -> ReaderXWebTransactionSnapshot? {
+        let currentTime = now()
         if let snapshot, let loadedAt,
-           Date().timeIntervalSince(loadedAt) < lifetime {
+           currentTime.timeIntervalSince(loadedAt) < lifetime {
+            return snapshot
+        }
+        if let failedUntil, currentTime < failedUntil {
             return snapshot
         }
         if let loadTask { return await loadTask.value }
@@ -100,10 +120,54 @@ actor ReaderXWebTransactionIDProvider: ReaderXWebTransactionIDProviding {
         if let value {
             snapshot = value
             loadedAt = value.loadedAt
+            failedUntil = nil
+            consecutiveFailures = 0
             storage?.saveTransactionSnapshot(value)
             return value
         }
         return staleFallback
+    }
+
+    private func recordFailureBackoff(response: HTTPURLResponse? = nil) {
+        guard failureBaseCooldown > 0 else { return }
+        let currentTime = now()
+        consecutiveFailures += 1
+        if let response, response.statusCode == 429 {
+            if let retryAfter = Self.retryAfterSeconds(from: response, now: currentTime) {
+                failedUntil = currentTime.addingTimeInterval(min(failureMaxCooldown, max(10, retryAfter)))
+                return
+            }
+            if let remRaw = response.value(forHTTPHeaderField: "x-rate-limit-remaining"),
+               Int(remRaw.trimmingCharacters(in: .whitespacesAndNewlines)) == 0,
+               let resetRaw = response.value(forHTTPHeaderField: "x-rate-limit-reset"),
+               let epoch = TimeInterval(resetRaw.trimmingCharacters(in: .whitespacesAndNewlines)),
+               epoch > currentTime.timeIntervalSince1970 {
+                let delay = min(failureMaxCooldown, max(15, epoch - currentTime.timeIntervalSince1970))
+                failedUntil = currentTime.addingTimeInterval(delay)
+                return
+            }
+        }
+        let multiplier = pow(2.0, Double(min(consecutiveFailures - 1, 4)))
+        let delay = min(failureMaxCooldown, failureBaseCooldown * multiplier)
+        failedUntil = currentTime.addingTimeInterval(delay)
+    }
+
+    private static func retryAfterSeconds(from response: HTTPURLResponse, now: Date) -> TimeInterval? {
+        guard let raw = response.value(forHTTPHeaderField: "Retry-After")?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        if let seconds = TimeInterval(raw), seconds.isFinite, seconds > 0 {
+            return seconds
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss z"
+        if let date = formatter.date(from: raw), date > now {
+            return date.timeIntervalSince(now)
+        }
+        return nil
     }
 
     private func loadSnapshot() async -> ReaderXWebTransactionSnapshot? {
@@ -127,12 +191,14 @@ actor ReaderXWebTransactionIDProvider: ReaderXWebTransactionIDProviding {
             let (data, response) = try await transport.send(request)
             let elapsed = Int(max(0, ProcessInfo.processInfo.systemUptime - started) * 1000)
             if Self.isLoginRedirect(response) {
+                recordFailureBackoff(response: response)
                 diagnostics?.record(operation: .transaction, elapsedMs: elapsed,
                                     outcome: .failed(failure: .forbidden, http: response.statusCode, error: nil))
                 return nil
             }
             guard (200...299).contains(response.statusCode),
                   let html = String(data: data, encoding: .utf8) else {
+                recordFailureBackoff(response: response)
                 let failure: ReaderFailure = (response.statusCode == 401 || response.statusCode == 403)
                     ? .forbidden : (response.statusCode == 429 ? .limited : .unavailable)
                 diagnostics?.record(operation: .transaction, elapsedMs: elapsed,
@@ -142,8 +208,10 @@ actor ReaderXWebTransactionIDProvider: ReaderXWebTransactionIDProviding {
             let dynamicIndices = await fetchDynamicIndices(from: html)
             guard let parsed = ReaderXWebTransactionParser.snapshot(
                 from: html,
-                keyByteIndices: dynamicIndices ?? snapshot?.keyByteIndices
+                keyByteIndices: dynamicIndices ?? snapshot?.keyByteIndices,
+                loadedAt: now()
             ) else {
+                recordFailureBackoff()
                 diagnostics?.record(operation: .transaction, elapsedMs: elapsed,
                                     outcome: .failed(failure: .unavailable, http: response.statusCode, error: nil))
                 return nil
@@ -156,6 +224,7 @@ actor ReaderXWebTransactionIDProvider: ReaderXWebTransactionIDProviding {
             if failure == .cancelled {
                 diagnostics?.record(operation: .transaction, elapsedMs: elapsed, outcome: .cancelled)
             } else {
+                recordFailureBackoff()
                 diagnostics?.record(operation: .transaction, elapsedMs: elapsed,
                                     outcome: .failed(failure: failure, http: nil, error: error))
             }
@@ -164,10 +233,42 @@ actor ReaderXWebTransactionIDProvider: ReaderXWebTransactionIDProviding {
     }
 
     private func fetchDynamicIndices(from html: String) async -> [Int]? {
-        guard let scriptURL = ReaderXWebTransactionParser.ondemandScriptURL(in: html) else {
-            return nil
+        if let scriptURL = ReaderXWebTransactionParser.ondemandScriptURL(in: html),
+           let script = await fetchPublicScript(scriptURL),
+           let indices = ReaderXWebTransactionParser.indices(fromOndemandScript: script) {
+            return indices
         }
-        var req = URLRequest(url: scriptURL)
+        // Modern x-web loads the transaction generator dynamically from startup-dynamic-*.js.
+        var queue = ReaderXWebRegistryParser.scriptURLs(in: html)
+            .filter {
+                let name = $0.lastPathComponent
+                return name.contains("entry-client") || name.hasPrefix("startup") || name.hasPrefix("main.")
+            }
+        var seen = Set<URL>()
+        while !queue.isEmpty, seen.count < 6 {
+            if Task.isCancelled { break }
+            let url = queue.removeFirst()
+            guard seen.insert(url).inserted else { continue }
+            guard let script = await fetchPublicScript(url) else { continue }
+            if let txURL = ReaderXWebTransactionParser.xWebTransactionScriptURL(in: script, relativeTo: url),
+               let txScript = await fetchPublicScript(txURL),
+               let indices = ReaderXWebTransactionParser.indices(fromOndemandScript: txScript) {
+                return indices
+            }
+            let nextScripts = ReaderXWebRegistryParser.scriptURLs(in: script, relativeTo: url)
+                .filter {
+                    let name = $0.lastPathComponent
+                    return name.hasPrefix("startup") || name.contains("entry-client")
+                }
+            for next in nextScripts where !seen.contains(next) {
+                queue.append(next)
+            }
+        }
+        return nil
+    }
+
+    private func fetchPublicScript(_ url: URL) async -> String? {
+        var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.httpShouldHandleCookies = false
         req.setValue(Self.defaultUserAgent, forHTTPHeaderField: "User-Agent")
@@ -176,7 +277,7 @@ actor ReaderXWebTransactionIDProvider: ReaderXWebTransactionIDProviding {
               let script = String(data: data, encoding: .utf8) else {
             return nil
         }
-        return ReaderXWebTransactionParser.indices(fromOndemandScript: script)
+        return script
     }
 
     private static func isLoginRedirect(_ response: HTTPURLResponse) -> Bool {
@@ -190,7 +291,19 @@ actor ReaderXWebTransactionIDProvider: ReaderXWebTransactionIDProviding {
 }
 
 enum ReaderXWebTransactionParser {
-    static let defaultKeyByteIndices = [34, 7, 30, 23]
+    static let defaultKeyByteIndices = [13, 12, 14, 30]
+
+    static func shouldAttachTransactionID(to url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        if host == "caps.x.com" || host == "caps.twitter.com"
+            || host == "upload.x.com" || host == "upload.twitter.com" {
+            return false
+        }
+        return host == "api.x.com" || host == "api.twitter.com"
+            || host == "x.com" || host == "twitter.com"
+            || host == "mobile.x.com" || host == "mobile.twitter.com"
+            || host == "jf.x.com" || host == "grok.x.com"
+    }
 
     static func ondemandScriptURL(in html: String) -> URL? {
         // Direct script URL in HTML
@@ -207,6 +320,25 @@ enum ReaderXWebTransactionParser {
         return nil
     }
 
+    /// Locate the Vite-bundled x-web transaction module imported right beside `x-client-transaction-id`.
+    static func xWebTransactionScriptURL(in script: String, relativeTo baseURL: URL) -> URL? {
+        guard let marker = script.range(of: "x-client-transaction-id") else { return nil }
+        let start = script.index(marker.lowerBound, offsetBy: -2400, limitedBy: script.startIndex) ?? script.startIndex
+        let end = script.index(marker.upperBound, offsetBy: 400, limitedBy: script.endIndex) ?? script.endIndex
+        let beforeSlice = String(script[start..<marker.lowerBound])
+        let importPattern = #"import\s*\(\s*["'`](\.?\/?[A-Za-z0-9_./~-]+\.js)["'`]\s*\)"#
+        let beforeMatches = matches(importPattern, in: beforeSlice)
+        let candidateRaw = beforeMatches.last.flatMap { $0.count > 1 ? $0[1] : nil }
+            ?? matches(importPattern, in: String(script[marker.upperBound..<end])).first.flatMap { $0.count > 1 ? $0[1] : nil }
+        guard let raw = candidateRaw,
+              let resolved = URL(string: raw, relativeTo: baseURL)?.absoluteURL,
+              resolved.scheme == "https",
+              resolved.host == "abs.twimg.com" else {
+            return nil
+        }
+        return resolved
+    }
+
     static func indices(fromOndemandScript script: String) -> [Int]? {
         let pattern = #"\(\w\[(\d{1,2})\],\s*16\)"#
         let values = matches(pattern, in: script).compactMap { match -> Int? in
@@ -217,7 +349,11 @@ enum ReaderXWebTransactionParser {
         return Array(values.prefix(4))
     }
 
-    static func snapshot(from html: String, keyByteIndices: [Int]? = nil) -> ReaderXWebTransactionSnapshot? {
+    static func snapshot(
+        from html: String,
+        keyByteIndices: [Int]? = nil,
+        loadedAt: Date = Date()
+    ) -> ReaderXWebTransactionSnapshot? {
         let indices = (keyByteIndices?.count == 4 ? keyByteIndices! : defaultKeyByteIndices)
         let maxIndex = max(5, indices.max() ?? 34)
         guard let encodedKey = siteVerification(in: html),
@@ -234,6 +370,7 @@ enum ReaderXWebTransactionParser {
         return ReaderXWebTransactionSnapshot(
             keyBytes: Array(keyData),
             animationKey: animationKey,
+            loadedAt: loadedAt,
             keyByteIndices: indices
         )
     }

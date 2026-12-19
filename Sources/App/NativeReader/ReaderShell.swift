@@ -272,7 +272,6 @@ struct ReaderPreview: View {
     var source: (any ReaderSource)? = nil
     var translator: (any ReaderTranslator)? = nil
     var mediaSaver: (any ReaderMediaSaver)? = nil
-    var tokenStore: (any ReaderOAuthTokenStore)? = nil
     var cachedViewerID: String? = nil
     var onViewerIDResolved: ((String) -> Void)? = nil
     var playerItemFactory: ReaderPlayerItemFactory? = nil
@@ -312,7 +311,7 @@ struct ReaderPreview: View {
 
     var body: some View {
         ReaderShell(exit: exit, reset: { session = UUID() }, source: source, translator: translator,
-                    mediaSaver: mediaSaver, tokenStore: tokenStore,
+                    mediaSaver: mediaSaver,
                     cachedViewerID: cachedViewerID, onViewerIDResolved: onViewerIDResolved,
                     playerItemFactory: playerItemFactory,
                     superResolutionFactory: superResolutionFactory,
@@ -397,6 +396,10 @@ private struct ReaderShell: View {
     @State private var showPadLibrary = false
     @State private var showPadAppearance = false
     @State private var padSidebarNav: ReaderTab? = .home
+    @State private var hasClipboardLink = false
+    @State private var clipboardTask: Task<Void, Never>?
+    @State private var clipboardErrorToast: String?
+    @State private var clipboardErrorToken = UUID()
     @AppStorage("reader.surface") private var surfaceRaw = NXSurfaceTheme.auto.rawValue
     @AppStorage("reader.density") private var densityRaw = NXReadingDensity.standard.rawValue
     @AppStorage("reader.fontDesign") private var fontDesignRaw = NXFontDesign.sans.rawValue
@@ -415,10 +418,10 @@ private struct ReaderShell: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.readerSettingsSheet) private var settingsSheet
     @Environment(\.readerLibrarySheet) private var librarySheet
+    @Environment(\.readerClipboardDetectionEnabled) private var clipboardDetectionEnabled
 
     init(exit: @escaping () -> Void, reset: @escaping () -> Void, source: (any ReaderSource)? = nil,
          translator: (any ReaderTranslator)? = nil, mediaSaver: (any ReaderMediaSaver)? = nil,
-         tokenStore: (any ReaderOAuthTokenStore)? = nil,
          cachedViewerID: String? = nil,
          onViewerIDResolved: ((String) -> Void)? = nil,
          playerItemFactory: ReaderPlayerItemFactory? = nil,
@@ -460,8 +463,9 @@ private struct ReaderShell: View {
         self.saveAuthorNote = saveAuthorNote
         if let source {
             let store = ReaderStore(source: source, account: "x-web", translator: translator,
-                                    tokenStore: tokenStore, cachedViewerID: cachedViewerID,
-                                    onViewerIDResolved: onViewerIDResolved)
+                                    cachedViewerID: cachedViewerID,
+                                    onViewerIDResolved: onViewerIDResolved,
+                                    refreshPolicy: .liveConservative)
             store.updateContentFilter(contentFilter)
             store.autoTranslateConfig = autoTranslateConfig
             _store = StateObject(wrappedValue: store)
@@ -548,8 +552,13 @@ private struct ReaderShell: View {
                                     toggleWatchLater: toggleWatchLater, isWatchLater: isWatchLater,
                                     authorNote: authorNote, saveAuthorNote: saveAuthorNote)
                             .id(store.generation)
+                            .toolbarBackground(
+                                currentStyle.surface == .auto
+                                    ? AnyShapeStyle(.bar)
+                                    : AnyShapeStyle(currentStyle.surface.canvasBackground),
+                                for: .tabBar
+                            )
                             .toolbarBackground(currentStyle.surface == .auto ? .automatic : .visible, for: .tabBar)
-                            .toolbarBackground(currentStyle.surface.canvasBackground, for: .tabBar)
                             .tabItem {
                                 Label(item.localizedTitle, systemImage: item.symbol)
                                     .environment(\.symbolVariants, item == tab ? .fill : .none)
@@ -579,9 +588,90 @@ private struct ReaderShell: View {
         }
         .onChange(of: scenePhase) { _, phase in
             playback.setActive(phase == .active)
-            if phase != .active {
+            if phase == .active {
+                detectClipboardLinkOnLaunchIfNeeded()
+            } else {
+                clipboardTask?.cancel()
+                clipboardTask = nil
+                hasClipboardLink = false
                 store.writer?.flushDrafts()
                 Task { await store.flushPersistence() }
+            }
+        }
+        .onAppear { detectClipboardLinkOnLaunchIfNeeded() }
+        .onDisappear {
+            clipboardTask?.cancel()
+            clipboardTask = nil
+        }
+        .onChange(of: clipboardDetectionEnabled) { _, enabled in
+            if !enabled {
+                clipboardTask?.cancel()
+                clipboardTask = nil
+                hasClipboardLink = false
+            }
+        }
+        .overlay(alignment: .top) {
+            if hasClipboardLink {
+                HStack(spacing: 10) {
+                    Image(systemName: "link")
+                        .font(.caption.bold())
+                        .foregroundStyle(currentStyle.tint)
+                        .frame(width: 26, height: 26)
+                        .background(currentStyle.tint.opacity(0.14), in: Circle())
+                        .accessibilityHidden(true)
+                    Text("剪贴板有网页链接")
+                        .font(.caption.weight(.semibold))
+                    Spacer(minLength: 4)
+                    PasteButton(payloadType: String.self) { items in
+                        clipboardTask?.cancel()
+                        clipboardTask = nil
+                        hasClipboardLink = false
+                        if let url = Self.extractWebURL(from: items) {
+                            NotificationCenter.default.post(name: .nxRouteURL, object: url)
+                        } else {
+                            showClipboardErrorToast("剪贴板中未找到有效网页链接")
+                        }
+                    }
+                    .labelStyle(.titleOnly)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.small)
+                    Button {
+                        clipboardTask?.cancel()
+                        clipboardTask = nil
+                        withAnimation(.easeOut(duration: 0.2)) { hasClipboardLink = false }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 36, minHeight: 36)
+                    }
+                    .accessibilityLabel("关闭剪贴板提示")
+                }
+                .padding(.leading, 12).padding(.trailing, 4)
+                .frame(maxWidth: 460)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
+                .padding(.horizontal, 14).padding(.top, 54)
+                .task {
+                    do { try await Task.sleep(for: .seconds(6)) } catch { return }
+                    guard !Task.isCancelled, !UIAccessibility.isVoiceOverRunning,
+                          !UIAccessibility.isSwitchControlRunning else { return }
+                    withAnimation { hasClipboardLink = false }
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let clipboardErrorToast {
+                Label(clipboardErrorToast, systemImage: "exclamationmark.circle.fill")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 14).padding(.vertical, 9)
+                    .background(.regularMaterial, in: Capsule())
+                    .shadow(color: .black.opacity(0.14), radius: 6, y: 2)
+                    .padding(.horizontal, 16).padding(.bottom, 70)
+                    .transition(.opacity)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
@@ -592,6 +682,54 @@ private struct ReaderShell: View {
                                             set: { if !$0 { store.storageMessage = nil } })) {
             Button("知道了") { store.storageMessage = nil }
         } message: { Text(store.storageMessage ?? "") }
+    }
+
+    private func detectClipboardLinkOnLaunchIfNeeded() {
+        guard ClipboardLaunchGate.shared.beginLaunchCheck(
+            enabled: clipboardDetectionEnabled,
+            isActive: scenePhase == .active
+        ) else { return }
+        let count = UIPasteboard.general.changeCount
+        clipboardTask = Task { @MainActor in
+            let patterns = try? await UIPasteboard.general.detectedPatterns(for: [\.probableWebURL])
+            guard !Task.isCancelled, clipboardDetectionEnabled, scenePhase == .active,
+                  UIPasteboard.general.changeCount == count else { return }
+            let detected = patterns?.contains(\.probableWebURL) ?? false
+            withAnimation(.easeOut(duration: 0.2)) { hasClipboardLink = detected }
+        }
+    }
+
+    private func showClipboardErrorToast(_ message: String) {
+        let token = UUID()
+        clipboardErrorToken = token
+        withAnimation(.easeOut(duration: 0.2)) { clipboardErrorToast = message }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3))
+            if clipboardErrorToken == token {
+                withAnimation(.easeOut(duration: 0.2)) { clipboardErrorToast = nil }
+            }
+        }
+    }
+
+    private static func extractWebURL(from items: [String]) -> URL? {
+        for raw in items {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let direct = URL(string: trimmed),
+               let scheme = direct.scheme?.lowercased(),
+               (scheme == "https" || scheme == "http"), direct.host?.isEmpty == false {
+                return direct
+            }
+            if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
+                let range = NSRange(raw.startIndex..., in: raw)
+                if let match = detector.firstMatch(in: raw, options: [], range: range),
+                   let url = match.url,
+                   let scheme = url.scheme?.lowercased(),
+                   (scheme == "https" || scheme == "http"), url.host?.isEmpty == false {
+                    return url
+                }
+            }
+        }
+        return nil
     }
 
     private func badgeCount(for item: ReaderTab) -> Int {
@@ -736,7 +874,7 @@ private struct ReaderShell: View {
                         id: postID,
                         actions: ReaderActions(
                             style: style,
-                            open: { store.markPostRead($0); padSelectedPostID = $0 },
+                            open: { padSelectedPostID = $0 },
                             profile: { _ in },
                             media: { _, _ in },
                             save: store.toggleSaved,
@@ -791,6 +929,9 @@ private struct ReaderShell: View {
                     padSelectedPostID = id
                 }
             }
+        }
+        .onChange(of: showPadAppearance) { _, showing in
+            if showing { playback.stopInline() }
         }
         .sheet(isPresented: $showPadAppearance) {
             NavigationStack {
@@ -893,8 +1034,6 @@ private struct ReaderStack: View {
     @Environment(\.readerSignInSheet) private var signInSheet
     @Environment(\.readerTransfersSheet) private var transfersSheet
     @Environment(\.readerCancelActiveTransfer) private var cancelActiveTransfer
-    @Environment(\.readerClipboardDetectionEnabled) private var clipboardDetectionEnabled
-    @Environment(\.scenePhase) private var scenePhase
     @State private var path = [ReaderRoute]()
     @State private var gallery: GallerySelection?
     @State private var request: ReaderInteractionRequest?
@@ -911,9 +1050,6 @@ private struct ReaderStack: View {
     @State private var savingImages = false
     @State private var saveToast: ReaderMediaSaveFeedback?
     @State private var saveToastToken = UUID()
-    @State private var hasClipboardLink = false
-    @State private var dismissedClipboardCount = -1
-    @State private var clipboardTask: Task<Void, Never>?
 
     init(tab: ReaderTab, isSelectedTab: Bool, store: ReaderStore, style: ReaderStyle,
          translator: (any ReaderTranslator)? = nil,
@@ -971,48 +1107,6 @@ private struct ReaderStack: View {
         }
     }
 
-    private func detectClipboardLinkIfNeeded() {
-        clipboardTask?.cancel()
-        clipboardTask = nil
-        guard isSelectedTab, clipboardDetectionEnabled, scenePhase == .active else {
-            hasClipboardLink = false
-            return
-        }
-        let count = UIPasteboard.general.changeCount
-        guard count != dismissedClipboardCount else {
-            hasClipboardLink = false
-            return
-        }
-        clipboardTask = Task { @MainActor in
-            let patterns = try? await UIPasteboard.general.detectedPatterns(for: [\.probableWebURL])
-            guard !Task.isCancelled, clipboardDetectionEnabled, scenePhase == .active,
-                  UIPasteboard.general.changeCount == count, dismissedClipboardCount != count else { return }
-            let detected = patterns?.contains(\.probableWebURL) ?? false
-            withAnimation(.easeOut(duration: 0.2)) { hasClipboardLink = detected }
-        }
-    }
-
-    private static func extractWebURL(from items: [String]) -> URL? {
-        for raw in items {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let direct = URL(string: trimmed),
-               let scheme = direct.scheme?.lowercased(),
-               (scheme == "https" || scheme == "http"), direct.host?.isEmpty == false {
-                return direct
-            }
-            if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
-                let range = NSRange(raw.startIndex..., in: raw)
-                if let match = detector.firstMatch(in: raw, options: [], range: range),
-                   let url = match.url,
-                   let scheme = url.scheme?.lowercased(),
-                   (scheme == "https" || scheme == "http"), url.host?.isEmpty == false {
-                    return url
-                }
-            }
-        }
-        return nil
-    }
-
     private func saveCardImages(_ urls: [URL]) {
         guard let saver = mediaSaver, !savingImages, !urls.isEmpty else { return }
         let accountToken = saver.currentAccountToken()
@@ -1039,7 +1133,6 @@ private struct ReaderStack: View {
     private var actions: ReaderActions {
         ReaderActions(style: style,
                       open: {
-                          store.markPostRead($0)
                           if let onSelectDetailPost {
                               onSelectDetailPost($0)
                           } else {
@@ -1084,6 +1177,7 @@ private struct ReaderStack: View {
                       },
                       deletePost: { post in pendingDeletePost = post },
                       canDeletePost: { post in
+                          if store.isOwnAuthor(post.author) { return true }
                           guard let viewer = store.writer?.viewer,
                                 let authorID = post.author.userID else { return false }
                           return viewer == authorID
@@ -1123,6 +1217,24 @@ private struct ReaderStack: View {
                       openDirectMessages: { showDM = true })
     }
 
+    private func profileToolbarButton(
+        title: String,
+        systemImage: String,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 16, weight: .medium))
+                .imageScale(.medium)
+                .frame(width: 32, height: 32, alignment: .center)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(nxL(title))
+        .accessibilityIdentifier(identifier)
+    }
+
     var body: some View {
         NavigationStack(path: $path) {
             Group {
@@ -1132,37 +1244,53 @@ private struct ReaderStack: View {
                 } else {
                     switch tab {
                     case .home:
+                        let isHomeRootVisible = isSelectedTab && path.isEmpty && gallery == nil
+                            && request == nil && !showAppSettings && !showLibrary
+                            && !showSignIn && !showTransfers && !showDM
+                            && peekedAuthor == nil && selectedTextPost == nil
+                            && shareCardPayload == nil && aiTextTask == nil
                         ReaderHome(store: store, actions: actions, exit: exit, reset: reset,
                                    appearance: { path.append(.appearance) },
+                                   isVisibleRoot: isHomeRootVisible,
                                    accounts: accounts, onSwitchAccount: onSwitchAccount, onSignOut: onSignOut,
                                    openSettings: settingsSheet == nil ? nil : { showAppSettings = true },
                                    openLibrary: librarySheet == nil ? nil : { showLibrary = true },
                                    openTransfers: transfersSheet == nil ? nil : { showTransfers = true },
                                    openList: { list in path.append(.list(id: list.id, name: list.name)) })
                     case .search:
-                        ReaderSearch(store: store, actions: actions)
+                        ReaderSearch(store: store, actions: actions, active: isSelectedTab)
                     case .notifications:
-                        ReaderNotifications(store: store, actions: actions)
+                        ReaderNotifications(store: store, actions: actions, active: isSelectedTab)
                     case .bookmarks:
-                        ReaderLivePage(store: store, actions: actions, section: .bookmarks)
+                        ReaderLivePage(store: store, actions: actions, section: .bookmarks, active: isSelectedTab)
                             .navigationTitle("书签")
                     case .profile:
-                        ReaderProfile(store: store, actions: actions, handle: store.canBrowse ? "" : "yizhou", imported: false)
+                        ReaderProfile(store: store, actions: actions, handle: store.canBrowse ? "" : "yizhou",
+                                      imported: false, active: isSelectedTab)
                             .toolbar {
-                                if librarySheet != nil {
-                                    Button { showLibrary = true } label: {
-                                        Label("媒体中心", systemImage: "square.grid.2x2")
+                                ToolbarItem(placement: .topBarTrailing) {
+                                    HStack(alignment: .center, spacing: 4) {
+                                        if librarySheet != nil {
+                                            profileToolbarButton(
+                                                title: "媒体中心",
+                                                systemImage: "square.grid.2x2",
+                                                identifier: "reader.profileLibrary"
+                                            ) { showLibrary = true }
+                                        }
+                                        if settingsSheet != nil {
+                                            profileToolbarButton(
+                                                title: "应用设置",
+                                                systemImage: "gearshape",
+                                                identifier: "reader.profileSettings"
+                                            ) { showAppSettings = true }
+                                        }
+                                        profileToolbarButton(
+                                            title: "阅读外观",
+                                            systemImage: "textformat.size",
+                                            identifier: "reader.profileAppearance"
+                                        ) { path.append(.appearance) }
                                     }
-                                    .accessibilityIdentifier("reader.profileLibrary")
-                                }
-                                if settingsSheet != nil {
-                                    Button { showAppSettings = true } label: {
-                                        Label("应用设置", systemImage: "gearshape")
-                                    }
-                                    .accessibilityIdentifier("reader.profileSettings")
-                                }
-                                Button { path.append(.appearance) } label: {
-                                    Label("阅读外观", systemImage: "textformat.size")
+                                    .fixedSize()
                                 }
                             }
                     }
@@ -1212,65 +1340,6 @@ private struct ReaderStack: View {
             showTransfers = false
             gallery = nil
             routeURL(url)
-        }
-        .overlay(alignment: .top) {
-            if isSelectedTab && hasClipboardLink {
-                HStack(spacing: 10) {
-                    Image(systemName: "link")
-                        .font(.caption.bold())
-                        .foregroundStyle(style.tint)
-                        .frame(width: 26, height: 26)
-                        .background(style.tint.opacity(0.14), in: Circle())
-                        .accessibilityHidden(true)
-                    Text("剪贴板有网页链接")
-                        .font(.caption.weight(.semibold))
-                    Spacer(minLength: 4)
-                    PasteButton(payloadType: String.self) { items in
-                        clipboardTask?.cancel()
-                        dismissedClipboardCount = UIPasteboard.general.changeCount
-                        hasClipboardLink = false
-                        if let url = Self.extractWebURL(from: items) {
-                            routeURL(url)
-                        } else {
-                            showSaveToast(ReaderMediaSaveFeedback(success: false, message: "剪贴板中未找到有效网页链接"))
-                        }
-                    }
-                    .labelStyle(.titleOnly)
-                    .buttonBorderShape(.capsule)
-                    .controlSize(.small)
-                    Button {
-                        dismissedClipboardCount = UIPasteboard.general.changeCount
-                        withAnimation(.easeOut(duration: 0.2)) { hasClipboardLink = false }
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption2.bold())
-                            .foregroundStyle(.secondary)
-                            .frame(minWidth: 36, minHeight: 36)
-                    }
-                    .accessibilityLabel("关闭剪贴板提示")
-                }
-                .padding(.leading, 12).padding(.trailing, 4)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
-                .padding(.horizontal, 14).padding(.top, 54)
-                .task(id: UIPasteboard.general.changeCount) {
-                    do { try await Task.sleep(for: .seconds(6)) } catch { return }
-                    guard !Task.isCancelled, !UIAccessibility.isVoiceOverRunning,
-                          !UIAccessibility.isSwitchControlRunning else { return }
-                    withAnimation { hasClipboardLink = false }
-                }
-                .transition(.move(edge: .top).combined(with: .opacity))
-            }
-        }
-        .onAppear { detectClipboardLinkIfNeeded() }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active { detectClipboardLinkIfNeeded() }
-            else { clipboardTask?.cancel(); hasClipboardLink = false }
-        }
-        .onChange(of: clipboardDetectionEnabled) { _, enabled in
-            if enabled { dismissedClipboardCount = -1 }
-            detectClipboardLinkIfNeeded()
         }
         .overlay(alignment: .bottom) {
             let activeFeedback = store.actionFeedback
@@ -1403,6 +1472,7 @@ private struct ReaderHome: View {
     let exit: () -> Void
     let reset: () -> Void
     let appearance: () -> Void
+    var isVisibleRoot: Bool = true
     var accounts: [ReaderAccountSummary] = []
     var onSwitchAccount: ((String) -> Void)? = nil
     var onSignOut: (() -> Void)? = nil
@@ -1420,7 +1490,6 @@ private struct ReaderHome: View {
     @State private var composeStartThread = false
     @State private var showListManager = false
     @State private var keyboardCursorIndex: Int = 0
-    @State private var authorizing = false
     @State private var confirmReset = false
     @State private var confirmClear = false
     @State private var failureArmed = false
@@ -1450,8 +1519,8 @@ private struct ReaderHome: View {
     }
 
     private var visibleFeed: ReaderLane? {
-        guard store.isLive, isNetworkLane, scenePhase == .active,
-              !showDiagnostics, !composing, !authorizing else { return nil }
+        guard store.isLive, isVisibleRoot, isNetworkLane, scenePhase == .active,
+              !showDiagnostics, !composing, !showListManager else { return nil }
         return store.lane
     }
 
@@ -1476,7 +1545,7 @@ private struct ReaderHome: View {
         guard let column else { return }
         await store.checkTimeline(column, on: .visible)
         while !Task.isCancelled {
-            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
             await store.checkTimeline(column, on: .interval)
         }
     }
@@ -1634,13 +1703,20 @@ private struct ReaderHome: View {
             guard (note.object as? String) == ReaderTab.home.rawValue else { return }
             scrollToTop()
             if isNetworkLane {
-                Task { await store.refresh(store.lane) }
+                let stale = currentState.checkedAt.map { Date().timeIntervalSince($0) >= 30 } ?? true
+                if currentState.failure != nil || stale {
+                    let lane = store.lane
+                    Task {
+                        if await store.shouldDeferBackgroundRequest(for: lane) { return }
+                        await store.refresh(lane)
+                    }
+                }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .nxKeyboardCommand)) { note in
             if let raw = note.object as? String { handleKeyboardCommand(raw) }
         }
-        .onChange(of: composing || authorizing || showDiagnostics) { _, showing in
+        .onChange(of: composing || showDiagnostics) { _, showing in
             if showing { actions.playback?.stopInline() }
         }
         .task { await observeNetwork() }
@@ -1663,9 +1739,6 @@ private struct ReaderHome: View {
                 )
             }
         }
-        .sheet(isPresented: $authorizing) {
-            if let writer = store.writer { ReaderConnect(writer: writer) }
-        }
         .onChange(of: currentState.failure) { _, failure in
             if failure == .sample { failureArmed = false }
         }
@@ -1680,7 +1753,7 @@ private struct ReaderHome: View {
             Button("退出登录", role: .destructive) { onSignOut?() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将清除当前容器的 X 登录 Cookie 与 OAuth 写入令牌，并重置本次会话缓存。本机稍后看与历史记录不受影响。")
+            Text("将清除当前容器的 X 登录 Cookie 并重置本次会话缓存。本机稍后看与历史记录不受影响。")
         }
     }
 
@@ -1899,9 +1972,6 @@ private struct ReaderHome: View {
                         Label("切换账号", systemImage: "person.2")
                     }
                 }
-                if store.writer != nil {
-                    Button { authorizing = true } label: { Label("账号授权", systemImage: "person.badge.key") }
-                }
                 if store.isLive, onSignOut != nil {
                     Button(role: .destructive) { confirmSignOut = true } label: {
                         Label("退出当前 X 登录", systemImage: "rectangle.portrait.and.arrow.right")
@@ -1970,22 +2040,6 @@ private struct ReaderHome: View {
                         }
                     }
                 }
-                Section("已读管理") {
-                    Button {
-                        var next = store.contentFilter
-                        next.markRead.toggle()
-                        store.updateContentFilter(next)
-                    } label: {
-                        Label("淡化本次已读", systemImage: store.contentFilter.markRead ? "checkmark.circle.fill" : "circle")
-                    }
-                    Button {
-                        var next = store.contentFilter
-                        next.hideRead.toggle()
-                        store.updateContentFilter(next)
-                    } label: {
-                        Label("折叠本次已读", systemImage: store.contentFilter.hideRead ? "checkmark.circle.fill" : "circle")
-                    }
-                }
                 if store.canBrowse {
                     Divider()
                     Button { showListManager = true } label: {
@@ -1999,7 +2053,7 @@ private struct ReaderHome: View {
                     }
                 }
             } label: {
-                let filtering = store.contentFilter.isActive || store.contentFilter.markRead || store.contentFilter.hideRead
+                let filtering = store.contentFilter.isActive
                 Image(systemName: filtering ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                     .font(.system(size: 19, weight: .medium))
                     .foregroundStyle(filtering ? actions.style.accent.color : Color.secondary)

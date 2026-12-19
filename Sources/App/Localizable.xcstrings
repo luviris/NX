@@ -2823,57 +2823,6 @@
         }
       }
     },
-    "已读管理": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Read Management"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已读管理"
-          }
-        }
-      }
-    },
-    "淡化本次已读": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Dim Read Posts"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "淡化本次已读"
-          }
-        }
-      }
-    },
-    "折叠本次已读": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Collapse Read Posts"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "折叠本次已读"
-          }
-        }
-      }
-    },
     "固定列表分栏": {
       "extractionState": "manual",
       "localizations": {

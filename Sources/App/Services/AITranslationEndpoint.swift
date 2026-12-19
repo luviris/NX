@@ -9,7 +9,7 @@ struct AITranslationEndpoint: Hashable, Sendable {
     init?(config: TranslationConfig) {
         let suffix: String
         switch config.provider.apiStyle {
-        case .googleTranslate:
+        case .bingTranslate, .googleTranslate:
             guard let fixed = URL(string: config.provider.defaultBaseURL) else { return nil }
             provider = config.provider
             url = fixed

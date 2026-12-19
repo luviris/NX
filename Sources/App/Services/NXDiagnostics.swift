@@ -158,7 +158,7 @@ final class NXDiagnostics: ObservableObject {
         case lookup = "匹配视频", noMedia = "未找到匹配视频", inline = "可切回网页播放"
         case hls = "HLS", direct = "直链", firstFrame = "首帧就绪", stalled = "播放卡顿"
         case switchSource = "切换播放源", quality = "手动画质切换", player = "播放器加载"
-        case google = "谷歌翻译", cloud = "谷歌云翻译", model = "模型翻译", summary = "摘要"
+        case bing = "微软必应翻译", google = "谷歌翻译", cloud = "谷歌云翻译", model = "模型翻译", summary = "摘要"
         case missingKey = "缺少服务密钥", invalidEndpoint = "服务地址无效", translationOnly = "当前服务不支持摘要"
         case incomplete = "响应中途结束", invalidPort = "代理端口无效"
         case test = "连接测试", config = "服务配置", translate = "翻译请求", rateLimit = "请求限流"

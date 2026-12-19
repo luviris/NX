@@ -892,8 +892,6 @@ struct ReaderContentFilter: Equatable, Sendable {
     var mutedUntil: Date? = nil
     var bodyOnly: Bool = false
     var language: String = ""
-    var markRead: Bool = false
-    var hideRead: Bool = false
 
     private final class RegexCache: @unchecked Sendable {
         static let shared = RegexCache()
@@ -1072,11 +1070,13 @@ struct ReaderTranslationResult: Equatable, Sendable {
 }
 
 protocol ReaderTranslator: Sendable {
+    @MainActor var isCoolingDown: Bool { get }
     @MainActor func translate(text: String) async throws -> ReaderTranslationResult
     @MainActor func summarize(text: String) async throws -> String
 }
 
 extension ReaderTranslator {
+    @MainActor var isCoolingDown: Bool { false }
     @MainActor func summarize(text: String) async throws -> String {
         throw ReaderFailure.unavailable
     }
@@ -1239,6 +1239,26 @@ extension ReaderBrowseSource {
     func ownedLists() async throws -> [ReaderListSummary] { [] }
 }
 
+/// Optional rate-limit telemetry & cache control protocol exposed by live X web sources.
+protocol ReaderRateLimitReporting: Sendable {
+    func shouldDeferBackgroundRequest(for feed: ReaderFeed) async -> Bool
+    func isCoolingDown(for section: ReaderSection) async -> Bool
+    func invalidateProfileCache(handle: String?) async
+}
+
+struct ReaderRefreshPolicy: Equatable, Sendable {
+    var visibleInterval: TimeInterval = 60
+    var periodicInterval: TimeInterval = 180
+    var skipPeriodicWhenUnread: Bool = false
+
+    static let standard = ReaderRefreshPolicy()
+    static let liveConservative = ReaderRefreshPolicy(
+        visibleInterval: 180,
+        periodicInterval: 360,
+        skipPeriodicWhenUnread: true
+    )
+}
+
 struct ReaderSectionState {
     var searchScope: String?
     var accounts: [ReaderPost.Author] = []
@@ -1251,6 +1271,7 @@ struct ReaderSectionState {
     var next: String?
     fileprivate var consumed = Set<String>()
     var loading = false
+    var loadingMore = false
     var loaded = false
     var failure: ReaderFailure?
     var failedMore = false
@@ -1372,6 +1393,7 @@ struct ReaderTimeline {
     var failedRequest: ReaderRequest?
     fileprivate var failedAt: Date?
     fileprivate var automaticRetryAt: Date?
+    fileprivate var automaticBackoffUntil: Date?
     fileprivate(set) var resumePostID: String?
     var newCount = 0
     var refreshedAt: Date?
@@ -1529,16 +1551,6 @@ final class ReaderStore: ObservableObject {
     @Published private(set) var sections = [ReaderSection: ReaderSectionState]()
     @Published private(set) var contentFilter = ReaderContentFilter()
     @Published private(set) var expandedFilteredEntries = Set<String>()
-    @Published private(set) var readPostIDs = Set<String>()
-    func markPostRead(_ postID: String) {
-        guard !postID.isEmpty, readPostIDs.insert(postID).inserted else { return }
-        if contentFilter.markRead || contentFilter.hideRead {
-            listRevision &+= 1
-        }
-    }
-    func isPostRead(_ postID: String) -> Bool {
-        contentFilter.markRead && readPostIDs.contains(postID)
-    }
     // Live searches and local stars are session-only, even when progress is persisted.
     @Published private(set) var recentSearches = [String]()
     private var connectedPosts = [String: ReaderPost]()
@@ -1556,6 +1568,7 @@ final class ReaderStore: ObservableObject {
     var canTranslate: Bool { translator != nil }
     let writer: ReaderWriter?
     private let pageTimeout: Duration
+    private let refreshPolicy: ReaderRefreshPolicy
     private struct LoadedPage: Sendable {
         let page: ReaderPage
         let viewerID: String?
@@ -1585,6 +1598,7 @@ final class ReaderStore: ObservableObject {
     }
 
     private var threadGenerations = [String: UUID]()
+    private var loadedThreadSort = [String: ReaderReplySort]()
     private var translationTasks = [String: Task<Void, Never>]()
     private var cachedViewerID: String?
     var onViewerIDResolved: ((String) -> Void)?
@@ -1601,21 +1615,23 @@ final class ReaderStore: ObservableObject {
     private var autoTranslatedToday: Set<String> = []
     private var autoTranslateDateKey: String = ""
     private var feedbackClearTask: Task<Void, Never>?
+    private var lastNetworkRecoveryAt: Date?
 
     init(source: any ReaderSource, account: String, database: ReaderDatabase? = nil,
          pageTimeout: Duration = .seconds(20), translator: (any ReaderTranslator)? = nil,
-         tokenStore: (any ReaderOAuthTokenStore)? = nil,
          cachedViewerID: String? = nil,
-         onViewerIDResolved: ((String) -> Void)? = nil) {
+         onViewerIDResolved: ((String) -> Void)? = nil,
+         refreshPolicy: ReaderRefreshPolicy = .standard) {
         self.source = source
         self.translator = translator
         writer = (source as? any ReaderViewer).map {
-            ReaderWriter(identity: $0, storage: database, tokenStore: tokenStore)
+            ReaderWriter(identity: $0, storage: database)
         }
         self.account = account
         self.database = database
         self.storageAccount = database != nil && source is ReaderSamples ? account : nil
         self.pageTimeout = pageTimeout
+        self.refreshPolicy = refreshPolicy
         self.cachedViewerID = cachedViewerID
         self.onViewerIDResolved = onViewerIDResolved
         restoreLocalState()
@@ -1829,6 +1845,7 @@ final class ReaderStore: ObservableObject {
         threadErrors.removeAll()
         threadMoreErrors.removeAll()
         threadGenerations.removeAll()
+        loadedThreadSort.removeAll()
     }
 
     func bootstrapStatus() async -> ReaderBootstrapStatus? {
@@ -1857,6 +1874,7 @@ final class ReaderStore: ObservableObject {
         threadErrors.removeAll()
         threadMoreErrors.removeAll()
         threadGenerations.removeAll()
+        loadedThreadSort.removeAll()
         loadingThreads.removeAll()
         loadingMoreThreads.removeAll()
         sections.removeAll()
@@ -1874,6 +1892,7 @@ final class ReaderStore: ObservableObject {
         unreadNoticeCount = 0
         lastSeenNoticeID = nil
         replySort.removeAll()
+        lastNetworkRecoveryAt = nil
         listRevision &+= 1
     }
 
@@ -1914,11 +1933,14 @@ final class ReaderStore: ObservableObject {
         if let previousAccount = storageAccount,
            let currentViewer, currentViewer != previousAccount {
             resetForAccountSwitch()
+            _ = await writer?.prepare()
             await start(lane)
             return
         }
         if storageAccount != nil, currentViewer == nil {
             resetForAccountSwitch()
+        } else if currentViewer != nil {
+            _ = await writer?.prepare()
         }
         cancelAllTimelines()
         storageAccount = nil
@@ -1937,16 +1959,17 @@ final class ReaderStore: ObservableObject {
                     state.failedRequest = nil
                     state.failedAt = nil
                     state.automaticRetryAt = nil
+                    state.automaticBackoffUntil = nil
                 }
             }
         }
-        var sectionsToReload = [ReaderSection]()
         for (section, var state) in sections where state.failure?.needsSignIn == true {
             state.failure = nil
             state.failedMore = false
             state.loading = false
+            state.loadingMore = false
+            state.loaded = false
             sections[section] = state
-            sectionsToReload.append(section)
         }
         if lane == .following || lane == .recommended {
             let state = state(for: lane)
@@ -1957,9 +1980,6 @@ final class ReaderStore: ObservableObject {
             }
         } else if canBrowse && (lane == .media || lane == .saved) {
             await browse(lane == .media ? .media : .bookmarks)
-        }
-        for section in sectionsToReload {
-            await browse(section)
         }
     }
 
@@ -2006,11 +2026,8 @@ final class ReaderStore: ObservableObject {
             return cached.rows
         }
         let rows: [(entry: ReaderEntry, collapsedReason: String?)]
-        if (column == .following || column == .recommended), (contentFilter.isActive || contentFilter.hideRead) {
+        if (column == .following || column == .recommended), contentFilter.isActive {
             rows = raw.compactMap { entry in
-                if contentFilter.hideRead && readPostIDs.contains(entry.postID) {
-                    return expandedFilteredEntries.contains(entry.id) ? (entry, nil) : (entry, "本次已读")
-                }
                 switch filterDisposition(for: entry, in: column) {
                 case .show:
                     return (entry, nil)
@@ -2195,6 +2212,7 @@ final class ReaderStore: ObservableObject {
         threadErrors.removeAll()
         threadMoreErrors.removeAll()
         threadGenerations.removeAll()
+        loadedThreadSort.removeAll()
         cancelAllTranslations()
         expandedFilteredEntries.removeAll()
         saved.removeAll()
@@ -2292,14 +2310,40 @@ final class ReaderStore: ObservableObject {
             let state = timeline(for: feed)
             guard state.pending == nil, state.failure == nil,
                   !state.entries.contains(where: { $0.id == target.id }) else { return }
+            if let reporter = source as? any ReaderRateLimitReporting,
+               await reporter.shouldDeferBackgroundRequest(for: feed) {
+                if let id = target.postID, ReaderMutation.validID(id) {
+                    updateTimeline(feed) { $0.resumePostID = id }
+                }
+                return
+            }
             guard state.olderPageCount < limit, let cursor = state.next else {
                 if let id = target.postID, ReaderMutation.validID(id) {
                     updateTimeline(feed) { $0.resumePostID = id }
                 }
                 return
             }
-            await fetch(.older(cursor: cursor), in: feed, automatic: automatic)
+            let beforeCount = state.olderPageCount
+            await fetch(.older(cursor: cursor), in: feed, automatic: automatic, suppressRateLimitOverlay: true)
+            if timeline(for: feed).olderPageCount == beforeCount {
+                if timeline(for: feed).failure == nil,
+                   let id = target.postID, ReaderMutation.validID(id) {
+                    updateTimeline(feed) { $0.resumePostID = id }
+                }
+                return
+            }
         }
+    }
+
+    func shouldDeferBackgroundRequest(for column: ReaderLane) async -> Bool {
+        guard let feed = feed(for: column),
+              let reporter = source as? any ReaderRateLimitReporting else { return false }
+        return await reporter.shouldDeferBackgroundRequest(for: feed)
+    }
+
+    func isCoolingDown(for section: ReaderSection) async -> Bool {
+        guard let reporter = source as? any ReaderRateLimitReporting else { return false }
+        return await reporter.isCoolingDown(for: section)
     }
 
     func setScrolling(_ moving: Bool, in column: ReaderLane) {
@@ -2315,6 +2359,13 @@ final class ReaderStore: ObservableObject {
               let feed = feed(for: column) else { return }
         let state = timeline(for: feed)
         guard state.pending == nil else { return }
+        if let reporter = source as? any ReaderRateLimitReporting,
+           await reporter.shouldDeferBackgroundRequest(for: feed) {
+            return
+        }
+        if let backoffUntil = state.automaticBackoffUntil, now < backoffUntil {
+            return
+        }
         if let failure = state.failure {
             guard [.offline, .timedOut, .networkTimeout].contains(failure),
                   let failedAt = state.failedAt else { return }
@@ -2327,10 +2378,14 @@ final class ReaderStore: ObservableObject {
             await retry(column, automatic: true)
             return
         }
+        if event == .interval && refreshPolicy.skipPeriodicWhenUnread && state.newCount > 0 {
+            return
+        }
+        let minInterval = event == .visible ? refreshPolicy.visibleInterval : refreshPolicy.periodicInterval
         guard let checked = state.checkedAt,
-              now.timeIntervalSince(checked) >= (event == .visible ? 60 : 180) else { return }
+              now.timeIntervalSince(checked) >= minInterval else { return }
         let request = state.entries.first.map { ReaderRequest.newer(than: $0.id, cursor: state.top) } ?? .initial
-        await fetch(request, in: feed, automatic: true)
+        await fetch(request, in: feed, automatic: true, now: now)
     }
 
     func refresh(_ column: ReaderLane = .following) async {
@@ -2424,7 +2479,13 @@ final class ReaderStore: ObservableObject {
         }
     }
 
-    private func fetch(_ request: ReaderRequest, in feed: ReaderFeed, automatic: Bool = false) async {
+    private func fetch(
+        _ request: ReaderRequest,
+        in feed: ReaderFeed,
+        automatic: Bool = false,
+        suppressRateLimitOverlay: Bool = false,
+        now: Date = Date()
+    ) async {
         guard timeline(for: feed).pending == nil else { return }
         let session = generation
         let previous = (timeline(for: feed).failure, timeline(for: feed).failedRequest, timeline(for: feed).failedAt)
@@ -2433,7 +2494,10 @@ final class ReaderStore: ObservableObject {
             $0.failure = nil
             $0.failedRequest = nil
             $0.failedAt = nil
-            if !automatic { $0.automaticRetryAt = nil }
+            if !automatic {
+                $0.automaticRetryAt = nil
+                $0.automaticBackoffUntil = nil
+            }
         }
         defer {
             if session == generation {
@@ -2450,6 +2514,7 @@ final class ReaderStore: ObservableObject {
             try updateTimeline(feed) {
                 try $0.apply(page, request: request)
                 $0.automaticRetryAt = nil
+                $0.automaticBackoffUntil = nil
                 let column: ReaderLane = feed == .following ? .following : .recommended
                 if $0.resumePostID != nil, let target = positions[column],
                    page.entries.contains(where: { $0.id == target.id }) { $0.resumePostID = nil }
@@ -2465,14 +2530,22 @@ final class ReaderStore: ObservableObject {
             }
         } catch {
             guard session == generation else { return }
+            let mapped = Task.isCancelled ? ReaderFailure.cancelled : ReaderFailure(error)
             updateTimeline(feed) {
                 if automatic, Task.isCancelled {
                     ($0.failure, $0.failedRequest, $0.failedAt) = previous
                     $0.automaticRetryAt = nil
                     return
                 }
+                if (automatic || suppressRateLimitOverlay), mapped == .limited, !$0.entries.isEmpty {
+                    // Never disrupt an already-loaded timeline with a rate-limit banner from
+                    // background polling or speculative cold-start resume chasing.
+                    ($0.failure, $0.failedRequest, $0.failedAt) = previous
+                    $0.automaticBackoffUntil = now.addingTimeInterval(max(120, refreshPolicy.visibleInterval))
+                    return
+                }
                 $0.failedRequest = request
-                $0.failure = Task.isCancelled ? .cancelled : ReaderFailure(error)
+                $0.failure = mapped
                 $0.failedAt = Date()
             }
         }
@@ -2496,9 +2569,14 @@ final class ReaderStore: ObservableObject {
         guard let source = source as? any ReaderBrowseSource else { return }
         var state = sections[section] ?? ReaderSectionState()
         guard !state.loading, !(initial && state.loaded), !more || state.next != nil else { return }
+        if !more && !initial, case .profile(let handle, _) = section,
+           let reporter = source as? any ReaderRateLimitReporting {
+            await reporter.invalidateProfileCache(handle: handle)
+        }
         let session = generation
         let cursor = more ? state.next : nil
         state.loading = true
+        state.loadingMore = more
         state.failure = nil
         sections[section] = state
         do {
@@ -2511,12 +2589,24 @@ final class ReaderStore: ObservableObject {
             let fresh = page.posts.map(\.id).filter { seen.insert($0).inserted }
             var knownNotices = Set(more ? state.notices.map(\.id) : [])
             let notices = page.notices.filter { knownNotices.insert($0.id).inserted }
-            // A terminal page can echo the last cursor with no new entries.
-            // Preserve advancing cursors on sparse pages, e.g. filtered media.
+            var seenHandles = Set(more ? state.accounts.map { $0.handle.lowercased() } : [])
+            let freshAccounts = page.accounts.filter { seenHandles.insert($0.handle.lowercased()).inserted }
+            // A terminal page can echo the last cursor or emit a fresh empty cursor with no entries.
+            // Preserve advancing cursors on sparse client-filtered home media pages when raw tweets exist.
             var next = page.next
-            if case .search = section, page.posts.isEmpty { next = nil }
-            if section == .bookmarks && page.posts.isEmpty { next = nil }
-            if let cursor, next == cursor, fresh.isEmpty, notices.isEmpty, page.accounts.isEmpty {
+            switch section {
+            case .search, .bookmarks, .bookmarkSearch, .profile, .list:
+                if page.posts.isEmpty { next = nil }
+            case .media:
+                if page.posts.isEmpty && page.references.isEmpty { next = nil }
+            case .followers, .following:
+                if page.accounts.isEmpty { next = nil }
+            case .notifications:
+                if page.notices.isEmpty { next = nil }
+            case .accounts, .explore:
+                next = nil
+            }
+            if let cursor, next == cursor, fresh.isEmpty, notices.isEmpty, freshAccounts.isEmpty {
                 next = nil
             }
             if let next, next.isEmpty || next == cursor || (more && state.consumed.contains(next)) {
@@ -2528,13 +2618,7 @@ final class ReaderStore: ObservableObject {
                 rememberPosts(page.references + page.posts)
             }
             state.ids = (more ? state.ids : []) + fresh
-            if more {
-                var seenHandles = Set(state.accounts.map { $0.handle.lowercased() })
-                let extraAccounts = page.accounts.filter { seenHandles.insert($0.handle.lowercased()).inserted }
-                state.accounts += extraAccounts
-            } else {
-                state.accounts = page.accounts
-            }
+            state.accounts = (more ? state.accounts : []) + freshAccounts
             state.searchScope = page.searchScope
             state.notices = (more ? state.notices : []) + notices
             if more {
@@ -2573,14 +2657,23 @@ final class ReaderStore: ObservableObject {
             }
         }
         state.loading = false
+        state.loadingMore = false
         sections[section] = state
     }
 
-    func loadThread(_ id: String, sort: ReaderReplySort? = nil) async {
+    func loadThread(_ id: String, sort: ReaderReplySort? = nil, freshWithin: TimeInterval? = nil) async {
         if let sort { replySort[id] = sort }
         let activeSort = replySort[id] ?? .relevance
         if let local = filePosts[id] {
             threads[id] = ReaderThread(post: local)
+            return
+        }
+        if let freshWithin, freshWithin > 0,
+           let existing = threads[id],
+           threadErrors[id] == nil,
+           loadedThreadSort[id] == activeSort,
+           let checkedAt = existing.checkedAt,
+           Date().timeIntervalSince(checkedAt) < freshWithin {
             return
         }
         guard !id.hasPrefix("file:"), (isLive || threads[id] == nil),
@@ -2607,6 +2700,7 @@ final class ReaderStore: ObservableObject {
             storeThreadPosts(all)
             if threads[id] == nil { threadOrder.append(id) }
             threads[id] = value
+            loadedThreadSort[id] = activeSort
             trimMemoryCaches()
         } catch {
             guard session == generation, threadGenerations[id] == token else { return }
@@ -2728,7 +2822,7 @@ final class ReaderStore: ObservableObject {
         hiddenTranslations.removeAll()
     }
 
-    // MARK: - Per-Post Optimistic Interactions (Session-First + OAuth Compatible)
+    // MARK: - Per-Post Optimistic Interactions (Session Direct)
 
     func showFeedback(_ message: String, isError: Bool = false) {
         feedbackClearTask?.cancel()
@@ -2943,6 +3037,7 @@ final class ReaderStore: ObservableObject {
         updateProfileSections(following: nextFollowing, delta: nextFollowing ? 1 : -1)
         do {
             _ = try await writer.submitDirect(.follow(userID, nextFollowing))
+            await (source as? any ReaderRateLimitReporting)?.invalidateProfileCache(handle: handle)
             showFeedback(nextFollowing ? "已关注 @\(handle)" : "已取消关注 @\(handle)")
             return true
         } catch {
@@ -3020,6 +3115,7 @@ final class ReaderStore: ObservableObject {
 
     func autoTranslateIfNeeded(for post: ReaderPost) {
         guard autoTranslateConfig.enabled, canTranslate, translations[post.id] == nil else { return }
+        guard !(translator?.isCoolingDown ?? false), translationTasks.count < 2 else { return }
         let text = post.readingText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         guard shouldOfferTranslation(for: post) else { return }
@@ -3051,16 +3147,33 @@ final class ReaderStore: ObservableObject {
         }
     }
 
-    func handleNetworkRestored() async {
+    func handleNetworkRestored(now: Date = Date()) async {
         guard isLive else { return }
-        if timeline.failure == .offline {
+        if let last = lastNetworkRecoveryAt, now.timeIntervalSince(last) < 5 {
+            return
+        }
+        lastNetworkRecoveryAt = now
+        // Only actively retry the currently visible lane; clear stale offline flags on background
+        // sections so they reload lazily if and when the user actually visits them.
+        if lane == .following && timeline.failure == .offline {
             await retry(.following, automatic: true)
-        }
-        if recommendedTimeline.failure == .offline {
+        } else if lane == .recommended && recommendedTimeline.failure == .offline {
             await retry(.recommended, automatic: true)
+        } else if canBrowse && lane == .media, let state = sections[.media], state.failure == .offline {
+            await browse(.media, more: state.failedMore)
+        } else if canBrowse && lane == .saved, let state = sections[.bookmarks], state.failure == .offline {
+            await browse(.bookmarks, more: state.failedMore)
         }
-        for (sec, state) in sections where state.failure == .offline {
-            await browse(sec, more: state.failedMore)
+        for (sec, var state) in sections where state.failure == .offline {
+            if (lane == .media && sec == .media) || (lane == .saved && sec == .bookmarks) {
+                continue
+            }
+            state.failure = nil
+            state.failedMore = false
+            if state.ids.isEmpty && state.accounts.isEmpty && state.notices.isEmpty && state.trends.isEmpty {
+                state.loaded = false
+            }
+            sections[sec] = state
         }
     }
 }

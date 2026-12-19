@@ -100,7 +100,7 @@ struct ReaderResults: View {
                            translation: store.translations[post.id],
                            translationHidden: store.hiddenTranslations.contains(post.id))
                     .onAppear {
-                        if let onNearEnd, index >= max(0, posts.count - 3) {
+                        if let onNearEnd, posts.count >= 8, index >= posts.count - 2 {
                             onNearEnd()
                         }
                     }
@@ -122,6 +122,8 @@ struct ReaderLivePage: View {
     @State private var bookmarkQuery = ""
     @State private var submittedBookmarkQuery = ""
     @State private var notificationFilter = ReaderNotice.Filter.all
+    @State private var autoLoadedCursors = [ReaderSection: String]()
+    @State private var lastAutoLoadMoreAt = [ReaderSection: Date]()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -139,8 +141,32 @@ struct ReaderLivePage: View {
         if case .profile(let handle, _) = section {
             if let current = store.sections[activeSection], current.profile != nil { return current }
             if let base = store.sections[.profile(handle, tab: .posts)], base.profile != nil { return base }
+            for tab in ReaderProfileTab.allCases {
+                if let candidate = store.sections[.profile(handle, tab: tab)], candidate.profile != nil {
+                    return candidate
+                }
+            }
         }
         return state
+    }
+
+    private func autoLoadMoreIfNeeded() {
+        let targetSection = activeSection
+        guard let cursor = state.next, !state.loading, state.failure == nil else { return }
+        guard autoLoadedCursors[targetSection] != cursor else { return }
+        let now = Date()
+        if let last = lastAutoLoadMoreAt[targetSection], now.timeIntervalSince(last) < 1.5 {
+            return
+        }
+        autoLoadedCursors[targetSection] = cursor
+        lastAutoLoadMoreAt[targetSection] = now
+        Task {
+            if await store.isCoolingDown(for: targetSection) {
+                autoLoadedCursors.removeValue(forKey: targetSection)
+                return
+            }
+            await store.browse(targetSection, more: true)
+        }
     }
 
     private var isMediaGrid: Bool {
@@ -216,6 +242,7 @@ struct ReaderLivePage: View {
                                 let trimmed = bookmarkQuery.trimmingCharacters(in: .whitespacesAndNewlines)
                                 submittedBookmarkQuery = trimmed
                                 if !trimmed.isEmpty {
+                                    autoLoadedCursors.removeValue(forKey: .bookmarkSearch(trimmed))
                                     Task { await store.browse(.bookmarkSearch(trimmed)) }
                                 }
                             }
@@ -251,6 +278,7 @@ struct ReaderLivePage: View {
                 if localBookmarks {
                     await Task { await store.refreshSaved() }.value
                 } else {
+                    autoLoadedCursors.removeValue(forKey: activeSection)
                     await Task { await store.browse(activeSection) }.value
                 }
             }
@@ -334,8 +362,13 @@ struct ReaderLivePage: View {
         if isAccountListSection {
             if !state.accounts.isEmpty { resultCount("已显示 \(state.accounts.count) 个账号") }
             LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(state.accounts, id: \.handle) { author in
+                ForEach(Array(state.accounts.enumerated()), id: \.element.handle) { index, author in
                     ReaderAccountRow(author: author, open: { actions.openAuthor?(author.handle) })
+                        .onAppear {
+                            if state.accounts.count >= 15, index >= state.accounts.count - 3 {
+                                autoLoadMoreIfNeeded()
+                            }
+                        }
                     Divider().padding(.leading, ReaderStyle.margin + 44 + ReaderStyle.gutter)
                 }
             }
@@ -379,7 +412,8 @@ struct ReaderLivePage: View {
             if state.loaded && state.trends.isEmpty && state.failure == nil { empty }
         } else if activeSection == .notifications {
             ReaderNoticeList(items: state.notices.filter(notificationFilter.accepts), actions: actions,
-                             showEmpty: state.loaded && state.failure == nil && !state.loading)
+                             showEmpty: state.loaded && state.failure == nil && !state.loading,
+                             onNearEnd: notificationFilter == .all ? { autoLoadMoreIfNeeded() } : nil)
         } else {
             let trimmedBookmarkFilter = section == .bookmarks ? bookmarkQuery.trimmingCharacters(in: .whitespacesAndNewlines) : ""
             let basePosts = state.ids.compactMap(store.post).filter { !isMediaGrid || !$0.media.isEmpty }
@@ -407,13 +441,12 @@ struct ReaderLivePage: View {
                 ReaderResults(store: store, actions: actions, posts: matches)
             }
             if state.loaded && posts.isEmpty && state.failure == nil { empty }
+            let localBookmarkFiltering = section == .bookmarks && !trimmedBookmarkFilter.isEmpty && submittedBookmarkQuery.isEmpty
             if isMediaGrid {
-                ReaderProfileMedia(posts: posts, actions: actions)
+                ReaderProfileMedia(posts: posts, actions: actions, onNearEnd: { autoLoadMoreIfNeeded() })
             } else {
-                ReaderResults(store: store, actions: actions, posts: posts, onNearEnd: {
-                    guard state.next != nil, !state.loading, state.failure == nil else { return }
-                    Task { await store.browse(activeSection, more: true) }
-                })
+                ReaderResults(store: store, actions: actions, posts: posts,
+                              onNearEnd: localBookmarkFiltering ? nil : { autoLoadMoreIfNeeded() })
             }
         }
         if let failure = state.failure, state.failedMore {
@@ -421,10 +454,7 @@ struct ReaderLivePage: View {
         } else if state.next != nil && !state.loading && state.failure == nil {
             Button("加载更多") { Task { await store.browse(activeSection, more: true) } }
                 .padding()
-                .onAppear {
-                    Task { await store.browse(activeSection, more: true) }
-                }
-        } else if state.loading && state.loaded && state.next != nil {
+        } else if state.loadingMore {
             ProgressView().padding()
         }
     }
@@ -447,6 +477,7 @@ struct ReaderLivePage: View {
             }
             Button {
                 let more = state.failedMore && failure != .invalidCursor
+                if !more { autoLoadedCursors.removeValue(forKey: activeSection) }
                 Task { await store.browse(activeSection, more: more) }
             } label: {
                 Label(failure.message + " · 重试", systemImage: "arrow.clockwise")
@@ -463,11 +494,12 @@ struct ReaderProfile: View {
     let actions: ReaderActions
     let handle: String
     let imported: Bool
+    var active: Bool = true
     @State private var mediaOnly = false
 
     var body: some View {
         if store.canBrowse && !imported {
-            ReaderLivePage(store: store, actions: actions, section: .profile(handle.isEmpty ? nil : handle)).navigationTitle(handle.isEmpty ? "我的" : "个人主页")
+            ReaderLivePage(store: store, actions: actions, section: .profile(handle.isEmpty ? nil : handle), active: active).navigationTitle(handle.isEmpty ? "我的" : "个人主页")
         } else {
             localContent
         }
@@ -536,25 +568,35 @@ struct ReaderAppearance: View {
         )
     }
 
+    private func selectSurface(_ theme: NXSurfaceTheme) {
+        let nextAppearance: AppColorSchemePreference
+        switch theme {
+        case .auto: nextAppearance = .system
+        case .light, .paper: nextAppearance = .light
+        case .dim, .oled: nextAppearance = .dark
+        }
+        if surfaceRaw != theme.rawValue { surfaceRaw = theme.rawValue }
+        if appearance != nextAppearance { appearance = nextAppearance }
+    }
+
     private func apply(_ snapshot: NXAppearanceExport) {
-        surfaceRaw = snapshot.surface.rawValue
-        densityRaw = snapshot.density.rawValue
-        fontDesignRaw = snapshot.fontDesign.rawValue
-        font = min(23, max(14, snapshot.fontSize))
-        spacing = min(10, max(0, snapshot.lineSpacing))
-        avatar = min(54, max(32, snapshot.avatarSize))
-        mediaRadius = min(22, max(0, snapshot.mediaRadius))
-        zenMode = snapshot.zenMode
-        swipeLeadingRaw = snapshot.leadingSwipe.rawValue
-        swipeTrailingRaw = snapshot.trailingSwipe.rawValue
-        if let parsedAccent = AppThemeAccent(rawValue: snapshot.accent) {
+        let clampedFont = min(23, max(14, snapshot.fontSize))
+        let clampedSpacing = min(10, max(0, snapshot.lineSpacing))
+        let clampedAvatar = min(54, max(32, snapshot.avatarSize))
+        let clampedRadius = min(22, max(0, snapshot.mediaRadius))
+        if densityRaw != snapshot.density.rawValue { densityRaw = snapshot.density.rawValue }
+        if fontDesignRaw != snapshot.fontDesign.rawValue { fontDesignRaw = snapshot.fontDesign.rawValue }
+        if font != clampedFont { font = clampedFont }
+        if spacing != clampedSpacing { spacing = clampedSpacing }
+        if avatar != clampedAvatar { avatar = clampedAvatar }
+        if mediaRadius != clampedRadius { mediaRadius = clampedRadius }
+        if zenMode != snapshot.zenMode { zenMode = snapshot.zenMode }
+        if swipeLeadingRaw != snapshot.leadingSwipe.rawValue { swipeLeadingRaw = snapshot.leadingSwipe.rawValue }
+        if swipeTrailingRaw != snapshot.trailingSwipe.rawValue { swipeTrailingRaw = snapshot.trailingSwipe.rawValue }
+        if let parsedAccent = AppThemeAccent(rawValue: snapshot.accent), accent != parsedAccent {
             accent = parsedAccent
         }
-        switch snapshot.surface {
-        case .auto: appearance = .system
-        case .light, .paper: appearance = .light
-        case .dim, .oled: appearance = .dark
-        }
+        selectSurface(snapshot.surface)
     }
 
     private var previewText: some View {
@@ -621,12 +663,7 @@ struct ReaderAppearance: View {
                         ForEach(NXSurfaceTheme.allCases, id: \.self) { theme in
                             let selected = theme == surface
                             Button {
-                                surfaceRaw = theme.rawValue
-                                switch theme {
-                                case .auto: appearance = .system
-                                case .light, .paper: appearance = .light
-                                case .dim, .oled: appearance = .dark
-                                }
+                                selectSurface(theme)
                             } label: {
                                 VStack(spacing: 6) {
                                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -656,9 +693,9 @@ struct ReaderAppearance: View {
             }
 
             Section("主题强调色") {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 44), spacing: 4)], spacing: 4) {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 6), spacing: 4) {
                     ForEach(AppThemeAccent.allCases) { color in
-                        Button { accent = color } label: {
+                        Button { if accent != color { accent = color } } label: {
                             ZStack {
                                 Circle().fill(color.color).frame(width: 30, height: 30)
                                 if color == accent {
@@ -758,18 +795,19 @@ struct ReaderAppearance: View {
 
             Button("恢复默认外观", role: .destructive) {
                 importUndoSnapshot = currentSnapshot
-                surfaceRaw = NXSurfaceTheme.auto.rawValue
-                densityRaw = NXReadingDensity.standard.rawValue
-                fontDesignRaw = NXFontDesign.sans.rawValue
-                font = 17
-                spacing = 2
-                avatar = 42
-                mediaRadius = 15
-                zenMode = false
-                swipeLeadingRaw = NXCardSwipeAction.like.rawValue
-                swipeTrailingRaw = NXCardSwipeAction.bookmark.rawValue
-                accent = .blue
-                appearance = .system
+                apply(NXAppearanceExport(
+                    surface: .auto,
+                    density: .standard,
+                    fontDesign: .sans,
+                    fontSize: 17,
+                    lineSpacing: 2,
+                    avatarSize: 42,
+                    mediaRadius: 15,
+                    accent: AppThemeAccent.blue.rawValue,
+                    zenMode: false,
+                    leadingSwipe: .like,
+                    trailingSwipe: .bookmark
+                ))
                 statusBanner = "已恢复默认外观（可点击上方撤销）"
             }
         }

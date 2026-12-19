@@ -276,6 +276,65 @@ private final class Lab: UIViewController, WKScriptMessageHandlerWithReply, WKNa
             check(next == large ? height > initialHeight : abs(height - initialHeight) < 1, "正文行高未正确缩放")
             displayChanges += 1
         }
+
+        // Verify SwiftUI appearance changes while off-screen (e.g. inside ReaderAppearance) do not
+        // re-entrantly reload the hidden UITableView, and flush cleanly on return without losing position.
+        list.viewWillDisappear(false)
+        let offscreenReloadsBefore = table.reloads
+        for surface in [NXSurfaceTheme.paper, .dim, .oled, .light, .paper] {
+            var staged = previous
+            staged.surface = surface
+            staged.scheme = surface.preferredColorScheme ?? previous.scheme
+            style = staged
+            list.scheduleUpdateFromSwiftUI(store, actions: actions, scrollRequest: 0)
+        }
+        try? await Task.sleep(for: .milliseconds(80))
+        let skippedOffscreen = table.reloads == offscreenReloadsBefore
+        readingChecks["appearanceDefersOffscreen"] = skippedOffscreen
+        check(skippedOffscreen, "离屏调整阅读外观时误触发了列表重建")
+        list.viewWillAppear(false)
+        list.viewDidAppear(false)
+        try? await Task.sleep(for: .milliseconds(120))
+        let flushedOnReturn = table.reloads > offscreenReloadsBefore
+            && table.backgroundColor == NXSurfaceTheme.paper.canvasUIColor
+        readingChecks["appearanceFlushesOnReturn"] = flushedOnReturn
+        check(flushedOnReturn, "返回时间线时未应用最新阅读外观")
+        measurePosition()
+
+        // Verify visible SwiftUI appearance changes coalesce asynchronously outside updateUIViewController.
+        let syncReloadsBefore = table.reloads
+        for size in [19, 21, previous.fontSize] {
+            style = ReaderStyle(
+                fontSize: size,
+                lineSpacing: previous.lineSpacing,
+                avatar: previous.avatar,
+                accent: previous.accent,
+                scheme: previous.scheme,
+                contrast: previous.contrast,
+                typeSize: previous.typeSize,
+                surface: previous.surface,
+                density: previous.density,
+                fontDesign: previous.fontDesign,
+                mediaRadius: previous.mediaRadius,
+                zenMode: previous.zenMode,
+                leadingSwipe: previous.leadingSwipe,
+                trailingSwipe: previous.trailingSwipe
+            )
+            list.scheduleUpdateFromSwiftUI(store, actions: actions, scrollRequest: 0)
+        }
+        let noSyncReentrancy = table.reloads == syncReloadsBefore
+        readingChecks["appearanceAsyncCoalesced"] = noSyncReentrancy
+        check(noSyncReentrancy, "可见外观更新同步重入了 SwiftUI 视图更新")
+        try? await Task.sleep(for: .milliseconds(120))
+        check(table.reloads > syncReloadsBefore && table.backgroundColor == previous.surface.canvasUIColor,
+              "可见外观异步合并刷新未生效")
+        measurePosition()
+
+        // Guard against stale indexPath queries during concurrent style/data transitions.
+        let oobHeight = list.tableView(table, estimatedHeightForRowAt: IndexPath(row: 9999, section: 0))
+        readingChecks["rowBoundsGuarded"] = oobHeight == table.estimatedRowHeight
+        check(oobHeight == table.estimatedRowHeight, "越界行高查询未安全回退")
+
         appearanceReloads = table.reloads - oldReloads
     }
 
