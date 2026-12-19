@@ -8,7 +8,18 @@ enum KeychainStore {
         case unavailable(OSStatus)
     }
 
-    private static let service = "org.nx.app.secrets"
+    /// Scopes Keychain items by Bundle Identifier so parallel installs with
+    /// distinct bundle IDs stay isolated even under shared Keychain access groups,
+    /// while preserving `"org.nx.app.secrets"` for the default public app.
+    static func serviceIdentifier(bundleID: String? = Bundle.main.bundleIdentifier) -> String {
+        let trimmed = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let base = trimmed.isEmpty ? "org.nx.app" : trimmed
+        return "\(base).secrets"
+    }
+
+    private static var service: String {
+        serviceIdentifier()
+    }
 
     @discardableResult
     static func save(_ value: String, forKey key: String) -> Bool {

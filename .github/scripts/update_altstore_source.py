@@ -23,7 +23,8 @@ APP_DESCRIPTION = (
     "纯开源、无广告、无第三方追踪 SDK 的 iOS / iPadOS 原生 X（Twitter）自签客户端。"
     "支持 SQLite WAL 离线秒开缓存与跨页 0 pt 保位、可折叠对话树、全功能原生互动与串推创作、"
     "画中画与 Metal GPU 实时超分播放、原图/MP4 下载与 Google Drive 上传、"
-    "端侧语种检测翻译/AI 摘要与 Vision OCR、iPadOS 多栏快捷键、多账号容器与内置代理。"
+    "端侧语种检测翻译/AI 摘要与 Vision OCR、iPadOS 多栏快捷键、多账号容器与内置代理，"
+    "并内置 Safari 网页跳转与系统分享扩展。"
 )
 SOURCE_DESCRIPTION = (
     "NX 官方开源发布源。所有未签名 IPA 均由 GitHub Actions 从公开源码自动编译校验，"
@@ -34,7 +35,7 @@ ICON_REL_PATH = "Sources/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
 INFO_PLIST_PATH = Path("Sources/App/Info.plist")
 
 OFFICIAL_IPA_RE = re.compile(
-    r"^NX-v([0-9]+\.[0-9]+\.[0-9]+)-b([0-9]+(?:\.[0-9]+){0,2})-app-only-unsigned\.ipa$"
+    r"^NX-v([0-9]+\.[0-9]+\.[0-9]+)-b([0-9]+(?:\.[0-9]+){0,2})-unsigned\.ipa$"
 )
 MIN_OS_RE = re.compile(r"iOS\s*(?:/\s*iPadOS\s*)?([0-9]+\.[0-9]+)")
 SHA256_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
@@ -125,7 +126,7 @@ def _existing_versions_by_key(previous_source):
 
 def collect_versions(repo, releases, project, *, current_ipa_path=None, current_checksums=None,
                      current_notes=None, current_date=None, previous_source=None):
-    """Aggregate official app-only releases into sorted AltStore/SideStore version entries."""
+    """Aggregate official releases into sorted AltStore/SideStore version entries."""
     repo = validate_repo(repo)
     previous_lookup = _existing_versions_by_key(previous_source)
     checksums = dict(current_checksums or {})
@@ -202,7 +203,7 @@ def collect_versions(repo, releases, project, *, current_ipa_path=None, current_
 
     ordered = sorted(entries.values(), key=version_sort_key, reverse=True)
     if not ordered:
-        raise ValueError("No official app-only release versions found to publish into source.json.")
+        raise ValueError("No official release versions found to publish into source.json.")
     return ordered
 
 

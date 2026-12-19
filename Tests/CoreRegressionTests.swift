@@ -28,7 +28,8 @@ struct CoreRegressionTests {
         try savedLinksStripUnrelatedParams()
         try progressIsPerClip()
         try appearanceIsPortable()
-        print("20 NX core regression tests passed")
+        try runtimeIdentifiersIsolateDistinctBundleIDs()
+        print("21 NX core regression tests passed")
         try await OptimizationRegressionTests.run()
         try await ReaderRegressionTests.run()
     }
@@ -360,5 +361,39 @@ struct CoreRegressionTests {
         try expect(config.valid,true,"style valid")
         let fields = try JSONSerialization.jsonObject(with:encoded) as! [String:Any]
         try expect(Set(fields.keys),Set(["schema","accent","scheme","size","line","chrome","tabs","labels","compact","black","serif","rounded","spacing"]),"only appearance fields")
+    }
+
+    private static func runtimeIdentifiersIsolateDistinctBundleIDs() throws {
+        // Default / nil bundle IDs preserve public NX backward compatibility.
+        try expect(KeychainStore.serviceIdentifier(bundleID: nil), "org.nx.app.secrets", "nil bundle keychain fallback")
+        try expect(KeychainStore.serviceIdentifier(bundleID: "   "), "org.nx.app.secrets", "blank bundle keychain fallback")
+        try expect(KeychainStore.serviceIdentifier(bundleID: "org.nx.app"), "org.nx.app.secrets", "main bundle keychain")
+        // Distinct bundle IDs never share Keychain service, background session, or OAuth callback namespaces.
+        let altBundle = "org.example.parallel"
+        try expect(KeychainStore.serviceIdentifier(bundleID: altBundle), "\(altBundle).secrets", "parallel keychain isolation")
+        try expect(
+            KeychainStore.serviceIdentifier(bundleID: altBundle) != KeychainStore.serviceIdentifier(bundleID: "org.nx.app"),
+            true,
+            "keychain services must differ across bundle IDs"
+        )
+        let mainBg = MediaBackgroundTransferPolicy.backgroundSessionIdentifier(
+            bundleID: "org.nx.app", proxyEnabled: false, proxyFingerprint: nil
+        )
+        let altBg = MediaBackgroundTransferPolicy.backgroundSessionIdentifier(
+            bundleID: altBundle, proxyEnabled: false, proxyFingerprint: nil
+        )
+        try expect(mainBg, "org.nx.app.bgtransfer.direct", "main background session")
+        try expect(altBg, "\(altBundle).bgtransfer.direct", "parallel background session")
+        try expect(mainBg != altBg, true, "background sessions must differ across bundle IDs")
+        let mainProxyBg = MediaBackgroundTransferPolicy.backgroundSessionIdentifier(
+            bundleID: "org.nx.app", proxyEnabled: true, proxyFingerprint: "abc123"
+        )
+        let altProxyBg = MediaBackgroundTransferPolicy.backgroundSessionIdentifier(
+            bundleID: altBundle, proxyEnabled: true, proxyFingerprint: "abc123"
+        )
+        try expect(mainProxyBg != altProxyBg, true, "proxy background sessions must differ across bundle IDs")
+        try expect(ReaderXOAuth.callbackScheme(bundleID: nil), "org.nx.app", "nil oauth fallback")
+        try expect(ReaderXOAuth.callbackScheme(bundleID: "org.nx.app"), "org.nx.app", "main oauth callback scheme")
+        try expect(ReaderXOAuth.callbackScheme(bundleID: altBundle), altBundle, "parallel oauth callback scheme")
     }
 }

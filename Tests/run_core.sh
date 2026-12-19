@@ -5,7 +5,7 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 swiftc -swift-version 5 -whole-module-optimization -Onone \
   Sources/App/Models/{AppModels,NXLibraryIndex,NXSettingsIndex}.swift \
-  Sources/App/Services/{AITranslationEndpoint,GoogleTranslate,MediaRequestCredentials,HLSPlaylistHelper}.swift \
+  Sources/App/Services/{AITranslationEndpoint,GoogleTranslate,KeychainStore,MediaRequestCredentials,HLSPlaylistHelper}.swift \
   Sources/App/Services/{DriveFolderResolver,BrowsingStorage,MediaTransferRecovery,TransferSlots}.swift \
   Sources/App/Services/{PlaybackPolicy,PageRecoveryPolicy,NXDiagnostics,NXPerformance}.swift \
   Sources/App/Web/{XWebUserAgent,XExploreTitle}.swift \

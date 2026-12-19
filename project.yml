@@ -14,6 +14,7 @@ settings:
   base:
     SWIFT_VERSION: "5.9"
     NX_BUNDLE_IDENTIFIER: "org.nx.app"
+    NX_URL_SCHEME: "nx"
     MARKETING_VERSION: "1.0.0"
     CURRENT_PROJECT_VERSION: "1"
     TARGETED_DEVICE_FAMILY: "1,2"
@@ -48,6 +49,39 @@ targets:
         INFOPLIST_FILE: Sources/App/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: NO
+    dependencies:
+      - target: NXSafari
+        embed: true
+      - target: NXShare
+        embed: true
+
+  NXSafari:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Extensions/SafariExtension/SafariWebExtensionHandler.swift
+      - path: Extensions/SafariExtension/Resources
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "$(NX_BUNDLE_IDENTIFIER).safari"
+        INFOPLIST_FILE: Extensions/SafariExtension/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+
+  NXShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Extensions/ShareExtension
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "$(NX_BUNDLE_IDENTIFIER).share"
+        INFOPLIST_FILE: Extensions/ShareExtension/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
 
 schemes:
   NX:

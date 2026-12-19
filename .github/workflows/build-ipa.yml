@@ -31,13 +31,14 @@ jobs:
       - name: Check web scripts and offline fixtures
         run: |
           git diff --check
-          for script in Sources/Resources/Scripts/*.js; do
+          for script in Sources/Resources/Scripts/*.js Extensions/SafariExtension/Resources/*.js; do
             node --check "$script"
           done
           node Tests/nx_web.test.cjs
 
-      - name: Run build option and core regression tests
+      - name: Run build option, privacy audit, and core regression tests
         run: |
+          python3 -B .github/scripts/public_privacy_audit.py --strict-public
           python3 -B -m unittest discover -s Tests -p 'test_*.py'
           bash Tests/run_core.sh
 
@@ -46,13 +47,13 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: brew install xcodegen
 
-      - name: Configure app-only build
+      - name: Configure build
         id: configure
         env:
           BUNDLE_ID: ${{ inputs.bundle_id }}
         run: python3 -B .github/scripts/ipa_build.py configure
 
-      - name: Build, verify and package the app-only IPA
+      - name: Build, verify and package the IPA
         run: bash .github/scripts/build-ipa.sh
 
       - name: Generate checksums
@@ -73,7 +74,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.configure.outputs.artifact_name }}-dsym
-          path: build/ipa/NX.app.dSYM.zip
+          path: build/ipa/${{ steps.configure.outputs.app_name }}.app.dSYM.zip
           if-no-files-found: ignore
           retention-days: 30
 

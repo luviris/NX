@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "在 NX 中打开",
+  "description": "自动或一键将 Safari 中的 X / Twitter 链接跳转到 NX 打开。",
+  "version": "1.0.0",
+  "icons": {
+    "48": "icon.svg",
+    "96": "icon.svg",
+    "128": "icon.svg"
+  },
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": false
+  },
+  "content_scripts": [
+    {
+      "js": ["content.js"],
+      "matches": [
+        "*://x.com/*",
+        "*://www.x.com/*",
+        "*://m.x.com/*",
+        "*://twitter.com/*",
+        "*://www.twitter.com/*",
+        "*://mobile.twitter.com/*"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": "icon.svg"
+  },
+  "permissions": ["storage", "activeTab", "nativeMessaging"]
+}

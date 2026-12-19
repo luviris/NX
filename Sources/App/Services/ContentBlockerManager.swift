@@ -7,7 +7,15 @@ import WebKit
 final class ContentBlockerManager {
     static let shared = ContentBlockerManager()
 
-    private let identifier = "org.nx.adshield.v3"
+    static func ruleListIdentifier(bundleID: String? = Bundle.main.bundleIdentifier) -> String {
+        let trimmed = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let base = trimmed.isEmpty ? "org.nx.app" : trimmed
+        return "\(base).adshield.v3"
+    }
+
+    private var identifier: String {
+        Self.ruleListIdentifier()
+    }
     private var cachedRuleList: WKContentRuleList?
 
     private static let blockedDomains: [String] = [

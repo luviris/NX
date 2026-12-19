@@ -2,7 +2,7 @@
 
 纯开源、无商业化、无广告、无第三方追踪 SDK 的 iOS / iPadOS X（Twitter）原生客户端，专为个人自签与侧载（Sideloadly / AltStore / SideStore / TrollStore）设计。
 
-NX 以原生 UIKit / SwiftUI 驱动核心时间线、帖子详情、媒体播放、富媒体创作与离线缓存，并保留增强网页模式作为按需兜底入口。仅包含主应用（app-only，无系统扩展），支持 **iOS / iPadOS 17.0 及以上**，内置简体中文与 English 双语界面。
+NX 以原生 UIKit / SwiftUI 驱动核心时间线、帖子详情、媒体播放、富媒体创作与离线缓存，并保留增强网页模式作为按需兜底入口。内置 **Safari 网页扩展**与**系统分享扩展**，支持 **iOS / iPadOS 17.0 及以上**，内置简体中文与 English 双语界面。
 
 ## 核心特性
 
@@ -26,6 +26,7 @@ NX 以原生 UIKit / SwiftUI 驱动核心时间线、帖子详情、媒体播放
 - **智能翻译与 Vision OCR**：基于 `NaturalLanguage` 自动识别语种（仅对外语帖展示译文入口），默认接入免 Key 谷歌翻译网页服务，也支持 Google Cloud Translation、OpenAI、Claude、Gemini、DeepSeek、通义千问（Qwen）、硅基流动（SiliconFlow）及自定义 OpenAI 兼容接口进行翻译与 AI 摘要；画廊内置端侧 Vision OCR 识字与分享图片卡片生成。所有 API Key 均仅存于本机 iOS Keychain。
 - **四档外观与 iPadOS 多栏**：内置日光白 / 暖纸白（Paper）/ 深灰夜览（Dim）/ 纯黑省电（OLED）四档校准表面、6 款主题色、3 档排版密度、3 种字体风格、Zen 隐藏互动数模式、单手左右滑手势及 JSON 外观导入导出；适配 iPadOS `NavigationSplitView` 多栏布局与硬件键盘快捷键（`J/K/L/R/T/B/N/⌘R/⌘F/Space/Esc`），提供 iOS 18+ 浅色/暗色/着色三态图标。
 - **多账号容器与内置代理**：基于 iOS 17+ `WKWebsiteDataStore(forIdentifier:)` 实现多账号独立隔离容器一键切换；内置原生 HTTP / SOCKS5 代理（`Network.ProxyConfiguration`），覆盖协议、图片、视频、翻译与外链全链路。
+- **Safari 网页扩展与系统分享扩展**：支持在 Safari 中自动或一键将 X / Twitter 链接跳转到 NX 打开（自动跳过登录/OAuth/设置流程），并支持通过系统分享菜单将网页链接发送至 NX 打开或复制。
 
 ---
 
@@ -44,12 +45,14 @@ https://raw.githubusercontent.com/luviris/NX/altstore/source.json
 
 ### 方式二：手动下载 IPA 并校验
 
-1. 前往 [Releases](https://github.com/luviris/NX/releases) 下载对应版本的 `NX-v<版本>-b<构建号>-app-only-unsigned.ipa` 与 `SHA256SUMS`。
+1. 前往 [Releases](https://github.com/luviris/NX/releases) 下载对应版本的 `NX-v<版本>-b<构建号>-unsigned.ipa` 与 `SHA256SUMS`。
 2. （推荐）将两个文件放在同一目录，在 macOS 终端验证安装包完整性：
    ```sh
    shasum -a 256 -c SHA256SUMS
    ```
 3. 使用 **Sideloadly / AltStore / SideStore / TrollStore** 等工具签名并安装到 iOS / iPadOS 17.0+ 设备。
+
+> **自签扩展配额提示**：正式包内置主应用、Safari 扩展与系统分享扩展（共 3 个 App ID）。使用付费开发者证书或 TrollStore 可完整保留全部扩展；若使用免费 Apple ID 在 AltStore / SideStore 中受 3 个 App ID 上限影响，可在安装提示中选择移除扩展仅安装主应用。
 
 ### 登录注意事项
 
@@ -87,7 +90,7 @@ xcodebuild -project NX.xcodeproj -scheme NX -configuration Release \
 
 ```sh
 git diff --check
-for script in Sources/Resources/Scripts/*.js; do node --check "$script" || exit 1; done
+for script in Sources/Resources/Scripts/*.js Extensions/SafariExtension/Resources/*.js; do node --check "$script" || exit 1; done
 node Tests/nx_web.test.cjs
 python3 -B -m unittest discover -s Tests -p 'test_*.py'
 bash Tests/run_core.sh

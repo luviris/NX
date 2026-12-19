@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070B14"/>
+      <stop offset="100%" stop-color="#121E36"/>
+    </linearGradient>
+    <linearGradient id="ribbon" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="55%" stop-color="#E0F2FE"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="cross" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#bg)"/>
+  <!-- Continuous NX-Infinity (∞) geometric ribbon -->
+  <path d="M24 84 V44 C24 35 35 33 41 40 L74 84 C80 91 92 91 98 84 C104 77 104 51 98 44 C92 37 80 37 74 44 L54 71" fill="none" stroke="url(#ribbon)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M54 71 L41 88 C35 95 24 93 24 84" fill="none" stroke="url(#cross)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

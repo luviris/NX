@@ -4,12 +4,32 @@ import UIKit
 import BackgroundTasks
 
 enum NXDeepLink {
-    static func resolve(_ url: URL) -> URL? {
+    static func allowedSchemes(from urlTypes: [[String: Any]]?) -> Set<String> {
+        var schemes: Set<String> = []
+        if let urlTypes {
+            for entry in urlTypes {
+                if let list = entry["CFBundleURLSchemes"] as? [String] {
+                    for item in list {
+                        let normalized = item.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        if !normalized.isEmpty { schemes.insert(normalized) }
+                    }
+                }
+            }
+        }
+        return schemes.isEmpty ? ["nx"] : schemes
+    }
+
+    private static var allowedSchemes: Set<String> {
+        allowedSchemes(from: Bundle.main.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]])
+    }
+
+    static func resolve(_ url: URL, allowedSchemes: Set<String>? = nil) -> URL? {
         let scheme = url.scheme?.lowercased() ?? ""
         if scheme == "http" || scheme == "https" {
             return ExternalLinkRouter.isWebURL(url) ? url : nil
         }
-        guard scheme == "nx" else { return nil }
+        let validSchemes = allowedSchemes ?? self.allowedSchemes
+        guard validSchemes.contains(scheme) else { return nil }
         let host = url.host?.lowercased() ?? ""
         let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
         switch host {
@@ -39,10 +59,14 @@ enum NXDeepLink {
 }
 
 final class NXAppDelegate: NSObject, UIApplicationDelegate {
-    static var transferRefreshTaskID: String {
-        let bundleID = Bundle.main.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let prefix = (bundleID?.isEmpty == false ? bundleID! : "org.nx.app")
+    static func transferRefreshTaskID(bundleID: String? = Bundle.main.bundleIdentifier) -> String {
+        let trimmed = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let prefix = trimmed.isEmpty ? "org.nx.app" : trimmed
         return "\(prefix).transfer.refresh"
+    }
+
+    static var transferRefreshTaskID: String {
+        transferRefreshTaskID(bundleID: Bundle.main.bundleIdentifier)
     }
 
     @MainActor

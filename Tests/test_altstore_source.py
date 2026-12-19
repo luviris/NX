@@ -52,9 +52,9 @@ class AltStoreSourceTests(unittest.TestCase):
                 "assets": [
                     {"name": "SHA256SUMS", "size": 120},
                     {
-                        "name": "NX-v1.0.0-b1-app-only-unsigned.ipa",
+                        "name": "NX-v1.0.0-b1-unsigned.ipa",
                         "size": 12345678,
-                        "browser_download_url": "https://github.com/luviris/NX/releases/download/v1.0.0/NX-v1.0.0-b1-app-only-unsigned.ipa",
+                        "browser_download_url": "https://github.com/luviris/NX/releases/download/v1.0.0/NX-v1.0.0-b1-unsigned.ipa",
                     },
                 ],
             },
@@ -63,24 +63,30 @@ class AltStoreSourceTests(unittest.TestCase):
                 "draft": False,
                 "prerelease": True,
                 "published_at": "2026-12-20T08:00:00Z",
-                "assets": [{"name": "NX-Beta-v1.2.0-b3-app-only-unsigned.ipa", "size": 123}],
+                "assets": [{"name": "NX-Beta-v1.2.0-b3-unsigned.ipa", "size": 123}],
             },
             {
                 "tag_name": "v1.0.1",
                 "draft": True,
                 "prerelease": False,
-                "assets": [{"name": "NX-v1.0.1-b2-app-only-unsigned.ipa", "size": 123}],
+                "assets": [{"name": "NX-v1.0.1-b2-unsigned.ipa", "size": 123}],
             },
             {
                 "tag_name": "v1.0.2",
                 "draft": False,
                 "prerelease": False,
-                "assets": [{"name": "NX-v1.0.2-b2-app-only-com.custom.nx-unsigned.ipa", "size": 123}],
+                "assets": [{"name": "NX-v1.0.2-b2-com.custom.nx-unsigned.ipa", "size": 123}],
+            },
+            {
+                "tag_name": "v1.0.3",
+                "draft": False,
+                "prerelease": False,
+                "assets": [{"name": "NX-v1.0.3-b3-app-only-unsigned.ipa", "size": 123}],
             },
         ]
 
         with tempfile.TemporaryDirectory() as tmp:
-            ipa = Path(tmp) / "NX-v1.1.0-b2-app-only-unsigned.ipa"
+            ipa = Path(tmp) / "NX-v1.1.0-b2-unsigned.ipa"
             ipa.write_bytes(b"ipa-bytes")
             sums = Path(tmp) / "SHA256SUMS"
             sums.write_text(f"{new_sha}  {ipa.name}\n", encoding="utf-8")
@@ -129,10 +135,14 @@ class AltStoreSourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "org.nx.app"):
             altstore.build_source(self.repo, beta, [{"version": "1.0.0", "buildVersion": "1", "date": "2026-12-19T00:00:00Z", "localizedDescription": "x", "downloadURL": "https://example.com/a.ipa", "size": 1}], {})
         with tempfile.TemporaryDirectory() as tmp:
-            bad_ipa = Path(tmp) / "NX-v1.0.0-b1-app-only-org.custom.nx-unsigned.ipa"
+            bad_ipa = Path(tmp) / "NX-v1.0.0-b1-org.custom.nx-unsigned.ipa"
             bad_ipa.write_bytes(b"x")
             with self.assertRaises(ValueError):
                 altstore.collect_versions(self.repo, [], self.project, current_ipa_path=bad_ipa)
+            legacy_app_only = Path(tmp) / "NX-v1.1.0-b2-app-only-unsigned.ipa"
+            legacy_app_only.write_bytes(b"x")
+            with self.assertRaises(ValueError):
+                altstore.collect_versions(self.repo, [], self.project, current_ipa_path=legacy_app_only)
 
     def test_publish_creates_orphan_altstore_branch(self):
         doc = {"name": "NX", "identifier": "org.nx.app.source", "apps": []}

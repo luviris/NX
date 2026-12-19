@@ -43,14 +43,14 @@ class ReleaseTests(unittest.TestCase):
             directory = Path(tmp)
             for name in (self.project.artifact_names()[0], "old.ipa", "SHA256SUMS"):
                 (directory / name).write_bytes(b"test")
-            with self.assertRaisesRegex(ValueError, "app-only"):
+            with self.assertRaisesRegex(ValueError, "official IPA"):
                 release.publish(self.project, "refs/tags/" + self.version, self.sha, directory)
             tag.assert_not_called()
 
     def test_assets_are_required_and_reruns_do_not_replace_releases(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(release, "release_tag", return_value=self.version) as tag:
             directory = Path(tmp)
-            names = ["NX-v1.0.0-b1-app-only-unsigned.ipa", "SHA256SUMS"]
+            names = ["NX-v1.0.0-b1-unsigned.ipa", "SHA256SUMS"]
             for name in names:
                 with self.assertRaises(ValueError):
                     release.publish(self.project, "refs/tags/" + self.version, self.sha, directory)
@@ -70,10 +70,28 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(command[:4], ["gh", "release", "create", self.version])
                 self.assertEqual(command[4:6], [directory / n for n in names])
                 self.assertEqual([arg for arg in command if isinstance(arg, Path)], [directory / n for n in names])
-                self.assertNotIn("Safari", run.call_args.kwargs["input"])
+                self.assertIn("Safari 扩展", run.call_args.kwargs["input"])
+                self.assertIn("系统分享扩展", run.call_args.kwargs["input"])
                 self.assertIn("--verify-tag", command)
                 self.assertIn("--latest=false", command)
                 self.assertIn("更新说明", run.call_args.kwargs["input"])
+
+    def test_cleans_up_orphaned_untagged_drafts_only(self):
+        releases = [
+            {"id": 101, "draft": True, "name": "NX v1.0.0", "tag_name": "untagged-abc123"},
+            {"id": 102, "draft": True, "name": "NX v1.0.0", "tag_name": ""},
+            {"id": 103, "draft": False, "name": "NX v1.0.0", "tag_name": "v1.0.0"},
+            {"id": 104, "draft": True, "name": "NX v1.0.1", "tag_name": "untagged-def456"},
+        ]
+        with patch.dict("os.environ", {"GH_REPO": "luviris/NX"}), \
+             patch.object(release, "api", return_value=releases), \
+             patch.object(subprocess, "run") as run:
+            release.cleanup_untagged_drafts("v1.0.0")
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(
+                run.call_args.args[0],
+                ["gh", "api", "repos/luviris/NX/releases/101", "-X", "DELETE"],
+            )
 
 
 if __name__ == "__main__":

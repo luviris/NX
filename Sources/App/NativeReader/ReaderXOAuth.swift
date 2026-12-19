@@ -16,9 +16,13 @@ protocol ReaderOAuthTokenStore: Sendable {
 }
 
 struct ReaderXOAuth {
+    static func callbackScheme(bundleID: String? = Bundle.main.bundleIdentifier) -> String {
+        let trimmed = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "org.nx.app" : trimmed
+    }
+
     static var callbackScheme: String {
-        let bundleID = Bundle.main.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (bundleID?.isEmpty == false ? bundleID! : "org.nx.app")
+        callbackScheme(bundleID: Bundle.main.bundleIdentifier)
     }
 
     static var callback: String {
