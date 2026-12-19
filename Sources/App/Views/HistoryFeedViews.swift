@@ -679,9 +679,10 @@ private enum SnapshotTabSelection: Hashable {
 }
 
 struct RefreshSnapshotSheetView: View {
-    @ObservedObject var webController: XWebViewController
     @ObservedObject var settings: AppSettingsStore
     let accentColor: Color
+    let currentFeedItems: [HistoryItem]
+    var onAppearSync: (() -> Void)? = nil
     let onSelectItem: (HistoryItem) -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -698,7 +699,7 @@ struct RefreshSnapshotSheetView: View {
 
     private var currentFeed: [HistoryItem] {
         guard settings.enhancements.recordHomeSnapshots else { return [] }
-        return webController.currentHomeTop15
+        return currentFeedItems
     }
 
     private var resolvedSelection: SnapshotTabSelection {
@@ -913,9 +914,26 @@ struct RefreshSnapshotSheetView: View {
             .onAppear {
                 if case .batch(nil) = selection { selection = .batch(snapshots.first?.id) }
                 if settings.enhancements.recordHomeSnapshots {
-                    webController.syncCurrentPageToHistory()
+                    onAppearSync?()
                 }
             }
         }
+    }
+}
+
+struct WebRefreshSnapshotSheetView: View {
+    @ObservedObject var webController: XWebViewController
+    @ObservedObject var settings: AppSettingsStore
+    let accentColor: Color
+    let onSelectItem: (HistoryItem) -> Void
+
+    var body: some View {
+        RefreshSnapshotSheetView(
+            settings: settings,
+            accentColor: accentColor,
+            currentFeedItems: webController.currentHomeTop15,
+            onAppearSync: { webController.syncCurrentPageToHistory() },
+            onSelectItem: onSelectItem
+        )
     }
 }

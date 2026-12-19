@@ -17,6 +17,7 @@ enum OptimizationRegressionTests {
         try videoSaveChoices()
         prewarmPolicy()
         try clipboardPreferences()
+        videoChromeAutoHidePolicy()
         settingsIndex()
         playerGestures()
         try diagnosticReports()
@@ -455,6 +456,65 @@ enum OptimizationRegressionTests {
         precondition(disabledLaunch.hasEvaluatedLaunch)
         // Enabling the setting mid-session does not trigger a prompt until the next launch.
         precondition(!disabledLaunch.beginLaunchCheck(enabled: true, isActive: true))
+    }
+
+    private static func videoChromeAutoHidePolicy() {
+        precondition(VideoChromeAutoHidePolicy.defaultDelay == .seconds(3))
+        precondition(VideoChromeAutoHidePolicy.shouldScheduleAutoHide(
+            autoHideEnabled: true, isVideoActive: true, isChromeVisible: true,
+            isActivelyPlaying: true, isVoiceOverRunning: false, isOverlayPresented: false
+        ))
+        // Disabled setting, photo page, hidden chrome, loading/paused, VoiceOver, overlay, or error must block auto-hide.
+        precondition(!VideoChromeAutoHidePolicy.shouldScheduleAutoHide(
+            autoHideEnabled: false, isVideoActive: true, isChromeVisible: true,
+            isActivelyPlaying: true, isVoiceOverRunning: false, isOverlayPresented: false
+        ))
+        precondition(!VideoChromeAutoHidePolicy.shouldScheduleAutoHide(
+            autoHideEnabled: true, isVideoActive: false, isChromeVisible: true,
+            isActivelyPlaying: true, isVoiceOverRunning: false, isOverlayPresented: false
+        ))
+        precondition(!VideoChromeAutoHidePolicy.shouldScheduleAutoHide(
+            autoHideEnabled: true, isVideoActive: true, isChromeVisible: false,
+            isActivelyPlaying: true, isVoiceOverRunning: false, isOverlayPresented: false
+        ))
+        precondition(!VideoChromeAutoHidePolicy.shouldScheduleAutoHide(
+            autoHideEnabled: true, isVideoActive: true, isChromeVisible: true,
+            isActivelyPlaying: false, isVoiceOverRunning: false, isOverlayPresented: false
+        ))
+        precondition(!VideoChromeAutoHidePolicy.shouldScheduleAutoHide(
+            autoHideEnabled: true, isVideoActive: true, isChromeVisible: true,
+            isActivelyPlaying: true, isVoiceOverRunning: true, isOverlayPresented: false
+        ))
+        precondition(!VideoChromeAutoHidePolicy.shouldScheduleAutoHide(
+            autoHideEnabled: true, isVideoActive: true, isChromeVisible: true,
+            isActivelyPlaying: true, isVoiceOverRunning: false, isOverlayPresented: true
+        ))
+        precondition(!VideoChromeAutoHidePolicy.shouldScheduleAutoHide(
+            autoHideEnabled: true, isVideoActive: true, isChromeVisible: true,
+            isActivelyPlaying: true, isVoiceOverRunning: false, isOverlayPresented: false,
+            hasError: true
+        ))
+
+        // Stopping playback or failing should reveal a hidden toolbar on video pages.
+        precondition(VideoChromeAutoHidePolicy.shouldRevealChromeOnPlaybackStop(
+            isVideoActive: true, isChromeVisible: false, wasPlaying: true, isPlaying: false, isFailed: false
+        ))
+        precondition(VideoChromeAutoHidePolicy.shouldRevealChromeOnPlaybackStop(
+            isVideoActive: true, isChromeVisible: false, wasPlaying: false, isPlaying: false, isFailed: true
+        ))
+        // Do not falsely pop chrome back up when already visible, on a photo, still playing, or never started playing.
+        precondition(!VideoChromeAutoHidePolicy.shouldRevealChromeOnPlaybackStop(
+            isVideoActive: true, isChromeVisible: true, wasPlaying: true, isPlaying: false, isFailed: false
+        ))
+        precondition(!VideoChromeAutoHidePolicy.shouldRevealChromeOnPlaybackStop(
+            isVideoActive: false, isChromeVisible: false, wasPlaying: true, isPlaying: false, isFailed: true
+        ))
+        precondition(!VideoChromeAutoHidePolicy.shouldRevealChromeOnPlaybackStop(
+            isVideoActive: true, isChromeVisible: false, wasPlaying: true, isPlaying: true, isFailed: false
+        ))
+        precondition(!VideoChromeAutoHidePolicy.shouldRevealChromeOnPlaybackStop(
+            isVideoActive: true, isChromeVisible: false, wasPlaying: false, isPlaying: false, isFailed: false
+        ))
     }
 
     private static func folderResolution() async throws {

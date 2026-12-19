@@ -3,11 +3,19 @@ import Network
 import UniformTypeIdentifiers
 
 private struct ReaderSettingsSheetKey: EnvironmentKey {
-    static let defaultValue: (@MainActor (@escaping @MainActor (URL) -> Void) -> AnyView)? = nil
+    static let defaultValue: (@MainActor (@escaping @MainActor (URL) -> Void, @escaping @MainActor () -> Void) -> AnyView)? = nil
 }
 
 private struct ReaderLibrarySheetKey: EnvironmentKey {
     static let defaultValue: (@MainActor (@escaping @MainActor (URL) -> Void) -> AnyView)? = nil
+}
+
+private struct ReaderHistorySheetKey: EnvironmentKey {
+    static let defaultValue: (@MainActor (@escaping @MainActor (URL) -> Void) -> AnyView)? = nil
+}
+
+private struct ReaderSnapshotsSheetKey: EnvironmentKey {
+    static let defaultValue: (@MainActor ([ReaderHomeSnapshotEntry], @escaping @MainActor (URL) -> Void) -> AnyView)? = nil
 }
 
 private struct ReaderSignInSheetKey: EnvironmentKey {
@@ -27,7 +35,7 @@ private struct ReaderClipboardEnabledKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-    var readerSettingsSheet: (@MainActor (@escaping @MainActor (URL) -> Void) -> AnyView)? {
+    var readerSettingsSheet: (@MainActor (@escaping @MainActor (URL) -> Void, @escaping @MainActor () -> Void) -> AnyView)? {
         get { self[ReaderSettingsSheetKey.self] }
         set { self[ReaderSettingsSheetKey.self] = newValue }
     }
@@ -35,6 +43,16 @@ extension EnvironmentValues {
     var readerLibrarySheet: (@MainActor (@escaping @MainActor (URL) -> Void) -> AnyView)? {
         get { self[ReaderLibrarySheetKey.self] }
         set { self[ReaderLibrarySheetKey.self] = newValue }
+    }
+
+    var readerHistorySheet: (@MainActor (@escaping @MainActor (URL) -> Void) -> AnyView)? {
+        get { self[ReaderHistorySheetKey.self] }
+        set { self[ReaderHistorySheetKey.self] = newValue }
+    }
+
+    var readerSnapshotsSheet: (@MainActor ([ReaderHomeSnapshotEntry], @escaping @MainActor (URL) -> Void) -> AnyView)? {
+        get { self[ReaderSnapshotsSheetKey.self] }
+        set { self[ReaderSnapshotsSheetKey.self] = newValue }
     }
 
     var readerSignInSheet: (@MainActor (@escaping @MainActor () -> Void) -> AnyView)? {
@@ -290,12 +308,15 @@ struct ReaderPreview: View {
     var onSignOut: (() -> Void)? = nil
     var openExternalURL: ((URL) -> Void)? = nil
     var onVisitPost: ((ReaderPost) -> Void)? = nil
+    var onHomeSnapshotCaptured: ((ReaderHomeSnapshotCapture) -> Bool)? = nil
     var toggleWatchLater: ((ReaderPost) -> Bool)? = nil
     var isWatchLater: ((String) -> Bool)? = nil
     var authorNote: ((String) -> String)? = nil
     var saveAuthorNote: ((String, String) -> Void)? = nil
-    var settingsSheet: (@MainActor (@escaping @MainActor (URL) -> Void) -> AnyView)? = nil
+    var settingsSheet: (@MainActor (@escaping @MainActor (URL) -> Void, @escaping @MainActor () -> Void) -> AnyView)? = nil
     var librarySheet: (@MainActor (@escaping @MainActor (URL) -> Void) -> AnyView)? = nil
+    var historySheet: (@MainActor (@escaping @MainActor (URL) -> Void) -> AnyView)? = nil
+    var snapshotsSheet: (@MainActor ([ReaderHomeSnapshotEntry], @escaping @MainActor (URL) -> Void) -> AnyView)? = nil
     var signInSheet: (@MainActor (@escaping @MainActor () -> Void) -> AnyView)? = nil
     var transfersSheet: (@MainActor () -> AnyView)? = nil
     @State private var session = UUID()
@@ -323,7 +344,9 @@ struct ReaderPreview: View {
                     activeTransfer: activeTransfer,
                     accounts: accounts, onSwitchAccount: onSwitchAccount, onSignOut: onSignOut,
                     openExternalURL: openExternalURL,
-                    onVisitPost: onVisitPost, toggleWatchLater: toggleWatchLater,
+                    onVisitPost: onVisitPost,
+                    onHomeSnapshotCaptured: onHomeSnapshotCaptured,
+                    toggleWatchLater: toggleWatchLater,
                     isWatchLater: isWatchLater,
                     authorNote: authorNote, saveAuthorNote: saveAuthorNote).id(session)
             .onChange(of: accountSwitchToken) { _, _ in
@@ -331,6 +354,8 @@ struct ReaderPreview: View {
             }
             .environment(\.readerSettingsSheet, settingsSheet)
             .environment(\.readerLibrarySheet, librarySheet)
+            .environment(\.readerHistorySheet, historySheet)
+            .environment(\.readerSnapshotsSheet, snapshotsSheet)
             .environment(\.readerSignInSheet, signInSheet)
             .environment(\.readerTransfersSheet, transfersSheet)
             .preferredColorScheme(resolvedColorScheme)
@@ -380,6 +405,7 @@ private struct ReaderShell: View {
     let onSignOut: (() -> Void)?
     let openExternalURL: ((URL) -> Void)?
     let onVisitPost: ((ReaderPost) -> Void)?
+    let onHomeSnapshotCaptured: ((ReaderHomeSnapshotCapture) -> Bool)?
     let toggleWatchLater: ((ReaderPost) -> Bool)?
     let isWatchLater: ((String) -> Bool)?
     let authorNote: ((String) -> String)?
@@ -394,6 +420,9 @@ private struct ReaderShell: View {
     @State private var showPadCompose = false
     @State private var showPadSettings = false
     @State private var showPadLibrary = false
+    @State private var showPadHistory = false
+    @State private var showPadSnapshots = false
+    @State private var padSnapshotsAfterSettings = false
     @State private var showPadAppearance = false
     @State private var padSidebarNav: ReaderTab? = .home
     @State private var hasClipboardLink = false
@@ -418,6 +447,8 @@ private struct ReaderShell: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.readerSettingsSheet) private var settingsSheet
     @Environment(\.readerLibrarySheet) private var librarySheet
+    @Environment(\.readerHistorySheet) private var historySheet
+    @Environment(\.readerSnapshotsSheet) private var snapshotsSheet
     @Environment(\.readerClipboardDetectionEnabled) private var clipboardDetectionEnabled
 
     init(exit: @escaping () -> Void, reset: @escaping () -> Void, source: (any ReaderSource)? = nil,
@@ -439,6 +470,7 @@ private struct ReaderShell: View {
          onSignOut: (() -> Void)? = nil,
          openExternalURL: ((URL) -> Void)? = nil,
          onVisitPost: ((ReaderPost) -> Void)? = nil,
+         onHomeSnapshotCaptured: ((ReaderHomeSnapshotCapture) -> Bool)? = nil,
          toggleWatchLater: ((ReaderPost) -> Bool)? = nil,
          isWatchLater: ((String) -> Bool)? = nil,
          authorNote: ((String) -> String)? = nil,
@@ -457,6 +489,7 @@ private struct ReaderShell: View {
         self.onSignOut = onSignOut
         self.openExternalURL = openExternalURL
         self.onVisitPost = onVisitPost
+        self.onHomeSnapshotCaptured = onHomeSnapshotCaptured
         self.toggleWatchLater = toggleWatchLater
         self.isWatchLater = isWatchLater
         self.authorNote = authorNote
@@ -465,7 +498,8 @@ private struct ReaderShell: View {
             let store = ReaderStore(source: source, account: "x-web", translator: translator,
                                     cachedViewerID: cachedViewerID,
                                     onViewerIDResolved: onViewerIDResolved,
-                                    refreshPolicy: .liveConservative)
+                                    refreshPolicy: .liveConservative,
+                                    onHomeSnapshotCaptured: onHomeSnapshotCaptured)
             store.updateContentFilter(contentFilter)
             store.autoTranslateConfig = autoTranslateConfig
             _store = StateObject(wrappedValue: store)
@@ -777,6 +811,18 @@ private struct ReaderShell: View {
                             Label("媒体中心与稍后看", systemImage: "square.grid.2x2")
                         }
                     }
+                    if historySheet != nil {
+                        Button { showPadHistory = true } label: {
+                            Label("浏览历史", systemImage: "clock")
+                        }
+                        .accessibilityIdentifier("reader.padHistory")
+                    }
+                    if snapshotsSheet != nil {
+                        Button { showPadSnapshots = true } label: {
+                            Label("首页快照", systemImage: "arrow.uturn.backward.circle")
+                        }
+                        .accessibilityIdentifier("reader.padSnapshots")
+                    }
                     if store.isLive {
                         Button { showPadDM = true } label: {
                             Label("私信 (X 网页)", systemImage: "envelope")
@@ -930,7 +976,7 @@ private struct ReaderShell: View {
                 }
             }
         }
-        .onChange(of: showPadAppearance) { _, showing in
+        .onChange(of: showPadAppearance || showPadHistory || showPadSnapshots || showPadLibrary || showPadSettings) { _, showing in
             if showing { playback.stopInline() }
         }
         .sheet(isPresented: $showPadAppearance) {
@@ -939,12 +985,19 @@ private struct ReaderShell: View {
                     .toolbar { Button("完成") { showPadAppearance = false } }
             }
         }
-        .sheet(isPresented: $showPadSettings) {
+        .sheet(isPresented: $showPadSettings, onDismiss: {
+            if padSnapshotsAfterSettings {
+                padSnapshotsAfterSettings = false
+                showPadSnapshots = true
+            }
+        }) {
             if let settingsSheet {
-                settingsSheet { url in
+                settingsSheet({ url in
                     showPadSettings = false
                     NotificationCenter.default.post(name: .nxRouteURL, object: url)
-                }
+                }, {
+                    padSnapshotsAfterSettings = true
+                })
                 .presentationCornerRadius(24)
             }
         }
@@ -954,6 +1007,25 @@ private struct ReaderShell: View {
                     showPadLibrary = false
                     NotificationCenter.default.post(name: .nxRouteURL, object: url)
                 }
+                .presentationCornerRadius(24)
+            }
+        }
+        .sheet(isPresented: $showPadHistory) {
+            if let historySheet {
+                historySheet { url in
+                    showPadHistory = false
+                    NotificationCenter.default.post(name: .nxRouteURL, object: url)
+                }
+                .presentationCornerRadius(24)
+            }
+        }
+        .sheet(isPresented: $showPadSnapshots) {
+            if let snapshotsSheet {
+                snapshotsSheet(store.currentHomeSnapshotEntries()) { url in
+                    showPadSnapshots = false
+                    NotificationCenter.default.post(name: .nxRouteURL, object: url)
+                }
+                .presentationDetents([.large, .medium])
                 .presentationCornerRadius(24)
             }
         }
@@ -1031,6 +1103,8 @@ private struct ReaderStack: View {
     var onSelectDetailPost: ((String) -> Void)? = nil
     @Environment(\.readerSettingsSheet) private var settingsSheet
     @Environment(\.readerLibrarySheet) private var librarySheet
+    @Environment(\.readerHistorySheet) private var historySheet
+    @Environment(\.readerSnapshotsSheet) private var snapshotsSheet
     @Environment(\.readerSignInSheet) private var signInSheet
     @Environment(\.readerTransfersSheet) private var transfersSheet
     @Environment(\.readerCancelActiveTransfer) private var cancelActiveTransfer
@@ -1039,6 +1113,9 @@ private struct ReaderStack: View {
     @State private var request: ReaderInteractionRequest?
     @State private var showAppSettings = false
     @State private var showLibrary = false
+    @State private var showHistory = false
+    @State private var showSnapshots = false
+    @State private var snapshotsAfterSettings = false
     @State private var showSignIn = false
     @State private var showTransfers = false
     @State private var showDM = false
@@ -1246,6 +1323,7 @@ private struct ReaderStack: View {
                     case .home:
                         let isHomeRootVisible = isSelectedTab && path.isEmpty && gallery == nil
                             && request == nil && !showAppSettings && !showLibrary
+                            && !showHistory && !showSnapshots
                             && !showSignIn && !showTransfers && !showDM
                             && peekedAuthor == nil && selectedTextPost == nil
                             && shareCardPayload == nil && aiTextTask == nil
@@ -1255,6 +1333,8 @@ private struct ReaderStack: View {
                                    accounts: accounts, onSwitchAccount: onSwitchAccount, onSignOut: onSignOut,
                                    openSettings: settingsSheet == nil ? nil : { showAppSettings = true },
                                    openLibrary: librarySheet == nil ? nil : { showLibrary = true },
+                                   openHistory: historySheet == nil ? nil : { showHistory = true },
+                                   openSnapshots: snapshotsSheet == nil ? nil : { showSnapshots = true },
                                    openTransfers: transfersSheet == nil ? nil : { showTransfers = true },
                                    openList: { list in path.append(.list(id: list.id, name: list.name)) })
                     case .search:
@@ -1270,6 +1350,13 @@ private struct ReaderStack: View {
                             .toolbar {
                                 ToolbarItem(placement: .topBarTrailing) {
                                     HStack(alignment: .center, spacing: 4) {
+                                        if historySheet != nil {
+                                            profileToolbarButton(
+                                                title: "浏览历史",
+                                                systemImage: "clock",
+                                                identifier: "reader.profileHistory"
+                                            ) { showHistory = true }
+                                        }
                                         if librarySheet != nil {
                                             profileToolbarButton(
                                                 title: "媒体中心",
@@ -1329,6 +1416,9 @@ private struct ReaderStack: View {
             guard isSelectedTab, let url = note.object as? URL else { return }
             showAppSettings = false
             showLibrary = false
+            showHistory = false
+            showSnapshots = false
+            snapshotsAfterSettings = false
             showTransfers = false
             gallery = nil
             routeURL(url)
@@ -1337,6 +1427,9 @@ private struct ReaderStack: View {
             guard isSelectedTab, let url = note.object as? URL else { return }
             showAppSettings = false
             showLibrary = false
+            showHistory = false
+            showSnapshots = false
+            snapshotsAfterSettings = false
             showTransfers = false
             gallery = nil
             routeURL(url)
@@ -1426,12 +1519,19 @@ private struct ReaderStack: View {
         } message: {
             Text("删除后将从你的 X 账号永久移除，无法撤销。")
         }
-        .sheet(isPresented: $showAppSettings) {
+        .sheet(isPresented: $showAppSettings, onDismiss: {
+            if snapshotsAfterSettings {
+                snapshotsAfterSettings = false
+                showSnapshots = true
+            }
+        }) {
             if let settingsSheet {
-                settingsSheet { url in
+                settingsSheet({ url in
                     showAppSettings = false
                     routeURL(url)
-                }
+                }, {
+                    snapshotsAfterSettings = true
+                })
                 .presentationCornerRadius(24)
             }
         }
@@ -1441,6 +1541,25 @@ private struct ReaderStack: View {
                     showLibrary = false
                     routeURL(url)
                 }
+                .presentationCornerRadius(24)
+            }
+        }
+        .sheet(isPresented: $showHistory) {
+            if let historySheet {
+                historySheet { url in
+                    showHistory = false
+                    routeURL(url)
+                }
+                .presentationCornerRadius(24)
+            }
+        }
+        .sheet(isPresented: $showSnapshots) {
+            if let snapshotsSheet {
+                snapshotsSheet(store.currentHomeSnapshotEntries()) { url in
+                    showSnapshots = false
+                    routeURL(url)
+                }
+                .presentationDetents([.large, .medium])
                 .presentationCornerRadius(24)
             }
         }
@@ -1461,7 +1580,7 @@ private struct ReaderStack: View {
         }
         .onChange(of: store.lane) { _, _ in playback.stopInline() }
         .onChange(of: path) { _, _ in playback.stopInline() }
-        .onChange(of: request != nil || showAppSettings || showLibrary || showSignIn || showTransfers) { _, showing in if showing { playback.stopInline() } }
+        .onChange(of: request != nil || showAppSettings || showLibrary || showHistory || showSnapshots || showSignIn || showTransfers) { _, showing in if showing { playback.stopInline() } }
         .onDisappear { playback.stopInline() }
     }
 }
@@ -1478,6 +1597,8 @@ private struct ReaderHome: View {
     var onSignOut: (() -> Void)? = nil
     var openSettings: (() -> Void)? = nil
     var openLibrary: (() -> Void)? = nil
+    var openHistory: (() -> Void)? = nil
+    var openSnapshots: (() -> Void)? = nil
     var openTransfers: (() -> Void)? = nil
     var openList: ((ReaderListSummary) -> Void)? = nil
     @State private var scrollRequests = [ReaderLane: Int]()
@@ -1667,23 +1788,58 @@ private struct ReaderHome: View {
             .tabViewStyle(.page(indexDisplayMode: .never))
             .sensoryFeedback(.selection, trigger: store.lane)
             .overlay(alignment: .top) {
-                if isNetworkLane && !currentState.entries.isEmpty && currentState.newCount > 0 {
-                    // Persistent floating pill with micro-avatars: stays visible until user taps or scrolls to top!
-                    NXNewPostsPill(
-                        count: currentState.newCount,
-                        authors: unreadAuthors,
-                        tint: actions.style.tint,
-                        onTint: actions.style.onTint
-                    ) {
-                        scrollToTop(oldestUnread: true)
+                VStack(spacing: 8) {
+                    if isNetworkLane && !currentState.entries.isEmpty && currentState.newCount > 0 {
+                        // Persistent floating pill with micro-avatars: stays visible until user taps or scrolls to top!
+                        NXNewPostsPill(
+                            count: currentState.newCount,
+                            authors: unreadAuthors,
+                            tint: actions.style.tint,
+                            onTint: actions.style.onTint
+                        ) {
+                            scrollToTop(oldestUnread: true)
+                        }
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    } else if showingErrorPill && currentState.failure != nil && !currentState.entries.isEmpty {
+                        updatePill
+                    } else if let id = currentState.resumePostID {
+                        resumePill(id)
                     }
-                    .padding(.top, 10)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                } else if showingErrorPill && currentState.failure != nil && !currentState.entries.isEmpty {
-                    updatePill
-                } else if let id = currentState.resumePostID {
-                    resumePill(id)
+                    if let recovery = store.refreshRecoveryBanner, recovery.lane == store.lane, let openSnapshots {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            store.dismissRefreshRecoveryBanner()
+                            openSnapshots()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "arrow.uturn.backward.circle.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.orange)
+                                Text("已保留刷新前 \(recovery.count) 条内容")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text("找回")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(actions.style.onTint)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(actions.style.tint, in: Capsule())
+                            }
+                            .padding(.leading, 12)
+                            .padding(.trailing, 8)
+                            .padding(.vertical, 7)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+                            .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("reader.refreshRecoveryBanner")
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
                 }
+                .padding(.top, 10)
+                .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.85), value: store.refreshRecoveryBanner)
             }
             .overlay(alignment: .bottomTrailing) {
                 if store.writer != nil {
@@ -1775,6 +1931,10 @@ private struct ReaderHome: View {
                     }
                     Button("重试") { Task { await store.retry(column) } }
                         .accessibilityIdentifier("reader.\(column.rawValue).retry")
+                    if let openSnapshots {
+                        Button("查看首页快照", action: openSnapshots)
+                            .accessibilityIdentifier("reader.\(column.rawValue).snapshots")
+                    }
                 }
             } else if state.pending != nil {
                 ZStack(alignment: .bottom) {
@@ -1920,6 +2080,14 @@ private struct ReaderHome: View {
                 if let openLibrary {
                     Button(action: openLibrary) { Label("媒体中心", systemImage: "square.grid.2x2") }
                         .accessibilityIdentifier("reader.library")
+                }
+                if let openHistory {
+                    Button(action: openHistory) { Label("浏览历史", systemImage: "clock") }
+                        .accessibilityIdentifier("reader.history")
+                }
+                if let openSnapshots {
+                    Button(action: openSnapshots) { Label("首页快照", systemImage: "arrow.uturn.backward.circle") }
+                        .accessibilityIdentifier("reader.snapshots")
                 }
                 if let openSettings {
                     Button(action: openSettings) { Label("应用设置", systemImage: "gearshape") }
@@ -2088,7 +2256,6 @@ private struct ReaderHome: View {
         .buttonStyle(.plain)
         .background(.regularMaterial, in: Capsule())
         .shadow(color: .black.opacity(0.12), radius: 5, y: 2)
-        .padding(.top, 9)
     }
 
     @ViewBuilder private var updatePill: some View {
@@ -2125,7 +2292,6 @@ private struct ReaderHome: View {
             }
             .font(.subheadline.weight(.semibold)).buttonStyle(.plain)
             .shadow(color: .black.opacity(0.15), radius: 6, y: 2)
-            .padding(.top, 9)
             .transition(.opacity)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: currentState.newCount)
         }

@@ -109,8 +109,8 @@ enum ReaderXWebRegistryParser {
         var seen = Set<URL>()
         let patterns: [(String, Int, Bool)] = [
             (#"https://abs\.twimg\.com/[A-Za-z0-9_./~-]+\.js"#, 0, false),
-            (#"(?:\./)?assets/[A-Za-z0-9_-]+\.js"#, 0, false),
-            (#"(?:from|import\s*\()\s*["'`](\./[A-Za-z0-9_.-]+\.js)["'`]"#, 1, true)
+            (#"(?:\./)?assets/[A-Za-z0-9_.-]+\.js"#, 0, false),
+            (#"(?:from|import\s*\(?)\s*["'`](\./[A-Za-z0-9_.-]+\.js)["'`]"#, 1, true)
         ]
         for (pattern, groupIndex, useRelativeBase) in patterns {
             guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
@@ -138,6 +138,35 @@ enum ReaderXWebRegistryParser {
             let right = priority($1.element.lastPathComponent)
             return left == right ? $0.offset < $1.offset : left < right
         }.map(\.element)
+    }
+
+    /// Extract lazy Vite route chunk imports immediately associated with the `/search` route
+    /// (e.g. inside `startup-dynamic-*.js`) so `SearchByRawQuery` rediscovery can jump directly
+    /// to the search chunk instead of exhausting the script scan cap on unrelated routes.
+    static func searchRouteScriptURLs(in text: String, relativeTo baseURL: URL? = nil) -> [URL] {
+        guard let xWebBase = URL(string: "https://abs.twimg.com/x-web/x-web/") else { return [] }
+        let relativeBase = baseURL ?? xWebBase
+        let markers = ["(`/search`)", "(\"/search\")", "('/search')"]
+        var found = [URL]()
+        var seen = Set<URL>()
+        for marker in markers {
+            var searchStart = text.startIndex
+            while let range = text.range(of: marker, range: searchStart..<text.endIndex) {
+                let fallbackStart = text.index(range.lowerBound, offsetBy: -800, limitedBy: text.startIndex) ?? text.startIndex
+                let windowStart: String.Index
+                if let fnStart = text.range(of: "function ", options: .backwards, range: fallbackStart..<range.lowerBound)?.lowerBound {
+                    windowStart = fnStart
+                } else {
+                    windowStart = fallbackStart
+                }
+                let window = String(text[windowStart..<range.upperBound])
+                for url in scriptURLs(in: window, relativeTo: relativeBase).reversed() where seen.insert(url).inserted {
+                    found.append(url)
+                }
+                searchStart = range.upperBound
+            }
+        }
+        return found
     }
 
     private static func priority(_ name: String) -> Int {
@@ -535,7 +564,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
     ]
 
     private static let defaultRelayQueryIDs: [String: String] = [
-        "SearchByRawQuery": "4wKDHuoq6WAjrJg21z5VAg",
+        "SearchByRawQuery": "QdL99vVCm2_RvhKJ4Bdd5g",
         "FavoriteTweet": "gWHQmsY1Atd_XuOoMR2v5A",
         "likeButtonControlUnfavoriteMutation": "jd_5MSDRzKH4MJ3c4BmrqQ",
         "CreateRetweet": "lBRHQaQKWQwF0eaGzH209w",
@@ -556,7 +585,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         "UserMedia": "o3AFZstutfMe1EMu7T_Rqg",
         "Likes": "T3d9dQSqYsXq277yhUgNJQ",
         "Bookmarks": "-o3LMml9J5Q8INq3-2dxlw",
-        "SearchByRawQuery": "4wKDHuoq6WAjrJg21z5VAg",
+        "SearchByRawQuery": "QdL99vVCm2_RvhKJ4Bdd5g",
         "FavoriteTweet": "lI07N6Otwv1PhnEgXILM7A",
         "UnfavoriteTweet": "ZYKSe-w7KEslx3JhSIk5LA",
         "CreateRetweet": "mbRO74GrOvSfRcJnlMapnQ",
@@ -1864,6 +1893,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         "__relay_internal__pv__xclientsfeaturestranslationgroktranslatedpostenabledrelayprovider": true,
         "__relay_internal__pv__xclientsfeaturestranslationnoteautotranslationenabledrelayprovider": false,
         "__relay_internal__pv__brandpartnerlabelenabledrelayprovider": false,
+        "__relay_internal__pv__brandpartnerreviewenabledrelayprovider": false,
         "__relay_internal__pv__xclientsfeaturestweetcomponentsmediavideochaptersfetchenabledrelayprovider": false,
         "__relay_internal__pv__composerv2enabledrelayprovider": false,
         "__relay_internal__pv__xclientsfeaturestweetliveeventpostcontextliveeventpostcontextenabledrelayprovider": false,
@@ -2699,6 +2729,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         var queue = ReaderXWebRegistryParser.scriptURLs(in: html)
         let hasXWebScripts = queue.contains { $0.path.contains("/x-web/") }
         var seen = Set<URL>()
+        var prioritizedSearchScripts = Set<URL>()
         var ids = registry.queryIDs
         var relayIDs = registry.relayQueryIDs
         var discoveredLegacy = ReaderXWebRegistryParser.legacyQueryIDs(in: html)
@@ -2755,12 +2786,29 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             } ?? true
             let hasTxIndices = dynamicIndices != nil || !hasXWebScripts
             let hasWriteCoverage = hasAllLegacyWriteOps || (hasXWebScripts && hasAllRelayWriteOps)
+            let satisfiedTargetedSearch = requiredOperation == Self.searchOperation
+                && (discoveredRelay[Self.searchOperation] != nil || discoveredLegacy[Self.searchOperation] != nil)
             if (discoveredBearer ?? registry.bearer) != nil,
-               hasTargetOp, hasTxIndices,
-               (hasAllCoreOps && hasWriteCoverage) || (hasXWebScripts && hasAllRelayWriteOps) {
+               hasTargetOp,
+               satisfiedTargetedSearch || (hasTxIndices && ((hasAllCoreOps && hasWriteCoverage) || (hasXWebScripts && hasAllRelayWriteOps))) {
                 break
             }
-            for next in ReaderXWebRegistryParser.scriptURLs(in: script, relativeTo: url) where !seen.contains(next) {
+            if requiredOperation == Self.searchOperation {
+                var prioritized = ReaderXWebRegistryParser.searchRouteScriptURLs(in: script, relativeTo: url)
+                    .filter { !seen.contains($0) }
+                if prioritizedSearchScripts.contains(url) {
+                    for child in ReaderXWebRegistryParser.scriptURLs(in: script, relativeTo: url)
+                        where !seen.contains(child) && !prioritized.contains(child) {
+                        prioritized.append(child)
+                    }
+                }
+                if !prioritized.isEmpty {
+                    prioritizedSearchScripts.formUnion(prioritized)
+                    queue.removeAll { prioritized.contains($0) }
+                    queue.insert(contentsOf: prioritized, at: 0)
+                }
+            }
+            for next in ReaderXWebRegistryParser.scriptURLs(in: script, relativeTo: url) where !seen.contains(next) && !queue.contains(next) {
                 queue.append(next)
             }
         }
@@ -3342,7 +3390,9 @@ enum ReaderXWebParsing {
 
         if depth < 1,
            let retweet = (node["retweeted_status_result"] as? [String: Any])
-            ?? (legacy["retweeted_status_result"] as? [String: Any]),
+            ?? (node["retweeted_status_results"] as? [String: Any])
+            ?? (legacy["retweeted_status_result"] as? [String: Any])
+            ?? (legacy["retweeted_status_results"] as? [String: Any]),
            let innerRaw = retweet["result"] as? [String: Any],
            let inner = parseTweet(innerRaw, depth: depth + 1) {
             return ParsedTweet(entryID: id, post: inner.post,
@@ -3368,21 +3418,32 @@ enum ReaderXWebParsing {
             isLongForm = true
             entities = object["entity_set"] as? Object ?? entities
         }
-        let media = parseMedia(from: legacy)
+        let relayMediaItems = (node["media_entities2"] as? [Object])
+            ?? (node["media_entities"] as? [Object])
+            ?? []
+        let media = parseMedia(from: node, legacy: legacy)
         let placeholders = baseEntities?["media"] as? [Object] ?? []
         let missingMedia = media.isEmpty && !placeholders.isEmpty
         // Display offsets refer to the original, encoded text. Keep it intact for copying and search.
         var visibleText: String?
-        if missingMedia, !isLongForm, let details, text == details["full_text"] as? String,
-           let suffix = mediaSuffix(text, id: id, details: details, placeholders: placeholders, entities: entities) {
-            visibleText = decodeEntities(String(text[..<suffix]))
+        if !isLongForm, let details, text == details["full_text"] as? String {
+            if missingMedia,
+               let suffix = mediaSuffix(text, id: id, details: details, placeholders: placeholders, entities: entities) {
+                visibleText = decodeEntities(String(text[..<suffix]))
+            } else if !media.isEmpty, !relayMediaItems.isEmpty,
+                      let suffix = relayMediaSuffix(text, id: id, details: details, mediaItems: relayMediaItems,
+                                                    placeholders: placeholders, entities: entities) {
+                visibleText = decodeEntities(String(text[..<suffix]))
+            }
         }
         text = decodeEntities(text)
 
         var references = [ReaderPost]()
         var quotedID: String?
-        let quoteContainer = node["quoted_status_result"] as? [String: Any]
-            ?? legacy["quoted_status_result"] as? [String: Any]
+        let quoteContainer = (node["quoted_status_result"] as? [String: Any])
+            ?? (node["quoted_tweet_results"] as? [String: Any])
+            ?? (legacy["quoted_status_result"] as? [String: Any])
+            ?? (legacy["quoted_tweet_results"] as? [String: Any])
         if depth < 1, let quoteRaw = quoteContainer?["result"] as? [String: Any],
            let quote = parseTweet(quoteRaw, depth: depth + 1) {
             quotedID = quote.post.id
@@ -3390,7 +3451,8 @@ enum ReaderXWebParsing {
             references.append(contentsOf: quote.references)
         }
 
-        let display = presentation(visibleText ?? text, entities: entities, legacy: legacy, media: media, quote: quotedID)
+        let display = presentation(visibleText ?? text, entities: entities, legacy: legacy,
+                                   relayMedia: relayMediaItems, media: media, quote: quotedID)
         let parsedCard = parseCard(from: node, links: display.links)
         let article = parseArticle(from: node, links: display.links)
         let communityNote = parseCommunityNote(from: node)
@@ -3480,13 +3542,63 @@ enum ReaderXWebParsing {
         return nil
     }
 
+    /// Strip a trailing media short link in Relay `x-web` search results (`media_entities2`),
+    /// where `media` was already resolved from Relay entities and `url` is typically omitted.
+    private static func relayMediaSuffix(_ text: String, id: String, details: Object, mediaItems: [Object],
+                                         placeholders: [Object], entities: Object) -> String.Index? {
+        if let matched = mediaSuffix(text, id: id, details: details,
+                                     placeholders: placeholders + mediaItems, entities: entities) {
+            return matched
+        }
+        guard let range = ReaderShortLink.ranges(in: text).last,
+              text[range.upperBound...].allSatisfy(\.isWhitespace) else { return nil }
+        let prefix = text[..<range.lowerBound]
+        guard prefix.isEmpty || prefix.last?.isWhitespace == true else { return nil }
+        let token = String(text[range])
+        let urls = entities["urls"] as? [Object] ?? []
+        guard !urls.contains(where: { $0["url"] as? String == token }) else { return nil }
+        let last = prefix.lastIndex(where: { !$0.isWhitespace })
+        let body = prefix[..<(last.map { text.index(after: $0) } ?? text.startIndex)]
+
+        let tokenScalarStart = text[..<range.lowerBound].unicodeScalars.count
+        let tokenScalarEnd = text[..<range.upperBound].unicodeScalars.count
+        let tokenUTF16Start = text[..<range.lowerBound].utf16.count
+        let tokenUTF16End = text[..<range.upperBound].utf16.count
+        for item in mediaItems {
+            if let key = item["url"] as? String, key == token { return body.endIndex }
+            if let indices = item["indices"] as? [NSNumber], indices.count == 2,
+               indices.allSatisfy({ CFGetTypeID($0) != CFBooleanGetTypeID() }),
+               let start = indices[0] as? Int, let end = indices[1] as? Int,
+               (start == tokenScalarStart && end == tokenScalarEnd)
+                || (start == tokenUTF16Start && end == tokenUTF16End) {
+                return body.endIndex
+            }
+        }
+        if let bounds = details["display_text_range"] as? [NSNumber], bounds.count == 2,
+           bounds.allSatisfy({ CFGetTypeID($0) != CFBooleanGetTypeID() }),
+           let start = bounds[0] as? Int, let end = bounds[1] as? Int, start >= 0, end >= start,
+           end == body.unicodeScalars.count || end == body.utf16.count {
+            return body.endIndex
+        }
+        return nil
+    }
+
     // Only hide a short link when the same attachment or a tappable link is rendered.
     private static func presentation(_ text: String, entities: Object?, legacy: Object,
-                                     media: [ReaderPost.Media], quote: String?) -> (text: String, links: [URL]) {
+                                     relayMedia: [Object] = [], media: [ReaderPost.Media],
+                                     quote: String?) -> (text: String, links: [URL]) {
         guard text.contains("t.co/") else { return (text, []) }
         var attachments = Set<String>()
+        var allMediaItems = [[Object]]()
         for name in ["extended_entities", "entities"] {
-            let items = (legacy[name] as? Object)?["media"] as? [Object] ?? []
+            if let items = (legacy[name] as? Object)?["media"] as? [Object] {
+                allMediaItems.append(items)
+            }
+        }
+        if !relayMedia.isEmpty {
+            allMediaItems.append(relayMedia)
+        }
+        for items in allMediaItems {
             for item in items {
                 guard let key = item["url"] as? String,
                       let image = item["media_url_https"] as? String ?? item["media_url"] as? String,
@@ -3550,19 +3662,42 @@ enum ReaderXWebParsing {
         }.filter { seen.insert($0.url).inserted }
     }
 
-    private static func parseMedia(from legacy: [String: Any]) -> [ReaderPost.Media] {
-        let extended = (legacy["extended_entities"] as? [String: Any])?["media"] as? [[String: Any]]
-        let fallback = (legacy["entities"] as? [String: Any])?["media"] as? [[String: Any]]
-        let items = extended ?? fallback ?? []
-        return items.compactMap { item in
+    private static func parseMedia(from node: [String: Any], legacy: [String: Any]) -> [ReaderPost.Media] {
+        let candidates: [[[String: Any]]?] = [
+            (legacy["extended_entities"] as? [String: Any])?["media"] as? [[String: Any]],
+            node["media_entities2"] as? [[String: Any]],
+            node["media_entities"] as? [[String: Any]],
+            (legacy["entities"] as? [String: Any])?["media"] as? [[String: Any]]
+        ]
+        for items in candidates {
+            guard let items, !items.isEmpty else { continue }
+            let parsed = parseMediaItems(items)
+            if !parsed.isEmpty { return parsed }
+        }
+        return []
+    }
+
+    private static func parseMediaItems(_ items: [[String: Any]]) -> [ReaderPost.Media] {
+        items.compactMap { item in
             let artwork = item["media_url_https"] as? String ?? item["media_url"] as? String ?? ""
             let description = item["ext_alt_text"] as? String ?? ""
-            let type = item["type"] as? String ?? ""
+            let type = (item["type"] as? String ?? "").lowercased()
             var choices = [ReaderPost.Media.Variant]()
-            if type == "video" || type == "animated_gif",
-               let info = item["video_info"] as? [String: Any],
-               let variants = info["variants"] as? [[String: Any]] {
-                choices = videoVariants(variants)
+            if type == "video" || type == "animated_gif" {
+                if let info = item["video_info"] as? [String: Any],
+                   let variants = info["variants"] as? [[String: Any]] {
+                    choices = videoVariants(variants)
+                }
+                if choices.isEmpty, let playlists = item["ext_playlists"] as? [[String: Any]] {
+                    var seen = Set<URL>()
+                    choices = playlists.compactMap { entry -> ReaderPost.Media.Variant? in
+                        guard let raw = entry["value"] as? String,
+                              let url = ReaderPost.Media.secureURL(raw),
+                              url.path.lowercased().contains(".m3u8") || url.absoluteString.lowercased().contains("m3u8"),
+                              seen.insert(url).inserted else { return nil }
+                        return .init(url: url, bitrate: nil, adaptive: true)
+                    }
+                }
             }
             let movie = choices.first?.url.absoluteString
             guard !artwork.isEmpty || movie != nil else { return nil }

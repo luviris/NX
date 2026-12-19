@@ -1282,6 +1282,30 @@ enum ReaderFeed: Hashable, Sendable {
     case following, recommended
 }
 
+struct ReaderHomeSnapshotEntry: Equatable, Sendable {
+    let post: ReaderPost
+    let sharedBy: String?
+}
+
+struct ReaderHomeSnapshotCapture: Equatable, Sendable {
+    let feed: ReaderFeed
+    let entries: [ReaderHomeSnapshotEntry]
+    let capturedAt: Date
+
+    var laneKey: String {
+        switch feed {
+        case .following: return "following"
+        case .recommended: return "forYou"
+        }
+    }
+}
+
+struct ReaderRefreshRecoveryBanner: Identifiable, Equatable, Sendable {
+    let id = UUID()
+    let count: Int
+    let lane: ReaderLane
+}
+
 enum ReaderRequest: Equatable, Sendable {
     case initial
     /// The first timeline entry ID, which can differ from the post ID.
@@ -1420,7 +1444,41 @@ struct ReaderTimeline {
         return visibleRow >= max(1, entries.count - lead)
     }
 
-    mutating func apply(_ page: ReaderPage, request: ReaderRequest, now: Date = Date()) throws {
+    /// Minimum non-overlapping entries in a single chronological refresh before treating it
+    /// as a saturated page that may have left unseen posts between the new batch and old head.
+    /// Normal incremental refreshes (e.g. 1–17 new posts returned strictly newer than `Top`)
+    /// must not spawn a false gap banner.
+    static let gapMinimumBatchCount = 18
+
+    private static func snowflakeDate(from entryID: String) -> Date? {
+        guard entryID.utf8.count >= 15, entryID.utf8.count <= 20,
+              let snowflake = UInt64(entryID), snowflake >= 1_000_000_000_000_000 else {
+            return nil
+        }
+        let ms = (snowflake >> 22) &+ 1_288_834_974_657
+        return Date(timeIntervalSince1970: Double(ms) / 1000.0)
+    }
+
+    private static func chronologicalDate(
+        for entry: ReaderEntry,
+        primary: [String: ReaderPost],
+        fallback: [String: ReaderPost] = [:]
+    ) -> Date? {
+        let post = primary[entry.postID] ?? fallback[entry.postID]
+        if post?.isPinned == true { return nil }
+        if entry.sharedBy != nil {
+            // Reposts carry the original tweet's publishedAt; use the retweet's own snowflake timestamp.
+            return snowflakeDate(from: entry.id)
+        }
+        return post?.displayDate ?? snowflakeDate(from: entry.id)
+    }
+
+    mutating func apply(
+        _ page: ReaderPage,
+        request: ReaderRequest,
+        now: Date = Date(),
+        detectGaps: Bool = true
+    ) throws {
         // Validate the entire page before touching the current screen.
         var incoming = [String: ReaderPost]()
         for post in page.posts {
@@ -1457,6 +1515,10 @@ struct ReaderTimeline {
             consumed.removeAll()
             pageStarts.removeAll()
         case .newer:
+            let existingPosts = posts
+            let priorTopDate = entries.lazy
+                .compactMap { Self.chronologicalDate(for: $0, primary: existingPosts) }
+                .first
             let hadPriorEntries = !entries.isEmpty
             let hadOverlap = additions.count < page.entries.count
             let baseline = checkedAt ?? now
@@ -1469,9 +1531,23 @@ struct ReaderTimeline {
             checkedAt = now
             entries.insert(contentsOf: additions, at: 0)
             for index in pageStarts.indices { pageStarts[index] += additions.count }
-            if hadPriorEntries, !hadOverlap, let boundary = additions.last?.id,
-               let gapCursor = page.next, !gapCursor.isEmpty {
-                gaps[boundary] = gapCursor
+            if detectGaps, hadPriorEntries, !hadOverlap,
+               additions.count >= Self.gapMinimumBatchCount,
+               let boundary = additions.last?.id,
+               let gapCursor = page.next, !gapCursor.isEmpty,
+               gapCursor != next, !consumed.contains(gapCursor) {
+                let batchOldestDate = additions
+                    .compactMap { Self.chronologicalDate(for: $0, primary: incoming, fallback: posts) }
+                    .min()
+                let strictlyNewerThanPriorHead: Bool
+                if let batchOldestDate, let priorTopDate {
+                    strictlyNewerThanPriorHead = batchOldestDate > priorTopDate
+                } else {
+                    strictlyNewerThanPriorHead = true
+                }
+                if strictlyNewerThanPriorHead {
+                    gaps[boundary] = gapCursor
+                }
             }
             newCount += additions.count
             refreshedAt = additions.isEmpty ? now : nil
@@ -1490,7 +1566,7 @@ struct ReaderTimeline {
         hasLoaded = true
     }
 
-    mutating func applyGap(_ page: ReaderPage, afterEntryID: String) throws {
+    mutating func applyGap(_ page: ReaderPage, afterEntryID: String, detectGaps: Bool = true) throws {
         var incoming = [String: ReaderPost]()
         for post in page.posts {
             guard !post.id.isEmpty else { throw ReaderFailure.malformed }
@@ -1514,16 +1590,36 @@ struct ReaderTimeline {
             identities[entry.id] = entry.postID
             additions.append(entry)
         }
-        gaps.removeValue(forKey: afterEntryID)
+        let previousCursor = gaps.removeValue(forKey: afterEntryID)
+        let existingPosts = posts
+        let belowDate: Date? = (anchorIndex + 1 < entries.count)
+            ? entries[(anchorIndex + 1)...].lazy
+                .compactMap { Self.chronologicalDate(for: $0, primary: existingPosts) }
+                .first
+            : nil
         if !additions.isEmpty {
             let insertAt = anchorIndex + 1
             entries.insert(contentsOf: additions, at: insertAt)
             for idx in pageStarts.indices where pageStarts[idx] >= insertAt {
                 pageStarts[idx] += additions.count
             }
-            if !hitExisting, let nextCursor = page.next, !nextCursor.isEmpty,
+            if detectGaps, !hitExisting,
+               additions.count >= Self.gapMinimumBatchCount,
+               let nextCursor = page.next, !nextCursor.isEmpty,
+               nextCursor != previousCursor, nextCursor != next, !consumed.contains(nextCursor),
                let newBoundary = additions.last?.id {
-                gaps[newBoundary] = nextCursor
+                let batchOldestDate = additions
+                    .compactMap { Self.chronologicalDate(for: $0, primary: incoming, fallback: posts) }
+                    .min()
+                let stillAbovePriorEntries: Bool
+                if let batchOldestDate, let belowDate {
+                    stillAbovePriorEntries = batchOldestDate > belowDate
+                } else {
+                    stillAbovePriorEntries = true
+                }
+                if stillAbovePriorEntries {
+                    gaps[newBoundary] = nextCursor
+                }
             }
         }
         posts.merge(incoming) { _, updated in updated }
@@ -1602,6 +1698,9 @@ final class ReaderStore: ObservableObject {
     private var translationTasks = [String: Task<Void, Never>]()
     private var cachedViewerID: String?
     var onViewerIDResolved: ((String) -> Void)?
+    var onHomeSnapshotCaptured: ((ReaderHomeSnapshotCapture) -> Bool)?
+    @Published private(set) var refreshRecoveryBanner: ReaderRefreshRecoveryBanner?
+    private var refreshRecoveryBannerTask: Task<Void, Never>?
     @Published private(set) var isShowingCachedTimeline = false
     @Published private(set) var inFlightActions = Set<String>()
     @Published var actionFeedback: ReaderActionFeedback? = nil
@@ -1621,7 +1720,8 @@ final class ReaderStore: ObservableObject {
          pageTimeout: Duration = .seconds(20), translator: (any ReaderTranslator)? = nil,
          cachedViewerID: String? = nil,
          onViewerIDResolved: ((String) -> Void)? = nil,
-         refreshPolicy: ReaderRefreshPolicy = .standard) {
+         refreshPolicy: ReaderRefreshPolicy = .standard,
+         onHomeSnapshotCaptured: ((ReaderHomeSnapshotCapture) -> Bool)? = nil) {
         self.source = source
         self.translator = translator
         writer = (source as? any ReaderViewer).map {
@@ -1634,6 +1734,7 @@ final class ReaderStore: ObservableObject {
         self.refreshPolicy = refreshPolicy
         self.cachedViewerID = cachedViewerID
         self.onViewerIDResolved = onViewerIDResolved
+        self.onHomeSnapshotCaptured = onHomeSnapshotCaptured
         restoreLocalState()
         hydrateCachedTimelineIfAvailable()
     }
@@ -1838,6 +1939,7 @@ final class ReaderStore: ObservableObject {
         database = nil
         storageAccount = nil
         generation = UUID()
+        dismissRefreshRecoveryBanner()
         cancelAllTimelines()
         cancelAllTranslations()
         loadingThreads.removeAll()
@@ -1863,6 +1965,7 @@ final class ReaderStore: ObservableObject {
             account = newAccount
         }
         generation = UUID()
+        dismissRefreshRecoveryBanner()
         cancelAllTimelines()
         cancelAllTranslations()
         progress.detach()
@@ -1918,7 +2021,7 @@ final class ReaderStore: ObservableObject {
             }
             guard session == generation else { return }
             try updateTimeline(feed) {
-                try $0.applyGap(loaded, afterEntryID: entryID)
+                try $0.applyGap(loaded, afterEntryID: entryID, detectGaps: feed == .following)
             }
             if canBrowse { rememberPosts(loaded.posts) }
             else { listRevision &+= 1 }
@@ -2384,14 +2487,14 @@ final class ReaderStore: ObservableObject {
         let minInterval = event == .visible ? refreshPolicy.visibleInterval : refreshPolicy.periodicInterval
         guard let checked = state.checkedAt,
               now.timeIntervalSince(checked) >= minInterval else { return }
-        let request = state.entries.first.map { ReaderRequest.newer(than: $0.id, cursor: state.top) } ?? .initial
+        let request = (state.hasLoaded ? state.entries.first : nil).map { ReaderRequest.newer(than: $0.id, cursor: state.top) } ?? .initial
         await fetch(request, in: feed, automatic: true, now: now)
     }
 
     func refresh(_ column: ReaderLane = .following) async {
         guard let feed = feed(for: column) else { return }
         let state = timeline(for: feed)
-        guard state.failure != .invalidCursor, let first = state.entries.first else {
+        guard state.hasLoaded, state.failure != .invalidCursor, let first = state.entries.first else {
             return await fetch(.initial, in: feed)
         }
         await fetch(.newer(than: first.id, cursor: state.top), in: feed)
@@ -2479,6 +2582,63 @@ final class ReaderStore: ObservableObject {
         }
     }
 
+    static func shouldArchiveSnapshot(
+        prior: [ReaderHomeSnapshotEntry],
+        next: [ReaderHomeSnapshotEntry]
+    ) -> Bool {
+        guard !prior.isEmpty, !next.isEmpty else { return false }
+        let old = prior.map(\.post.id)
+        let fresh = next.map(\.post.id)
+        return !old.starts(with: fresh) && !fresh.starts(with: old)
+    }
+
+    func topSnapshotEntries(for feed: ReaderFeed, limit: Int = 15) -> [ReaderHomeSnapshotEntry] {
+        guard limit > 0 else { return [] }
+        let state = timeline(for: feed)
+        var result = [ReaderHomeSnapshotEntry]()
+        var seen = Set<String>()
+        for entry in state.entries {
+            guard seen.insert(entry.postID).inserted,
+                  let post = state.posts[entry.postID] ?? connectedPosts[entry.postID] else { continue }
+            result.append(ReaderHomeSnapshotEntry(post: post, sharedBy: entry.sharedBy))
+            if result.count >= limit { break }
+        }
+        return result
+    }
+
+    func currentHomeSnapshotEntries(limit: Int = 15) -> [ReaderHomeSnapshotEntry] {
+        if let activeFeed = feed(for: lane) {
+            let items = topSnapshotEntries(for: activeFeed, limit: limit)
+            if !items.isEmpty { return items }
+        }
+        let fallbackFeeds: [ReaderFeed] = lane == .following ? [.recommended, .following] : [.following, .recommended]
+        for fallback in fallbackFeeds {
+            let items = topSnapshotEntries(for: fallback, limit: limit)
+            if !items.isEmpty { return items }
+        }
+        return []
+    }
+
+    func dismissRefreshRecoveryBanner() {
+        refreshRecoveryBannerTask?.cancel()
+        refreshRecoveryBannerTask = nil
+        refreshRecoveryBanner = nil
+    }
+
+    private func showRefreshRecoveryBanner(count: Int, lane: ReaderLane) {
+        guard count > 0 else { return }
+        refreshRecoveryBannerTask?.cancel()
+        let banner = ReaderRefreshRecoveryBanner(count: count, lane: lane)
+        refreshRecoveryBanner = banner
+        refreshRecoveryBannerTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled, let self else { return }
+            if self.refreshRecoveryBanner?.id == banner.id {
+                self.refreshRecoveryBanner = nil
+            }
+        }
+    }
+
     private func fetch(
         _ request: ReaderRequest,
         in feed: ReaderFeed,
@@ -2489,6 +2649,11 @@ final class ReaderStore: ObservableObject {
         guard timeline(for: feed).pending == nil else { return }
         let session = generation
         let previous = (timeline(for: feed).failure, timeline(for: feed).failedRequest, timeline(for: feed).failedAt)
+        let isNewerRequest: Bool
+        if case .newer = request { isNewerRequest = true } else { isNewerRequest = false }
+        let shouldConsiderSnapshot = request == .initial || (isNewerRequest && !automatic)
+        let priorSnapshotEntries = shouldConsiderSnapshot ? topSnapshotEntries(for: feed, limit: 15) : []
+        let wasShowingCached = isShowingCachedTimeline
         updateTimeline(feed) {
             $0.pending = request
             $0.failure = nil
@@ -2512,12 +2677,26 @@ final class ReaderStore: ObservableObject {
             let page = loaded.page
             if let id = loaded.viewerID, let storageAccount, id != storageAccount { throw ReaderFailure.forbidden }
             try updateTimeline(feed) {
-                try $0.apply(page, request: request)
+                try $0.apply(page, request: request, detectGaps: feed == .following)
                 $0.automaticRetryAt = nil
                 $0.automaticBackoffUntil = nil
                 let column: ReaderLane = feed == .following ? .following : .recommended
                 if $0.resumePostID != nil, let target = positions[column],
                    page.entries.contains(where: { $0.id == target.id }) { $0.resumePostID = nil }
+            }
+            if !priorSnapshotEntries.isEmpty {
+                let afterSnapshotEntries = topSnapshotEntries(for: feed, limit: 15)
+                if Self.shouldArchiveSnapshot(prior: priorSnapshotEntries, next: afterSnapshotEntries) {
+                    let capture = ReaderHomeSnapshotCapture(
+                        feed: feed,
+                        entries: priorSnapshotEntries,
+                        capturedAt: now
+                    )
+                    if onHomeSnapshotCaptured?(capture) == true, (!automatic || wasShowingCached) {
+                        let column: ReaderLane = feed == .following ? .following : .recommended
+                        showRefreshRecoveryBanner(count: priorSnapshotEntries.count, lane: column)
+                    }
+                }
             }
             prepareProgress(viewerID: loaded.viewerID)
             if isShowingCachedTimeline { isShowingCachedTimeline = false }

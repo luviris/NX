@@ -119,6 +119,9 @@ enum ReadingChecks {
         let surfaceChecks = await runInlineSurfaceCheck(in: host, media: inlineMedia, high: high, low: low)
         for (k, v) in surfaceChecks { result[k] = v }
 
+        let galleryChecks = await runGalleryAutoHideCheck(in: host, media: inlineMedia)
+        for (k, v) in galleryChecks { result[k] = v }
+
         let timeoutChecks = await runWeakNetworkTimeoutCheck()
         for (k, v) in timeoutChecks { result[k] = v }
 
@@ -184,6 +187,92 @@ enum ReadingChecks {
                 player.timeControlStatus == .playing &&
                 player.currentTime().seconds > pausedAt + 0.1
         }
+        return out
+    }
+
+    private static func runGalleryAutoHideCheck(in host: UIViewController, media: ReaderPost.Media) async -> [String: Bool] {
+        var out = [
+            "galleryChromeAutoHides": false,
+            "galleryChromeRevealsOnPause": false,
+            "galleryChromeRehidesOnResume": false,
+            "galleryChromeRespectsDisabled": false,
+            "galleryChromeStaysOnPhoto": false,
+        ]
+        var chromeVisible = true
+        let playback = ReaderPlayback(progress: ReaderProgress())
+        defer { playback.stop() }
+        let selection = GallerySelection(media: [media], index: 0)
+        playback.present(media, active: true)
+        let vc = UIHostingController(rootView: ReaderGallery(
+            selection: selection,
+            playback: playback,
+            chromeAutoHideDelay: .milliseconds(350),
+            onChromeChanged: { chromeVisible = $0 }
+        ))
+        host.addChild(vc)
+        vc.view.frame = CGRect(x: 0, y: 0, width: 320, height: 560)
+        host.view.addSubview(vc.view)
+        vc.didMove(toParent: host)
+        vc.view.layoutIfNeeded()
+        let playing = await wait { playback.isActivelyPlaying }
+        if playing {
+            out["galleryChromeAutoHides"] = await wait { !chromeVisible }
+            playback.togglePlay()
+            let revealed = await wait { !playback.playing && chromeVisible }
+            try? await Task.sleep(for: .milliseconds(500))
+            out["galleryChromeRevealsOnPause"] = revealed && chromeVisible
+            playback.togglePlay()
+            out["galleryChromeRehidesOnResume"] = await wait { playback.isActivelyPlaying && !chromeVisible }
+        }
+        vc.willMove(toParent: nil)
+        vc.view.removeFromSuperview()
+        vc.removeFromParent()
+        playback.stop()
+
+        var disabledChromeVisible = true
+        var disabledOptions = ReaderPlaybackOptions()
+        disabledOptions.autoHideControls = false
+        let disabledPlayback = ReaderPlayback(progress: ReaderProgress(), options: disabledOptions)
+        defer { disabledPlayback.stop() }
+        disabledPlayback.present(media, active: true)
+        let disabledVC = UIHostingController(rootView: ReaderGallery(
+            selection: selection,
+            playback: disabledPlayback,
+            chromeAutoHideDelay: .milliseconds(250),
+            onChromeChanged: { disabledChromeVisible = $0 }
+        ))
+        host.addChild(disabledVC)
+        disabledVC.view.frame = CGRect(x: 0, y: 0, width: 320, height: 560)
+        host.view.addSubview(disabledVC.view)
+        disabledVC.didMove(toParent: host)
+        disabledVC.view.layoutIfNeeded()
+        if await wait({ disabledPlayback.isActivelyPlaying }) {
+            try? await Task.sleep(for: .milliseconds(450))
+            out["galleryChromeRespectsDisabled"] = disabledChromeVisible
+        }
+        disabledVC.willMove(toParent: nil)
+        disabledVC.view.removeFromSuperview()
+        disabledVC.removeFromParent()
+        disabledPlayback.stop()
+
+        var photoChromeVisible = true
+        let photo = ReaderPost.Media(artwork: "Fixture/lake0", description: "测试图片")
+        let photoVC = UIHostingController(rootView: ReaderGallery(
+            selection: GallerySelection(media: [photo], index: 0),
+            chromeAutoHideDelay: .milliseconds(250),
+            onChromeChanged: { photoChromeVisible = $0 }
+        ))
+        host.addChild(photoVC)
+        photoVC.view.frame = CGRect(x: 0, y: 0, width: 320, height: 560)
+        host.view.addSubview(photoVC.view)
+        photoVC.didMove(toParent: host)
+        photoVC.view.layoutIfNeeded()
+        try? await Task.sleep(for: .milliseconds(450))
+        out["galleryChromeStaysOnPhoto"] = photoChromeVisible
+        photoVC.willMove(toParent: nil)
+        photoVC.view.removeFromSuperview()
+        photoVC.removeFromParent()
+
         return out
     }
 

@@ -1752,8 +1752,11 @@ struct ReaderGallery: View {
     let transfersSheet: (@MainActor () -> AnyView)?
     var onTranslateText: ((String) -> Void)? = nil
     var onSummarizeText: ((String) -> Void)? = nil
+    var chromeAutoHideDelay: Duration = VideoChromeAutoHidePolicy.defaultDelay
+    var onChromeChanged: ((Bool) -> Void)? = nil
     @State private var page: Int
     @State private var chrome = true
+    @State private var chromeAutoHideNonce = 0
     @State private var pull: CGFloat = 0
     @State private var showDescription = false
     @State private var showTransfers = false
@@ -1766,6 +1769,7 @@ struct ReaderGallery: View {
     @State private var ocrText: String = ""
     @State private var showOCRSheet = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @StateObject private var playback: ReaderPlayback
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
@@ -1776,15 +1780,51 @@ struct ReaderGallery: View {
          activeTransfer: ReaderActiveTransferBanner? = nil,
          transfersSheet: (@MainActor () -> AnyView)? = nil,
          onTranslateText: ((String) -> Void)? = nil,
-         onSummarizeText: ((String) -> Void)? = nil) {
+         onSummarizeText: ((String) -> Void)? = nil,
+         chromeAutoHideDelay: Duration = VideoChromeAutoHidePolicy.defaultDelay,
+         onChromeChanged: ((Bool) -> Void)? = nil) {
         self.selection = selection
         self.mediaSaver = mediaSaver
         self.activeTransfer = activeTransfer
         self.transfersSheet = transfersSheet
         self.onTranslateText = onTranslateText
         self.onSummarizeText = onSummarizeText
+        self.chromeAutoHideDelay = chromeAutoHideDelay
+        self.onChromeChanged = onChromeChanged
         _page = State(initialValue: selection.index)
         _playback = StateObject(wrappedValue: playback ?? ReaderPlayback(progress: ReaderProgress()))
+    }
+
+    private struct ChromeAutoHideID: Equatable {
+        let eligible: Bool
+        let page: Int
+        let nonce: Int
+    }
+
+    private var isCurrentVideoActive: Bool {
+        current?.movieURL != nil && playback.media == current
+    }
+
+    private var isOverlayPresented: Bool {
+        showDescription || showTransfers || showOCRSheet || pendingVideoSave != nil
+    }
+
+    private var canAutoHideChrome: Bool {
+        VideoChromeAutoHidePolicy.shouldScheduleAutoHide(
+            autoHideEnabled: playback.options.autoHideControls,
+            isVideoActive: isCurrentVideoActive,
+            isChromeVisible: chrome,
+            isActivelyPlaying: playback.isActivelyPlaying,
+            isVoiceOverRunning: voiceOverEnabled || UIAccessibility.isVoiceOverRunning,
+            isOverlayPresented: isOverlayPresented,
+            hasError: playback.phase == .failed
+        )
+    }
+
+    private func resetChromeAutoHideTimer() {
+        if chrome {
+            chromeAutoHideNonce &+= 1
+        }
     }
 
     private var current: ReaderPost.Media? {
@@ -1851,6 +1891,7 @@ struct ReaderGallery: View {
         case .confirm(let confirmation):
             pendingVideoSave = confirmation
         case .unavailable(let feedback):
+            resetChromeAutoHideTimer()
             showSaveBanner(feedback)
         }
     }
@@ -2004,7 +2045,9 @@ struct ReaderGallery: View {
                                 ReaderMovie(
                                     playback: playback,
                                     onSingleTap: {
-                                        withAnimation(.easeInOut(duration: 0.2)) { chrome.toggle() }
+                                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                                            chrome.toggle()
+                                        }
                                     },
                                     onPullDown: pullDown
                                 )
@@ -2037,60 +2080,66 @@ struct ReaderGallery: View {
         }
         .presentationBackground(.clear)
         .overlay(alignment: .top) {
-            if chrome {
-                HStack {
-                    Button { dismiss() } label: {
-                        Image(systemName: "xmark").frame(width: 44, height: 44)
+            HStack {
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark").frame(width: 44, height: 44)
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                        .background(.black.opacity(0.58), in: Circle())
+                        .overlay(Circle().strokeBorder(.white.opacity(0.45), lineWidth: 1))
+                }.accessibilityLabel("关闭媒体").accessibilityIdentifier("reader.closeMedia")
+                Spacer()
+                ReaderSuperResolutionMenu(playback: playback)
+                ReaderSpeedMenu(playback: playback)
+                ReaderQualityMenu(playback: playback)
+                if let item = current, item.movie == nil,
+                   loadedPhotos[page] != nil || UIImage(named: item.artwork + ".jpg") != nil {
+                    Button { runOCR() } label: {
+                        Group {
+                            if recognizingOCR { ProgressView().tint(.white) }
+                            else { Image(systemName: "text.viewfinder") }
+                        }
+                        .frame(width: 44, height: 44)
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                        .background(.black.opacity(0.58), in: Circle())
+                        .overlay(Circle().strokeBorder(.white.opacity(0.45), lineWidth: 1))
+                    }
+                    .disabled(recognizingOCR)
+                    .accessibilityLabel("识别图片文字")
+                    .accessibilityIdentifier("reader.ocrMedia")
+                }
+                saveControl
+                if let img = loadedPhotos[page] {
+                    ShareLink(item: Image(uiImage: img), preview: SharePreview("NX 图片", image: Image(uiImage: img))) {
+                        Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
                             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                             .background(.black.opacity(0.58), in: Circle())
                             .overlay(Circle().strokeBorder(.white.opacity(0.45), lineWidth: 1))
-                    }.accessibilityLabel("关闭媒体").accessibilityIdentifier("reader.closeMedia")
-                    Spacer()
-                    ReaderSuperResolutionMenu(playback: playback)
-                    ReaderSpeedMenu(playback: playback)
-                    ReaderQualityMenu(playback: playback)
-                    if let item = current, item.movie == nil,
-                       loadedPhotos[page] != nil || UIImage(named: item.artwork + ".jpg") != nil {
-                        Button { runOCR() } label: {
-                            Group {
-                                if recognizingOCR { ProgressView().tint(.white) }
-                                else { Image(systemName: "text.viewfinder") }
-                            }
-                            .frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("系统分享图片")
+                }
+                if !caption.isEmpty {
+                    Button { showDescription = true } label: {
+                        Image(systemName: "text.alignleft").frame(width: 44, height: 44)
                             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                             .background(.black.opacity(0.58), in: Circle())
-                            .overlay(Circle().strokeBorder(.white.opacity(0.45), lineWidth: 1))
-                        }
-                        .disabled(recognizingOCR)
-                        .accessibilityLabel("识别图片文字")
-                        .accessibilityIdentifier("reader.ocrMedia")
-                    }
-                    saveControl
-                    if let img = loadedPhotos[page] {
-                        ShareLink(item: Image(uiImage: img), preview: SharePreview("NX 图片", image: Image(uiImage: img))) {
-                            Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
-                                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                                .background(.black.opacity(0.58), in: Circle())
-                                .overlay(Circle().strokeBorder(.white.opacity(0.45), lineWidth: 1))
-                        }
-                        .accessibilityLabel("系统分享图片")
-                    }
-                    if !caption.isEmpty {
-                        Button { showDescription = true } label: {
-                            Image(systemName: "text.alignleft").frame(width: 44, height: 44)
-                                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                                .background(.black.opacity(0.58), in: Circle())
-                        }.accessibilityLabel("查看媒体说明").accessibilityIdentifier("reader.caption")
-                    }
-                    if selection.media.count > 1 {
-                        Text("\(page + 1) / \(selection.media.count)").monospacedDigit()
-                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                            .accessibilityLabel("第 \(page + 1) 项，共 \(selection.media.count) 项")
-                            .padding(.horizontal, 10).padding(.vertical, 5)
-                            .background(.black.opacity(0.58), in: Capsule())
-                    }
-                }.foregroundStyle(.white).padding(.horizontal).padding(.top, 6)
+                    }.accessibilityLabel("查看媒体说明").accessibilityIdentifier("reader.caption")
+                }
+                if selection.media.count > 1 {
+                    Text("\(page + 1) / \(selection.media.count)").monospacedDigit()
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                        .accessibilityLabel("第 \(page + 1) 项，共 \(selection.media.count) 项")
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(.black.opacity(0.58), in: Capsule())
+                }
             }
+            .foregroundStyle(.white)
+            .padding(.horizontal)
+            .padding(.top, 6)
+            .opacity(chrome ? 1 : 0)
+            .offset(y: chrome || reduceMotion ? 0 : -10)
+            .allowsHitTesting(chrome)
+            .accessibilityHidden(!chrome)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: chrome)
         }
         .overlay(alignment: .bottom) {
             if let saveBanner {
@@ -2211,6 +2260,50 @@ struct ReaderGallery: View {
             pendingVideoSave = nil
             if playback.media != current { playback.present(current, active: scenePhase == .active) }
         }
+        .onChange(of: chrome, initial: true) { _, visible in
+            onChromeChanged?(visible)
+        }
+        .task(id: ChromeAutoHideID(eligible: canAutoHideChrome, page: page, nonce: chromeAutoHideNonce)) {
+            guard canAutoHideChrome else { return }
+            do {
+                try await Task.sleep(for: chromeAutoHideDelay)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, canAutoHideChrome else { return }
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.28)) {
+                chrome = false
+            }
+        }
+        .onChange(of: playback.playing) { wasPlaying, isPlaying in
+            if VideoChromeAutoHidePolicy.shouldRevealChromeOnPlaybackStop(
+                isVideoActive: isCurrentVideoActive,
+                isChromeVisible: chrome,
+                wasPlaying: wasPlaying,
+                isPlaying: isPlaying,
+                isFailed: playback.phase == .failed
+            ) {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                    chrome = true
+                }
+            }
+        }
+        .onChange(of: playback.phase) { _, phase in
+            if VideoChromeAutoHidePolicy.shouldRevealChromeOnPlaybackStop(
+                isVideoActive: isCurrentVideoActive,
+                isChromeVisible: chrome,
+                wasPlaying: false,
+                isPlaying: playback.playing,
+                isFailed: phase == .failed
+            ) {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                    chrome = true
+                }
+            }
+        }
+        .onChange(of: playback.rate) { _, _ in resetChromeAutoHideTimer() }
+        .onChange(of: playback.superResolutionMode) { _, _ in resetChromeAutoHideTimer() }
+        .onChange(of: playback.sleepTimerMinutes) { _, _ in resetChromeAutoHideTimer() }
         .onChange(of: scenePhase) { _, phase in playback.setActive(phase == .active) }
         .onDisappear {
             pendingVideoSave = nil

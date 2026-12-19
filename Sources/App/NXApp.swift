@@ -191,12 +191,17 @@ private struct LiveReaderPreview: View {
             onSignOut: { Task { await model.signOutCurrentAccount() } },
             openExternalURL: { model.openExternalURL($0) },
             onVisitPost: { model.recordPostVisit($0) },
+            onHomeSnapshotCaptured: { model.archiveHomeSnapshot($0) },
             toggleWatchLater: { model.toggleWatchLater($0) },
             isWatchLater: { model.isWatchLater($0) },
             authorNote: { model.authorNote(for: $0) },
             saveAuthorNote: { handle, text in model.saveAuthorNote(text, for: handle) },
             settingsSheet: model.settingsSheet(exit: exit),
             librarySheet: { onOpenURL in model.librarySheet(onOpenURL: onOpenURL) },
+            historySheet: { onOpenURL in model.historySheet(onOpenURL: onOpenURL) },
+            snapshotsSheet: { entries, onOpenURL in
+                model.snapshotsSheet(currentEntries: entries, onOpenURL: onOpenURL)
+            },
             signInSheet: { onComplete in model.signInSheet(onComplete: onComplete) },
             transfersSheet: model.transfersSheet()
         )

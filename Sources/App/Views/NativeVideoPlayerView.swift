@@ -619,6 +619,7 @@ struct NativeVideoPlayerView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             sceneInactive = false
             if player != nil && waitingForVideo { scheduleSlowHint() }
+            if showTopControls { scheduleAutoHideIfPlaying() }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
             sceneInactive = true
@@ -699,6 +700,22 @@ struct NativeVideoPlayerView: View {
         }
         .onChange(of: request.id) { _, _ in savePrompt = nil }
         .onChange(of: settings.activeAccountID) { _, _ in savePrompt = nil }
+        .onChange(of: settings.reader.repeatVideo) { _, repeatVideo in
+            player?.actionAtItemEnd = repeatVideo ? .none : .pause
+            if showTopControls { scheduleAutoHideIfPlaying() }
+        }
+        .onChange(of: savePrompt != nil) { _, presented in
+            if presented { autoHideTask?.cancel() }
+            else if showTopControls { scheduleAutoHideIfPlaying() }
+        }
+        .onChange(of: showGoogleDriveSettings) { _, presented in
+            if presented { autoHideTask?.cancel() }
+            else if showTopControls { scheduleAutoHideIfPlaying() }
+        }
+        .onChange(of: showTransferHistory) { _, presented in
+            if presented { autoHideTask?.cancel() }
+            else if showTopControls { scheduleAutoHideIfPlaying() }
+        }
         .videoSaveConfirmation($savePrompt, confirm: confirmVideoSave)
         .sheet(isPresented: $showGoogleDriveSettings) {
             GoogleDriveSettingsView(settings: settings, showDismissButton: true)
@@ -749,7 +766,10 @@ struct NativeVideoPlayerView: View {
                       systemImage: "arrow.down.circle")
             }
             Divider()
-            Button(videoFill ? "适应屏幕" : "填满屏幕") { videoFill.toggle() }
+            Button(videoFill ? "适应屏幕" : "填满屏幕") {
+                videoFill.toggle()
+                scheduleAutoHideIfPlaying()
+            }
             Toggle("单段循环", isOn: $settings.reader.repeatVideo)
             Menu("睡眠定时") {
                 ForEach([10, 20, 30, 60], id: \.self) { minutes in
@@ -762,14 +782,20 @@ struct NativeVideoPlayerView: View {
                             sleepTimer = nil
                         }
                         showBanner("将在 \(minutes) 分钟后暂停")
+                        scheduleAutoHideIfPlaying()
                     }
                 }
-                Button("取消定时") { sleepTimer?.cancel(); sleepTimer = nil }
+                Button("取消定时") {
+                    sleepTimer?.cancel()
+                    sleepTimer = nil
+                    scheduleAutoHideIfPlaying()
+                }
                     .disabled(sleepTimer == nil)
             }
             if let mark = request.mark {
                 Button(settings.shelf.later.contains(where: { $0.address == NXSavedLink.clean(mark.source) }) ? "移出稍后看" : "加入稍后看") {
                     settings.toggleLater(mark.source, title: request.title)
+                    scheduleAutoHideIfPlaying()
                 }
             }
             Divider()
@@ -881,20 +907,36 @@ struct NativeVideoPlayerView: View {
         }
     }
 
+    private var isOverlayPresented: Bool {
+        savePrompt != nil || showGoogleDriveSettings || showTransferHistory
+    }
+
+    private var canAutoHideTopControls: Bool {
+        VideoChromeAutoHidePolicy.shouldScheduleAutoHide(
+            autoHideEnabled: settings.enhancements.autoHidePlayerControls,
+            isVideoActive: player != nil,
+            isChromeVisible: showTopControls,
+            isActivelyPlaying: player?.timeControlStatus == .playing,
+            isVoiceOverRunning: UIAccessibility.isVoiceOverRunning,
+            isOverlayPresented: isOverlayPresented,
+            hasError: playbackError != nil
+        )
+    }
+
     private func scheduleAutoHideIfPlaying() {
         autoHideTask?.cancel()
-        guard settings.enhancements.autoHidePlayerControls, !UIAccessibility.isVoiceOverRunning,
-              playbackError == nil,
-              player?.timeControlStatus == .playing else {
+        guard canAutoHideTopControls else {
             return
         }
         autoHideTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
-            guard !Task.isCancelled else { return }
-            if !UIAccessibility.isVoiceOverRunning && player?.timeControlStatus == .playing && playbackError == nil {
-                withAnimation(.easeInOut(duration: 0.28)) {
-                    showTopControls = false
-                }
+            do {
+                try await Task.sleep(for: VideoChromeAutoHidePolicy.defaultDelay)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, canAutoHideTopControls else { return }
+            withAnimation(.easeInOut(duration: 0.28)) {
+                showTopControls = false
             }
         }
     }
@@ -1053,9 +1095,10 @@ struct NativeVideoPlayerView: View {
         timeControlObservation = avPlayer.observe(\.timeControlStatus, options: [.initial, .new]) { observed, _ in
             let status = observed.timeControlStatus
             Task { @MainActor in
-                guard player === avPlayer else { return }
+                guard player === avPlayer, status == avPlayer.timeControlStatus else { return }
                 isBuffering = (status == .waitingToPlayAtSpecifiedRate)
                 if status == .waitingToPlayAtSpecifiedRate {
+                    autoHideTask?.cancel()
                     if readyForDisplay && waitingStarted == nil { waitingStarted = ProcessInfo.processInfo.systemUptime }
                     scheduleSlowHint()
                 } else {
@@ -1118,6 +1161,7 @@ struct NativeVideoPlayerView: View {
         }
 
         avPlayer.defaultRate = targetRate
+        avPlayer.actionAtItemEnd = settings.reader.repeatVideo ? .none : .pause
         self.player = avPlayer
         scheduleSlowHint()
         // A warm item can start synchronously. The initial KVO delivery must not seek or play twice.

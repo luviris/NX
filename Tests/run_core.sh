@@ -9,7 +9,7 @@ swiftc -swift-version 5 -whole-module-optimization -Onone \
   Sources/App/Services/{DriveFolderResolver,BrowsingStorage,MediaTransferRecovery,TransferSlots}.swift \
   Sources/App/Services/{PlaybackPolicy,PageRecoveryPolicy,NXDiagnostics,NXPerformance}.swift \
   Sources/App/Web/{XWebUserAgent,XExploreTitle}.swift \
-  Sources/App/NativeReader/{ClipboardLaunchPolicy,ReaderStore,ReaderSamples,ReaderDatabase,ReaderProgress,ReaderImport,ReaderXWebSource,ReaderXWebTransaction,ReaderXWrites}.swift \
+  Sources/App/NativeReader/{ClipboardLaunchPolicy,VideoChromeAutoHidePolicy,ReaderStore,ReaderSamples,ReaderDatabase,ReaderProgress,ReaderImport,ReaderXWebSource,ReaderXWebTransaction,ReaderXWrites}.swift \
   Tests/{CoreRegressionTests,OptimizationRegressionTests,ReaderRegressionTests,ReaderArchiveProbe,ReaderResponseTests,ReaderXWebTests,ReaderWriteTests}.swift \
   -o "$out/nx-core-tests"
 "$out/nx-core-tests"

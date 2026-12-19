@@ -695,12 +695,32 @@ final class ReaderXWebLiveModel: ObservableObject {
         )
     }
 
-    func recordPostVisit(_ post: ReaderPost) {
-        guard settings.enhancements.recordBrowsingHistory,
-              let url = post.permalink else { return }
+    private struct PostHistoryPayload {
+        let url: URL
+        let title: String
+        let subtitle: String
+        let isVideoKind: Bool
+        let meta: HistoryCardMeta
+        let attachedPhotos: [String]
+    }
+
+    private static func postHistoryPayload(
+        from post: ReaderPost,
+        sharedBy: String? = nil
+    ) -> PostHistoryPayload? {
+        guard let url = post.statusPermalink ?? post.permalink else { return nil }
         let thumbs = post.media.compactMap { media -> String? in
             guard let secure = ReaderPost.Media.secureURL(media.artwork) else { return nil }
             return secure.absoluteString
+        }
+        var photos: [String] = []
+        for media in post.media where media.movieURL == nil && !media.isAnimatedGIF {
+            if let secure = ReaderPost.Media.secureURL(media.artwork) {
+                let raw = ReaderPost.Media.originalImageURL(from: secure).absoluteString
+                if !photos.contains(raw) {
+                    photos.append(raw)
+                }
+            }
         }
         let videoMedia = post.media.first(where: { $0.movieURL != nil })
         var selection: NXClip? = nil
@@ -737,17 +757,79 @@ final class ReaderXWebLiveModel: ObservableObject {
             isGif: videoMedia?.isAnimatedGIF == true,
             videoDurationSeconds: videoMedia?.duration ?? 0,
             videoStreamURL: streamURL,
-            retweetBy: "",
+            retweetBy: sharedBy?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
             selection: selection
         )
         let title = post.author.name.isEmpty ? "@\(post.author.handle)" : post.author.name
         let subtitle = String(post.readingText.prefix(240))
-        settings.recordVisit(
+        return PostHistoryPayload(
             url: url,
             title: title,
             subtitle: subtitle,
-            kind: videoMedia != nil ? .video : .tweet,
-            meta: meta
+            isVideoKind: videoMedia != nil,
+            meta: meta,
+            attachedPhotos: photos
+        )
+    }
+
+    static func historyItems(
+        from entries: [ReaderHomeSnapshotEntry],
+        at now: Date = Date()
+    ) -> [HistoryItem] {
+        var items: [HistoryItem] = []
+        var seen = Set<String>()
+        for entry in entries {
+            guard let payload = postHistoryPayload(from: entry.post, sharedBy: entry.sharedBy) else { continue }
+            let urlString = payload.url.absoluteString
+            guard seen.insert(NXRecordPolicy.key(urlString)).inserted else { continue }
+            let meta = payload.meta
+            let clips = meta.selection.map { [$0] }
+            var item = HistoryItem(
+                url: urlString,
+                title: payload.title,
+                subtitle: payload.subtitle,
+                kind: payload.isVideoKind ? .video : .tweet,
+                visitedAt: now,
+                authorName: meta.authorName,
+                authorHandle: meta.authorHandle,
+                authorAvatarURL: meta.authorAvatarURL,
+                mediaThumbURLs: meta.mediaThumbURLs,
+                isVideo: meta.isVideo,
+                isGif: meta.isGif,
+                videoDurationSeconds: meta.videoDurationSeconds,
+                videoStreamURL: meta.videoStreamURL,
+                retweetBy: meta.retweetBy
+            )
+            item.clips = clips
+            item.attachedPhotos = payload.attachedPhotos.isEmpty ? nil : payload.attachedPhotos
+            items.append(item)
+            if items.count >= 15 { break }
+        }
+        return items
+    }
+
+    func recordPostVisit(_ post: ReaderPost) {
+        guard settings.enhancements.recordBrowsingHistory,
+              let payload = Self.postHistoryPayload(from: post) else { return }
+        settings.recordVisit(
+            url: payload.url,
+            title: payload.title,
+            subtitle: payload.subtitle,
+            kind: payload.isVideoKind ? .video : .tweet,
+            meta: payload.meta
+        )
+    }
+
+    @discardableResult
+    func archiveHomeSnapshot(_ capture: ReaderHomeSnapshotCapture) -> Bool {
+        guard settings.enhancements.recordHomeSnapshots else { return false }
+        let items = Self.historyItems(from: capture.entries, at: capture.capturedAt)
+        guard !items.isEmpty else { return false }
+        return settings.saveHomeSnapshot(
+            items,
+            at: capture.capturedAt,
+            accountID: settings.activeAccountID,
+            lane: capture.laneKey
         )
     }
 
@@ -776,6 +858,36 @@ final class ReaderXWebLiveModel: ObservableObject {
     func librarySheet(onOpenURL: @escaping @MainActor (URL) -> Void) -> AnyView {
         AnyView(
             NXLibraryView(settings: settings, onOpenURL: onOpenURL, readerMode: true)
+        )
+    }
+
+    func historySheet(onOpenURL: @escaping @MainActor (URL) -> Void) -> AnyView {
+        AnyView(
+            HistoryView(settings: settings, showDismissButton: true) { item in
+                guard let url = URL(string: item.url), ExternalLinkRouter.isWebURL(url) else { return }
+                onOpenURL(url)
+            }
+        )
+    }
+
+    func snapshotsSheet(
+        currentEntries: [ReaderHomeSnapshotEntry],
+        onOpenURL: @escaping @MainActor (URL) -> Void
+    ) -> AnyView {
+        let currentFeed = Self.historyItems(from: currentEntries)
+        return AnyView(
+            RefreshSnapshotSheetView(
+                settings: settings,
+                accentColor: settings.enhancements.themeAccent.color,
+                currentFeedItems: currentFeed,
+                onSelectItem: { [weak self] item in
+                    guard let url = URL(string: item.url), ExternalLinkRouter.isWebURL(url) else { return }
+                    if let self, NXSavedLink.clean(item.url, postOnly: true) != nil {
+                        self.settings.recordVisit(url: url, title: "", snapshot: item)
+                    }
+                    onOpenURL(url)
+                }
+            )
         )
     }
 
@@ -889,8 +1001,10 @@ final class ReaderXWebLiveModel: ObservableObject {
         settings.switchAccount(to: uuid)
     }
 
-    func settingsSheet(exit: @escaping () -> Void) -> @MainActor (@escaping @MainActor (URL) -> Void) -> AnyView {
-        { [weak self] onOpenURL in
+    func settingsSheet(
+        exit: @escaping () -> Void
+    ) -> @MainActor (@escaping @MainActor (URL) -> Void, @escaping @MainActor () -> Void) -> AnyView {
+        { [weak self] onOpenURL, onOpenHomeSnapshots in
             guard let self else { return AnyView(EmptyView()) }
             return AnyView(
                 SettingsView(
@@ -910,7 +1024,7 @@ final class ReaderXWebLiveModel: ObservableObject {
                         guard let url = URL(string: item.url), ExternalLinkRouter.isWebURL(url) else { return }
                         onOpenURL(url)
                     },
-                    onOpenHomeSnapshots: {},
+                    onOpenHomeSnapshots: onOpenHomeSnapshots,
                     readerMode: true
                 )
             )
@@ -1106,6 +1220,7 @@ final class ReaderXWebLiveModel: ObservableObject {
             scrub: reader.scrub,
             repeatVideo: reader.repeatVideo,
             autoPlayInline: true,
+            autoHideControls: enhancements.autoHidePlayerControls,
             superResolutionMode: srMode
         )
         if playbackOptions != next {

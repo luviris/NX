@@ -115,6 +115,7 @@ enum ReaderXWebTests {
         try await pollCardPrefersCardURIAndOmitsTransactionHeaderOnCaps()
         try await xWebRelayIsolationAndDualProtocolMutationFallback()
         try await mutationNullDataExtensionsCodesAndEmpty403Recovery()
+        try await searchRelayMediaEntities2AndRouteDiscovery()
     }
 
     private static func notifications() throws {
@@ -635,6 +636,7 @@ enum ReaderXWebTests {
             "__relay_internal__pv__xclientsfeaturestranslationgroktranslatedpostenabledrelayprovider": true,
             "__relay_internal__pv__xclientsfeaturestranslationnoteautotranslationenabledrelayprovider": false,
             "__relay_internal__pv__brandpartnerlabelenabledrelayprovider": false,
+            "__relay_internal__pv__brandpartnerreviewenabledrelayprovider": false,
             "__relay_internal__pv__xclientsfeaturestweetcomponentsmediavideochaptersfetchenabledrelayprovider": false,
             "__relay_internal__pv__composerv2enabledrelayprovider": false,
             "__relay_internal__pv__xclientsfeaturestweetliveeventpostcontextliveeventpostcontextenabledrelayprovider": false,
@@ -2622,6 +2624,181 @@ enum ReaderXWebTests {
             "picked cookies"
         )
         precondition(picked["ct0"]?.value == "newer-token")
+    }
+
+    private static func searchRelayMediaEntities2AndRouteDiscovery() async throws {
+        // 1. x-web Relay SearchByRawQuery returns full media in `node.media_entities2` while
+        //    `legacy.entities.media` only holds placeholder `expanded_url` stubs.
+        let user = #"{"user_results":{"result":{"core":{"screen_name":"alice","name":"Alice"}}}}"#
+        let quoteAuthor = #"{"user_results":{"result":{"core":{"screen_name":"bob","name":"Bob"}}}}"#
+        let photoCaption = "看这组新图"
+        let photoText = photoCaption + " https://t.co/pic99"
+        let photoStart = photoCaption.utf16.count + 1
+        let photoEnd = photoText.utf16.count
+
+        let photoTweet = #"""
+        {"rest_id":"901","core":\#(user),
+         "legacy":{"lang":"zh","entities":{"media":[{"expanded_url":"https://x.com/alice/status/901/photo/1"}]}},
+         "details":{"full_text":"\#(photoText)","created_at_ms":"1735689600123","display_text_range":[0,\#(photoCaption.utf16.count)]},
+         "counts":{"reply_count":3,"favorite_count":120,"retweet_count":9},
+         "media_entities2":[
+           {"id_str":"m1","type":"photo","media_url_https":"https://pbs.twimg.com/media/search1.jpg",
+            "ext_alt_text":"first photo","original_info":{"width":1200,"height":800},
+            "indices":[\#(photoStart),\#(photoEnd)],
+            "sensitive_media_warning":{"adult_content":true}},
+           {"id_str":"m2","type":"photo","media_url_https":"https://pbs.twimg.com/media/search2.jpg",
+            "ext_alt_text":"second photo","original_info":{"width":1000,"height":1000}}
+         ]}
+        """#
+
+        // Video tweet in Relay `media_entities2` with `indices` only (no `legacy.entities.media`, no `display_text_range`)
+        // plus Relay `quoted_tweet_results`.
+        let videoCaption = "视频实拍"
+        let videoText = videoCaption + " https://t.co/vid99"
+        let videoStart = videoCaption.utf16.count + 1
+        let videoEnd = videoText.utf16.count
+        let quotedTweet = #"""
+        {"rest_id":"903","core":\#(quoteAuthor),
+         "details":{"full_text":"被引用内容 https://t.co/qpic","display_text_range":[0,5]},
+         "media_entities2":[
+           {"id_str":"qm1","type":"animated_gif","media_url_https":"https://pbs.twimg.com/tweet_video_thumb/q.jpg",
+            "video_info":{"aspect_ratio":[16,9],"variants":[{"bitrate":0,"content_type":"video/mp4","url":"https://video.twimg.com/tweet_video/q.mp4"}]}}
+         ]}
+        """#
+        let videoTweet = #"""
+        {"rest_id":"902","core":\#(user),
+         "details":{"full_text":"\#(videoText)","created_at_ms":"1735689700000"},
+         "media_entities2":[
+           {"id_str":"mv1","type":"video","media_url_https":"https://pbs.twimg.com/ext_tw_video_thumb/v.jpg",
+            "indices":[\#(videoStart),\#(videoEnd)],
+            "original_info":{"width":1920,"height":1080},
+            "video_info":{"duration_millis":12500,"aspect_ratio":[16,9],"variants":[
+              {"content_type":"application/x-mpegURL","url":"https://video.twimg.com/ext_tw_video/v.m3u8"},
+              {"bitrate":2176000,"content_type":"video/mp4","url":"https://video.twimg.com/ext_tw_video/v_1080.mp4"}
+            ]}}
+         ],
+         "quoted_tweet_results":{"result":\#(quotedTweet)}}
+        """#
+
+        // Retweet via plural `retweeted_status_results` + HLS fallback via `ext_playlists`.
+        let innerPlaylistTweet = #"""
+        {"rest_id":"904","core":\#(quoteAuthor),
+         "details":{"full_text":"纯 HLS https://t.co/hls99","display_text_range":[0,5]},
+         "media_entities2":[
+           {"id_str":"mh1","type":"video","media_url_https":"https://pbs.twimg.com/ext_tw_video_thumb/h.jpg",
+            "ext_playlists":[{"value":"https://video.twimg.com/amplify_video/h.m3u8"}]}
+         ]}
+        """#
+        let repostTweet = #"""
+        {"rest_id":"905","core":\#(user),
+         "legacy":{"retweeted_status_results":{"result":\#(innerPlaylistTweet)}}}
+        """#
+
+        let searchTimeline = #"""
+        {"data":{"search_by_raw_query":{"search_timeline":{"timeline":{"instructions":[{"entries":[
+          {"content":{"itemContent":{"tweet_results":{"result":\#(photoTweet)}}}},
+          {"content":{"itemContent":{"tweet_results":{"result":\#(videoTweet)}}}},
+          {"content":{"itemContent":{"tweet_results":{"result":\#(repostTweet)}}}}
+        ]}]}}}}}
+        """#
+        let transport = ReaderXWebFixtureTransport(["SearchByRawQuery": (200, searchTimeline)])
+        let source = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: transport,
+            bearer: "fixture-bearer",
+            policy: .testing
+        )
+        let store = ReaderStore(source: source, account: "A")
+        await store.browse(.search("测试"))
+
+        let photoPost = try require(store.post("901"), "photo search post")
+        precondition(!photoPost.hasUnloadedMedia, "Relay media_entities2 must populate media instead of hasUnloadedMedia")
+        precondition(photoPost.media.count == 2)
+        precondition(photoPost.media[0].artwork == "https://pbs.twimg.com/media/search1.jpg")
+        precondition(photoPost.media[0].description == "first photo")
+        precondition(photoPost.media[0].sensitiveWarning == "可能包含成人内容")
+        precondition(photoPost.media[1].artwork == "https://pbs.twimg.com/media/search2.jpg")
+        precondition(photoPost.readingText == photoCaption, "Trailing media t.co link should be stripped from readingText")
+        precondition(photoPost.text == photoText)
+
+        let videoPost = try require(store.post("902"), "video search post")
+        precondition(!videoPost.hasUnloadedMedia)
+        precondition(videoPost.media.count == 1)
+        precondition(videoPost.media[0].movie == "https://video.twimg.com/ext_tw_video/v.m3u8")
+        precondition(videoPost.media[0].variants.count == 2)
+        precondition(videoPost.media[0].duration == 12)
+        precondition(videoPost.readingText == videoCaption)
+        precondition(videoPost.quotedID == "903")
+
+        let quotedPost = try require(store.post("903"), "quoted search post")
+        precondition(!quotedPost.hasUnloadedMedia)
+        precondition(quotedPost.media.count == 1 && quotedPost.media[0].isAnimatedGIF)
+        precondition(quotedPost.media[0].movie == "https://video.twimg.com/tweet_video/q.mp4")
+        precondition(quotedPost.readingText == "被引用内容")
+
+        let playlistPost = try require(store.post("904"), "reposted hls search post")
+        precondition(!playlistPost.hasUnloadedMedia)
+        precondition(playlistPost.media.first?.movie == "https://video.twimg.com/amplify_video/h.m3u8")
+        precondition(playlistPost.media.first?.variants.first?.adaptive == true)
+
+        // 2. SearchByRawQuery 404 self-heal jumps straight to `/search` route chunks in startup-dynamic.js
+        //    even when 60 unrelated route chunks appear earlier in the bundle.
+        let dummyImports = (0..<60).map { #"import("./c_dummy_\#($0).js");"# }.joined(separator: "\n")
+        let startupDynamicJS = """
+        \(dummyImports)
+        function xA(){const _S=()=>import(`./c_search_loader_99.js`);const bA=g(`/search`)({loader:_S});}
+        """
+        let searchLoaderJS = #"import { q } from "./c_search_query_99.js";"#
+        let searchQueryJS = #"params:{id:`NEW_SEARCH_QID_987654`,metadata:{},name:`SearchByRawQuery`,operationKind:`query`};"#
+        let bearerToken = "AAAAAAAAAAAAAAAAAAAA" + String(repeating: "S", count: 44)
+        let entryJS = #"import "./assets/startup-dynamic-searchtest.js"; const b="Bearer \#(bearerToken)";"#
+        let homeHTML = #"<script src="https://abs.twimg.com/x-web/x-web/entry-client-searchtest.js"></script>"#
+
+        actor SearchHealTransport: ReaderXWebTransport {
+            let responses: [String: (Int, String)]
+            var seenURLs = [URL]()
+            init(_ responses: [String: (Int, String)]) { self.responses = responses }
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                let url = request.url!
+                seenURLs.append(url)
+                if url.path.contains("/NEW_SEARCH_QID_987654/SearchByRawQuery") {
+                    let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(responses["SearchOK"]!.1.utf8), http)
+                }
+                if url.lastPathComponent == "SearchByRawQuery" {
+                    let http = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+                    return (Data(), http)
+                }
+                if let (status, body) = responses[url.lastPathComponent] {
+                    let http = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+                    return (Data(body.utf8), http)
+                }
+                let http = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+                return (Data(), http)
+            }
+            func urls() -> [URL] { seenURLs }
+        }
+
+        let healTransport = SearchHealTransport([
+            "home": (200, homeHTML),
+            "entry-client-searchtest.js": (200, entryJS),
+            "startup-dynamic-searchtest.js": (200, startupDynamicJS),
+            "c_search_loader_99.js": (200, searchLoaderJS),
+            "c_search_query_99.js": (200, searchQueryJS),
+            "SearchOK": (200, searchTimeline)
+        ])
+        let healSource = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: healTransport,
+            bearer: bearerToken,
+            policy: .testing
+        )
+        let healedPage = try await healSource.browse(.search("自愈测试"), cursor: nil)
+        precondition(healedPage.posts.map(\.id) == ["901", "902", "904"])
+        let fetchedURLs = await healTransport.urls()
+        precondition(fetchedURLs.contains { $0.path.contains("/NEW_SEARCH_QID_987654/SearchByRawQuery") })
+        precondition(fetchedURLs.filter { $0.lastPathComponent.hasPrefix("c_dummy_") }.isEmpty,
+                     "Should prioritize /search route chunks instead of scanning unrelated routes")
     }
 
     private static func require<T>(_ value: T?, _ name: String) throws -> T {

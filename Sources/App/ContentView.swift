@@ -124,7 +124,7 @@ struct ContentView: View {
             .presentationCornerRadius(24)
         }
         .sheet(isPresented: $showRefreshSnapshot) {
-            RefreshSnapshotSheetView(
+            WebRefreshSnapshotSheetView(
                 webController: webController,
                 settings: settings,
                 accentColor: accentColor,

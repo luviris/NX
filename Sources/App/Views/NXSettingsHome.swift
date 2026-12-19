@@ -16,16 +16,11 @@ struct SettingsView: View {
 
     private var searching: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
-    private func showsSetting(_ item: NXSetting) -> Bool {
-        guard readerMode else { return true }
-        return item != .snapshots
-    }
-
     var body: some View {
         NavigationStack(path: $path) {
             List {
                 if searching {
-                    let results = NXSetting.search(query).filter(showsSetting)
+                    let results = NXSetting.search(query)
                     if results.isEmpty {
                         ContentUnavailableView("没有找到相关设置", systemImage: "magnifyingglass",
                                                description: Text("试试“画质”“翻译”或“剪贴板”"))
@@ -52,12 +47,9 @@ struct SettingsView: View {
                         }
                     }
                     ForEach(NXSetting.groups) { group in
-                        let visible = group.items.filter(showsSetting)
-                        if !visible.isEmpty {
-                            Section(group.id) {
-                                ForEach(visible) { item in
-                                    link(item, detail: summary(item))
-                                }
+                        Section(group.id) {
+                            ForEach(group.items) { item in
+                                link(item, detail: summary(item))
                             }
                         }
                     }
@@ -295,10 +287,8 @@ private struct RecordingSettings: View {
                 NavigationLink(value: NXSetting.history) {
                     LabeledContent("浏览历史", value: settings.loadingRecords ? "正在读取" : "\(settings.history.count) 条")
                 }
-                if !readerMode {
-                    Button(action: openSnapshots) {
-                        LabeledContent("首页快照", value: settings.loadingRecords ? "正在读取" : "\(settings.homeSnapshots.count) 批")
-                    }
+                Button(action: openSnapshots) {
+                    LabeledContent("首页快照", value: settings.loadingRecords ? "正在读取" : "\(settings.homeSnapshots.count) 批")
                 }
             }
             Section {

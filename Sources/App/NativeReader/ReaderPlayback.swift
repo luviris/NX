@@ -46,6 +46,7 @@ struct ReaderPlaybackOptions: Equatable, Sendable {
     var scrub: Bool = true
     var repeatVideo: Bool = false
     var autoPlayInline: Bool = true
+    var autoHideControls: Bool = true
     var superResolutionMode: ReaderSuperResolutionMode = .off
 }
 
@@ -257,12 +258,25 @@ final class ReaderPlayback: ObservableObject {
         }
     }
 
+    var isActivelyPlaying: Bool {
+        phase == .ready && playing
+    }
+
+    private var shouldLoopCurrentItem: Bool {
+        (media?.isAnimatedGIF == true) || (inlineID == nil && options.repeatVideo)
+    }
+
+    private func syncLoopAction() {
+        player?.actionAtItemEnd = shouldLoopCurrentItem ? .none : .pause
+    }
+
     func updateOptions(_ next: ReaderPlaybackOptions) {
         let srChanged = options.superResolutionMode != next.superResolutionMode
         options = next
         if srChanged {
             superResolutionMode = next.superResolutionMode
         }
+        syncLoopAction()
     }
 
     private func isAdaptiveURL(_ candidate: URL?) -> Bool {
@@ -298,6 +312,7 @@ final class ReaderPlayback: ObservableObject {
                 #endif
             }
             syncAudioSession()
+            syncLoopAction()
             setActive(active)
         } else {
             select(
@@ -430,6 +445,7 @@ final class ReaderPlayback: ObservableObject {
         player.isMuted = muted
         player.defaultRate = media?.isAnimatedGIF == true ? 1.0 : rate
         self.player = player
+        syncLoopAction()
         syncAudioSession()
         scheduleTimeout()
         item.publisher(for: \.status)
@@ -486,12 +502,11 @@ final class ReaderPlayback: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self, weak item] _ in
                 guard let self, let item, item === self.player?.currentItem, self.active else { return }
-                let shouldLoop = (self.media?.isAnimatedGIF == true) || (self.inlineID == nil && self.options.repeatVideo)
-                guard shouldLoop else { return }
+                guard self.shouldLoopCurrentItem else { return }
                 self.player?.seek(to: .zero) { [weak self, weak item] done in
                     Task { @MainActor in
                         guard let self, done, let item, item === self.player?.currentItem,
-                              self.active else { return }
+                              self.active, self.playing else { return }
                         self.player?.play()
                     }
                 }
@@ -545,6 +560,13 @@ final class ReaderPlayback: ObservableObject {
         pendingTime = nil
         phase = .ready
         if active && resume { player?.play() }
+        if let status = player?.timeControlStatus {
+            playing = status != .paused
+            if status == .waitingToPlayAtSpecifiedRate {
+                phase = .waiting
+                scheduleTimeout()
+            }
+        }
     }
 
     private func cancelTimeout() {
@@ -1083,6 +1105,8 @@ private struct ReaderAVPlayerRepresentable: UIViewControllerRepresentable {
         coordinator.configureSuperResolution(in: controller)
         let singleTap = UITapGestureRecognizer(target: coordinator, action: #selector(Coordinator.handleSingleTap(_:)))
         singleTap.numberOfTapsRequired = 1
+        singleTap.cancelsTouchesInView = false
+        singleTap.delaysTouchesEnded = false
         singleTap.delegate = coordinator
 
         let doubleTap = UITapGestureRecognizer(target: coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))

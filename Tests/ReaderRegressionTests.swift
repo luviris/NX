@@ -87,6 +87,8 @@ enum ReaderRegressionTests {
         await mediaSaveHelpersAndIsolation()
         await contentFilterAndNativeURLRouting()
         try await requestPolicyStoreBackoffAndFreshness()
+        try await nativeHomeSnapshotCaptureAndBanner()
+        try await refreshGapDetectionAvoidsFalsePositives()
         try await ReaderResponseTests.run()
         try await ReaderXWebTests.run()
         try await ReaderWriteTests.run()
@@ -1442,5 +1444,264 @@ enum ReaderRegressionTests {
         await recoveryStore.handleNetworkRestored(now: recoveryBase.addingTimeInterval(2))
         let callsAfterFlap = await recoverySource.timelineCalls
         precondition(callsAfterFlap == callsBeforeRecovery + 1)
+    }
+
+    private static func nativeHomeSnapshotCaptureAndBanner() async throws {
+        actor SnapshotFeedSource: ReaderSource {
+            var newerBatches: [[String]] = []
+            var nextRecommendedInitial: [String] = []
+
+            private func makePost(_ id: String) -> ReaderPost {
+                ReaderPost(
+                    id: id,
+                    author: .init(name: "Author \(id)", handle: "author_\(id)"),
+                    publishedAt: Date(),
+                    text: "Post body \(id)"
+                )
+            }
+
+            private func makePage(_ ids: [String], next: String? = "NEXT", top: String? = "TOP") -> ReaderPage {
+                var entries: [ReaderEntry] = []
+                var posts: [ReaderPost] = []
+                for (index, id) in ids.enumerated() {
+                    let shared = index == 0 ? "Booster" : nil
+                    entries.append(.init(id: "entry-\(id)-\(index)", postID: id, sharedBy: shared))
+                    posts.append(makePost(id))
+                }
+                return ReaderPage(entries: entries, posts: posts, next: next, top: top)
+            }
+
+            func queueNewer(_ ids: [String]) {
+                newerBatches.append(ids)
+            }
+
+            func setRecommendedInitial(_ ids: [String]) {
+                nextRecommendedInitial = ids
+            }
+
+            func following(account: String, request: ReaderRequest) async throws -> ReaderPage {
+                switch request {
+                case .initial:
+                    // 18 items plus one duplicate ID to verify top-15 dedupe cap.
+                    let ids = (100..<118).map(String.init) + ["100"]
+                    return makePage(ids, next: "F-OLD-1", top: "F-TOP-1")
+                case .newer:
+                    let batch = newerBatches.isEmpty ? [] : newerBatches.removeFirst()
+                    return makePage(batch, next: "F-OLD-1", top: "F-TOP-2")
+                case .older:
+                    return makePage(["90", "91"], next: nil, top: nil)
+                }
+            }
+
+            func recommended(account: String, request: ReaderRequest) async throws -> ReaderPage {
+                switch request {
+                case .initial:
+                    let ids = nextRecommendedInitial.isEmpty ? ["201", "202", "203"] : nextRecommendedInitial
+                    return makePage(ids, next: "R-OLD-1", top: "R-TOP-1")
+                case .newer:
+                    let batch = newerBatches.isEmpty ? [] : newerBatches.removeFirst()
+                    return makePage(batch, next: "R-OLD-1", top: "R-TOP-2")
+                case .older:
+                    return makePage(["190", "191"], next: nil, top: nil)
+                }
+            }
+
+            func thread(account: String, postID: String) async throws -> ReaderThread {
+                ReaderThread(post: makePost(postID), checkedAt: Date())
+            }
+        }
+
+        let source = SnapshotFeedSource()
+        var captures = [ReaderHomeSnapshotCapture]()
+        var allowArchive = true
+        let store = ReaderStore(
+            source: source,
+            account: "x-web",
+            refreshPolicy: .liveConservative,
+            onHomeSnapshotCaptured: { capture in
+                guard allowArchive else { return false }
+                captures.append(capture)
+                return true
+            }
+        )
+
+        // 1. Initial load from empty feed never archives a snapshot or shows a banner.
+        store.choose(.following)
+        await store.start(.following)
+        precondition(captures.isEmpty)
+        precondition(store.refreshRecoveryBanner == nil)
+
+        // Current top-15 entries are capped at 15, deduped, and preserve retweet metadata.
+        let currentTop = store.currentHomeSnapshotEntries()
+        precondition(currentTop.count == 15)
+        precondition(currentTop.first?.post.id == "100" && currentTop.first?.sharedBy == "Booster")
+        precondition(currentTop.last?.post.id == "114")
+
+        // 2. Loading older page (.older) must NOT archive a snapshot.
+        await store.more(.following)
+        precondition(captures.isEmpty)
+        precondition(store.refreshRecoveryBanner == nil)
+
+        // 3. Manual refresh with NO new posts must NOT archive a snapshot.
+        await source.queueNewer([])
+        await store.refresh(.following)
+        precondition(captures.isEmpty)
+        precondition(store.refreshRecoveryBanner == nil)
+
+        // 4. Manual refresh with new posts archives prior top 15 and shows recovery banner.
+        await source.queueNewer(["300", "301"])
+        await store.refresh(.following)
+        precondition(captures.count == 1)
+        precondition(captures[0].laneKey == "following")
+        precondition(captures[0].entries.count == 15)
+        precondition(captures[0].entries.first?.post.id == "100")
+        precondition(store.refreshRecoveryBanner?.count == 15 && store.refreshRecoveryBanner?.lane == .following)
+        store.dismissRefreshRecoveryBanner()
+        precondition(store.refreshRecoveryBanner == nil)
+
+        // 5. Automatic background poll (automatic == true) does NOT archive snapshots or show banner.
+        let baseChecked = store.timeline.checkedAt!
+        await source.queueNewer(["302"])
+        await store.checkTimeline(.following, on: .visible, now: baseChecked.addingTimeInterval(200))
+        precondition(captures.count == 1)
+        precondition(store.refreshRecoveryBanner == nil)
+
+        // 6. Recommended ("forYou") lane archives with laneKey == "forYou".
+        store.choose(.recommended)
+        await store.start(.recommended)
+        precondition(captures.count == 1)
+        await source.queueNewer(["400"])
+        await store.refresh(.recommended)
+        precondition(captures.count == 2)
+        precondition(captures[1].laneKey == "forYou")
+        precondition(captures[1].entries.map(\.post.id) == ["201", "202", "203"])
+        precondition(store.refreshRecoveryBanner?.count == 3 && store.refreshRecoveryBanner?.lane == .recommended)
+
+        // 7. When snapshot recording is disabled (callback returns false), no banner appears.
+        store.dismissRefreshRecoveryBanner()
+        allowArchive = false
+        await source.queueNewer(["401"])
+        await store.refresh(.recommended)
+        precondition(captures.count == 2)
+        precondition(store.refreshRecoveryBanner == nil)
+
+        // 8. Account switch clears any visible recovery banner.
+        allowArchive = true
+        await source.queueNewer(["402"])
+        await store.refresh(.recommended)
+        precondition(store.refreshRecoveryBanner != nil)
+        store.resetForAccountSwitch()
+        precondition(store.refreshRecoveryBanner == nil)
+
+        // 9. Settings search index exposes both browsing history and home snapshots.
+        precondition(NXSetting.search("浏览历史").contains(.history))
+        precondition(NXSetting.search("首页快照").contains(.snapshots))
+    }
+
+    private static func refreshGapDetectionAvoidsFalsePositives() async throws {
+        let base = Date(timeIntervalSince1970: 1_735_689_600)
+        func makePage(ids: [Int], baseOffset: TimeInterval, next: String?, top: String?) -> ReaderPage {
+            let posts = ids.map { id in
+                ReaderPost(
+                    id: String(id),
+                    author: .init(name: "User \(id)", handle: "user\(id)"),
+                    publishedAt: base.addingTimeInterval(baseOffset + Double(id)),
+                    text: "Post \(id)"
+                )
+            }
+            let entries = posts.map { ReaderEntry(id: $0.id, postID: $0.id) }
+            return ReaderPage(entries: entries, posts: posts, next: next, top: top)
+        }
+
+        actor GapTestSource: ReaderSource {
+            var followingQueue = [ReaderPage]()
+            var recommendedQueue = [ReaderPage]()
+
+            func enqueueFollowing(_ pages: [ReaderPage]) { followingQueue.append(contentsOf: pages) }
+            func enqueueRecommended(_ pages: [ReaderPage]) { recommendedQueue.append(contentsOf: pages) }
+
+            func following(account: String, request: ReaderRequest) async throws -> ReaderPage {
+                guard !followingQueue.isEmpty else { throw ReaderFailure.unavailable }
+                return followingQueue.removeFirst()
+            }
+
+            func recommended(account: String, request: ReaderRequest) async throws -> ReaderPage {
+                guard !recommendedQueue.isEmpty else { throw ReaderFailure.unavailable }
+                return recommendedQueue.removeFirst()
+            }
+
+            func thread(account: String, postID: String) async throws -> ReaderThread {
+                throw ReaderFailure.unavailable
+            }
+        }
+
+        let source = GapTestSource()
+        // Initial recommended load (20 items) + refresh returning 20 completely disjoint items with a Bottom cursor.
+        await source.enqueueRecommended([
+            makePage(ids: Array((1...20).reversed()), baseOffset: 0, next: "R_OLD", top: "R_TOP_1"),
+            makePage(ids: Array((101...120).reversed()), baseOffset: 1000, next: "R_BOTTOM_2", top: "R_TOP_2")
+        ])
+
+        // Initial following load (20 items: 20..1):
+        // 1. Small incremental refresh (5 brand-new items 25..21, zero overlap, with Bottom cursor) -> NO gap!
+        // 2. Saturated refresh (20 items 45..26, zero overlap, but oldest timestamp <= prior head) -> NO gap!
+        // 3. Genuine chronological jump (20 items 220..201, all strictly newer than prior head) -> 1 gap at "201"!
+        // 4. fillGap("201") returns 6 intermediate items (190..185) + Bottom cursor -> short page clears gap!
+        await source.enqueueFollowing([
+            makePage(ids: Array((1...20).reversed()), baseOffset: 0, next: "F_OLD", top: "F_TOP_1"),
+            makePage(ids: Array((21...25).reversed()), baseOffset: 0, next: "F_SMALL_BOTTOM", top: "F_TOP_2"),
+            makePage(ids: Array((26...45).reversed()), baseOffset: -100, next: "F_OLDER_BOTTOM", top: "F_TOP_3"),
+            makePage(ids: Array((201...220).reversed()), baseOffset: 500, next: "F_REAL_GAP", top: "F_TOP_4"),
+            makePage(ids: Array((185...190).reversed()), baseOffset: 200, next: "F_AFTER_GAP", top: nil)
+        ])
+
+        let store = ReaderStore(source: source, account: "A")
+
+        // 1. Recommended ("For You") algorithmic feed NEVER creates gap banners on refresh.
+        store.choose(.recommended)
+        await store.start(.recommended)
+        precondition(store.recommendedTimeline.entries.count == 20)
+        await store.refresh(.recommended)
+        precondition(store.recommendedTimeline.entries.count == 40)
+        precondition(store.recommendedTimeline.gaps.isEmpty,
+                     "Recommended feed must never spawn '加载中间遗漏帖子' banners on refresh")
+
+        // 2. Following small incremental refresh (e.g. 5 new posts from cursor:Top + seenTweetIds) -> NO gap!
+        store.choose(.following)
+        await store.start(.following)
+        precondition(store.timeline.entries.count == 20)
+        await store.refresh(.following)
+        precondition(store.timeline.entries.count == 25)
+        precondition(store.timeline.gaps.isEmpty,
+                     "Small incremental following refresh must not spawn a false gap banner")
+
+        // 3. Saturated batch whose oldest item is not newer than prior head -> NO gap!
+        await store.refresh(.following)
+        precondition(store.timeline.entries.count == 45)
+        precondition(store.timeline.gaps.isEmpty,
+                     "Refresh batch already overlapping prior head timestamp must not spawn a gap banner")
+
+        // 4. Genuine full-page chronological jump -> creates gap at boundary "201", and fillGap clears it cleanly.
+        await store.refresh(.following)
+        precondition(store.timeline.gaps == ["201": "F_REAL_GAP"],
+                     "Genuine saturated chronological jump should record a single gap cursor")
+        await store.fillGap(after: "201", in: .following)
+        precondition(store.timeline.gaps.isEmpty,
+                     "Short gap-fill page should close the gap instead of chaining banners")
+        let boundaryIndex = store.timeline.entries.firstIndex { $0.id == "201" }!
+        precondition(store.timeline.entries[boundaryIndex + 1].id == "190")
+        precondition(store.timeline.entries[boundaryIndex + 6].id == "185")
+
+        // 5. Direct unit test: applyGap reaching or passing the timestamp below the gap closes it even on a 20-item page.
+        var timeline = ReaderTimeline()
+        try timeline.apply(makePage(ids: Array((1...20).reversed()), baseOffset: 0, next: "TAIL", top: "T1"),
+                           request: .initial, detectGaps: true)
+        try timeline.apply(makePage(ids: Array((201...220).reversed()), baseOffset: 500, next: "GAP_1", top: "T2"),
+                           request: .newer(than: "20", cursor: "T1"), detectGaps: true)
+        precondition(timeline.gaps == ["201": "GAP_1"])
+        try timeline.applyGap(makePage(ids: Array((101...120).reversed()), baseOffset: -100, next: "GAP_2", top: nil),
+                              afterEntryID: "201", detectGaps: true)
+        precondition(timeline.gaps.isEmpty,
+                     "Gap-fill page whose oldest item reaches prior entries must close the gap")
     }
 }

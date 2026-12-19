@@ -42,12 +42,15 @@ final class ReaderXWebLiveModel: ObservableObject {
     func switchAccount(idString: String) {}
     func signOutCurrentAccount() async {}
     func recordPostVisit(_ post: Int) {}
+    func archiveHomeSnapshot(_ capture: Int) -> Bool { false }
     func toggleWatchLater(_ post: Int) -> Bool { false }
     func isWatchLater(_ postID: String) -> Bool { false }
     func authorNote(for handle: String) -> String { "" }
     func saveAuthorNote(_ text: String, for handle: String) {}
     func settingsSheet(exit: @escaping () -> Void) -> Int { 0 }
     func librarySheet(onOpenURL: @escaping @MainActor (URL) -> Void) -> Int { 0 }
+    func historySheet(onOpenURL: @escaping @MainActor (URL) -> Void) -> Int { 0 }
+    func snapshotsSheet(currentEntries: [Int], onOpenURL: @escaping @MainActor (URL) -> Void) -> Int { 0 }
     func signInSheet(onComplete: @escaping @MainActor () -> Void) -> Int { 0 }
     func transfersSheet() -> Int { 0 }
     func reconcileTransfers(active: Bool) async {}
@@ -101,12 +104,15 @@ struct ReaderPreview: View {
     var onSignOut: (() -> Void)? = nil
     var openExternalURL: ((URL) -> Void)? = nil
     var onVisitPost: ((Int) -> Void)? = nil
+    var onHomeSnapshotCaptured: ((Int) -> Bool)? = nil
     var toggleWatchLater: ((Int) -> Bool)? = nil
     var isWatchLater: ((String) -> Bool)? = nil
     var authorNote: ((String) -> String)? = nil
     var saveAuthorNote: ((String, String) -> Void)? = nil
     var settingsSheet: Int = 0
     var librarySheet: (@MainActor (@escaping @MainActor (URL) -> Void) -> Int)? = nil
+    var historySheet: (@MainActor (@escaping @MainActor (URL) -> Void) -> Int)? = nil
+    var snapshotsSheet: (@MainActor ([Int], @escaping @MainActor (URL) -> Void) -> Int)? = nil
     var signInSheet: (@MainActor (@escaping @MainActor () -> Void) -> Int)? = nil
     var transfersSheet: Int = 0
     var body: some View { Text("本地测试 · 预览实例 \(source)") }
