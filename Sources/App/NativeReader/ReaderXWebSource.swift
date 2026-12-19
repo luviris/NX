@@ -53,13 +53,37 @@ enum ReaderXWebCookieSelection {
             for cookie in cookies {
                 let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
                 guard domain == host, cookie.expiresDate.map({ $0 > now }) ?? true, !cookie.value.isEmpty else { continue }
-                if selected[cookie.name] == nil || cookie.path == "/" {
+                if let existing = selected[cookie.name] {
+                    if Self.shouldPrefer(cookie, over: existing) {
+                        selected[cookie.name] = cookie
+                    }
+                } else {
                     selected[cookie.name] = cookie
                 }
             }
             if selected["auth_token"] != nil, selected["ct0"] != nil { return selected }
         }
         return nil
+    }
+
+    private static func shouldPrefer(_ candidate: HTTPCookie, over existing: HTTPCookie) -> Bool {
+        let candidateRoot = candidate.path == "/"
+        let existingRoot = existing.path == "/"
+        if candidateRoot != existingRoot { return candidateRoot }
+        switch (candidate.expiresDate, existing.expiresDate) {
+        case (let lhs?, let rhs?) where lhs != rhs:
+            return lhs > rhs
+        case (nil, _?):
+            return false
+        case (_?, nil):
+            return true
+        default:
+            break
+        }
+        let candidateDotted = candidate.domain.hasPrefix(".")
+        let existingDotted = existing.domain.hasPrefix(".")
+        if candidateDotted != existingDotted { return candidateDotted }
+        return false
     }
 }
 
@@ -126,13 +150,34 @@ enum ReaderXWebRegistryParser {
         return 4
     }
 
-    static func queryIDs(in script: String) -> [String: String] {
+    /// Classic `client-web` persisted operations (`queryId`/`operationName`, snake_case variables).
+    static func legacyQueryIDs(in script: String) -> [String: String] {
         let between = #"\s*,\s*(?:["'`]?operationType["'`]?\s*:\s*["'`](?:query|mutation|subscription)["'`]\s*,\s*)?"#
         let patterns = [
             (#"(?<![\w$])["'`]?queryId["'`]?\s*:\s*["'`]([A-Za-z0-9_-]{16,64})["'`]"# + between + #"["'`]?operationName["'`]?\s*:\s*["'`]([A-Za-z0-9_]+)["'`]"#, 1, 2),
-            (#"(?<![\w$])["'`]?operationName["'`]?\s*:\s*["'`]([A-Za-z0-9_]+)["'`]"# + between + #"["'`]?queryId["'`]?\s*:\s*["'`]([A-Za-z0-9_-]{16,64})["'`]"#, 2, 1),
+            (#"(?<![\w$])["'`]?operationName["'`]?\s*:\s*["'`]([A-Za-z0-9_]+)["'`]"# + between + #"["'`]?queryId["'`]?\s*:\s*["'`]([A-Za-z0-9_-]{16,64})["'`]"#, 2, 1)
+        ]
+        return extractQueryIDs(in: script, patterns: patterns)
+    }
+
+    /// Modern Vite/Relay `x-web` persisted operations (`params:{id,metadata,name}`, camelCase variables).
+    static func relayQueryIDs(in script: String) -> [String: String] {
+        let patterns = [
             (#"(?<![\w$])["'`]?id["'`]?\s*:\s*["'`]([A-Za-z0-9_-]{16,64})["'`]\s*,\s*(?:["'`]?metadata["'`]?\s*:\s*\{[^{}]*\}\s*,\s*)?["'`]?name["'`]?\s*:\s*["'`]([A-Za-z0-9_]+)["'`]"#, 1, 2)
         ]
+        return extractQueryIDs(in: script, patterns: patterns)
+    }
+
+    static func queryIDs(in script: String) -> [String: String] {
+        var operations = relayQueryIDs(in: script)
+        operations.merge(legacyQueryIDs(in: script)) { _, legacy in legacy }
+        return operations
+    }
+
+    private static func extractQueryIDs(
+        in script: String,
+        patterns: [(String, Int, Int)]
+    ) -> [String: String] {
         let fullRange = NSRange(script.startIndex..<script.endIndex, in: script)
         var operations: [String: String] = [:]
         for (pattern, idIndex, nameIndex) in patterns {
@@ -234,6 +279,8 @@ enum ReaderXWebRegistryParser {
 
 struct ReaderXWebRegistry: Codable, Equatable, Sendable {
     var queryIDs: [String: String]
+    var relayQueryIDs: [String: String]
+    var prefersRelayMutations: Bool
     var bearer: String?
     var syncedAt: Date?
     var extraFeatures: [String: Bool]
@@ -241,16 +288,35 @@ struct ReaderXWebRegistry: Codable, Equatable, Sendable {
 
     init(
         queryIDs: [String: String],
+        relayQueryIDs: [String: String] = [:],
+        prefersRelayMutations: Bool = false,
         bearer: String?,
         syncedAt: Date?,
         extraFeatures: [String: Bool] = [:],
         extraVariables: [String: [String: Bool]] = [:]
     ) {
         self.queryIDs = queryIDs
+        self.relayQueryIDs = relayQueryIDs
+        self.prefersRelayMutations = prefersRelayMutations
         self.bearer = bearer
         self.syncedAt = syncedAt
         self.extraFeatures = extraFeatures
         self.extraVariables = extraVariables
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case queryIDs, relayQueryIDs, prefersRelayMutations, bearer, syncedAt, extraFeatures, extraVariables
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        queryIDs = try container.decode([String: String].self, forKey: .queryIDs)
+        relayQueryIDs = try container.decodeIfPresent([String: String].self, forKey: .relayQueryIDs) ?? [:]
+        prefersRelayMutations = try container.decodeIfPresent(Bool.self, forKey: .prefersRelayMutations) ?? false
+        bearer = try container.decodeIfPresent(String.self, forKey: .bearer)
+        syncedAt = try container.decodeIfPresent(Date.self, forKey: .syncedAt)
+        extraFeatures = try container.decodeIfPresent([String: Bool].self, forKey: .extraFeatures) ?? [:]
+        extraVariables = try container.decodeIfPresent([String: [String: Bool]].self, forKey: .extraVariables) ?? [:]
     }
 }
 
@@ -262,8 +328,10 @@ protocol ReaderXWebRegistryStoring: Sendable {
 /// Atomic disk cache for public X web GraphQL query IDs, feature flags and transaction key.
 /// Never stores cookies, session tokens, user IDs or user content.
 final class ReaderXWebBootstrapCache: ReaderXWebRegistryStoring, ReaderXWebTransactionStoring, @unchecked Sendable {
+    private static let currentSchemaVersion = 3
+
     private struct Payload: Codable {
-        var version: Int = 2
+        var version: Int = ReaderXWebBootstrapCache.currentSchemaVersion
         var registry: ReaderXWebRegistry?
         var transaction: ReaderXWebTransactionSnapshot?
     }
@@ -338,7 +406,7 @@ final class ReaderXWebBootstrapCache: ReaderXWebRegistryStoring, ReaderXWebTrans
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let decoded = try? decoder.decode(Payload.self, from: data),
-              decoded.version == 2 else { return nil }
+              decoded.version == Self.currentSchemaVersion else { return nil }
         return decoded
     }
 
@@ -460,6 +528,22 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         "CreateTweet", "DeleteTweet"
     ]
 
+    private static let relayWriteOperations: Set<String> = [
+        "FavoriteTweet", "likeButtonControlUnfavoriteMutation",
+        "CreateRetweet", "retweetButtonUnretweetMutation",
+        "BookmarkAdd", "BookmarkDelete"
+    ]
+
+    private static let defaultRelayQueryIDs: [String: String] = [
+        "SearchByRawQuery": "4wKDHuoq6WAjrJg21z5VAg",
+        "FavoriteTweet": "gWHQmsY1Atd_XuOoMR2v5A",
+        "likeButtonControlUnfavoriteMutation": "jd_5MSDRzKH4MJ3c4BmrqQ",
+        "CreateRetweet": "lBRHQaQKWQwF0eaGzH209w",
+        "retweetButtonUnretweetMutation": "TSIYEnua4u_yleM5nrWzFw",
+        "BookmarkAdd": "9559L3Eb62SZndMSVHIeNw",
+        "BookmarkDelete": "jTTS9lZmxUq-eYwmY8pHiA"
+    ]
+
     private static let defaultQueryIDs: [String: String] = [
         "HomeLatestTimeline": "lAKISuk_McyDUlhS2Zmv4A",
         "HomeTimeline": "Dw2wl35E3OV4X6UlEAf0bg",
@@ -561,6 +645,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
     private struct MutationFailure: Error {
         let writeError: ReaderWriteError
         let status: Int?
+        var isSchemaOrNotFound: Bool = false
     }
 
     private static func isUnavailableOrNotFound(_ error: Error) -> Bool {
@@ -601,6 +686,8 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         self.now = now
         self.sleep = sleep
         var seeded = Self.defaultQueryIDs
+        var seededRelay = Self.defaultRelayQueryIDs
+        var prefersRelay = false
         var resolvedBearer = bearer
         var resolvedSyncedAt: Date? = bearer == nil ? nil : now()
         var extraFeatures: [String: Bool] = [:]
@@ -609,6 +696,10 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             for (name, value) in cached.queryIDs where ReaderXWebRegistryParser.isValidQueryID(value) {
                 seeded[name] = value
             }
+            for (name, value) in cached.relayQueryIDs where ReaderXWebRegistryParser.isValidQueryID(value) {
+                seededRelay[name] = value
+            }
+            prefersRelay = cached.prefersRelayMutations
             if resolvedBearer == nil, let cachedBearer = cached.bearer, !cachedBearer.isEmpty {
                 resolvedBearer = cachedBearer
                 resolvedSyncedAt = cached.syncedAt
@@ -623,9 +714,14 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         }
         for (name, value) in queryIDs where ReaderXWebRegistryParser.isValidQueryID(value) {
             seeded[name] = value
+            if name == Self.searchOperation || (Self.relayWriteOperations.contains(name) && !Self.writeOperations.contains(name)) {
+                seededRelay[name] = value
+            }
         }
         registry = ReaderXWebRegistry(
             queryIDs: seeded,
+            relayQueryIDs: seededRelay,
+            prefersRelayMutations: prefersRelay,
             bearer: resolvedBearer,
             syncedAt: resolvedSyncedAt,
             extraFeatures: extraFeatures,
@@ -649,7 +745,13 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
     }
 
     func clearBootstrapCache() async {
-        registry = ReaderXWebRegistry(queryIDs: Self.defaultQueryIDs, bearer: nil, syncedAt: nil)
+        registry = ReaderXWebRegistry(
+            queryIDs: Self.defaultQueryIDs,
+            relayQueryIDs: Self.defaultRelayQueryIDs,
+            prefersRelayMutations: false,
+            bearer: nil,
+            syncedAt: nil
+        )
         lastForceRefreshAttemptAt = nil
         lastWriteRefreshAttemptAt = nil
         unsupportedOperations.removeAll()
@@ -1106,42 +1208,34 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                 switch action {
                 case .like(let id, let add):
                     guard ReaderMutation.validID(id) else { throw ReaderWriteError.invalid }
-                    _ = try await graphQL(
-                        operation: add ? "FavoriteTweet" : "UnfavoriteTweet",
-                        variables: ["tweet_id": id],
-                        features: nil,
-                        fieldToggles: nil,
-                        session: session,
-                        forcePOST: true,
-                        isMutation: true
+                    try await submitToggleMutation(
+                        legacyOp: add ? "FavoriteTweet" : "UnfavoriteTweet",
+                        legacyVariables: ["tweet_id": id],
+                        relayOp: add ? "FavoriteTweet" : "likeButtonControlUnfavoriteMutation",
+                        relayVariables: ["tweetId": id],
+                        session: session
                     )
                     return nil
                 case .repost(let id, let add):
                     guard ReaderMutation.validID(id) else { throw ReaderWriteError.invalid }
-                    let op = add ? "CreateRetweet" : "DeleteRetweet"
-                    let vars: [String: Any] = add
-                        ? ["tweet_id": id, "dark_request": false]
-                        : ["source_tweet_id": id, "dark_request": false]
-                    _ = try await graphQL(
-                        operation: op,
-                        variables: vars,
-                        features: nil,
-                        fieldToggles: nil,
-                        session: session,
-                        forcePOST: true,
-                        isMutation: true
+                    try await submitToggleMutation(
+                        legacyOp: add ? "CreateRetweet" : "DeleteRetweet",
+                        legacyVariables: add
+                            ? ["tweet_id": id, "dark_request": false]
+                            : ["source_tweet_id": id, "dark_request": false],
+                        relayOp: add ? "CreateRetweet" : "retweetButtonUnretweetMutation",
+                        relayVariables: ["tweetId": id],
+                        session: session
                     )
                     return nil
                 case .bookmark(let id, let add):
                     guard ReaderMutation.validID(id) else { throw ReaderWriteError.invalid }
-                    _ = try await graphQL(
-                        operation: add ? "CreateBookmark" : "DeleteBookmark",
-                        variables: ["tweet_id": id],
-                        features: nil,
-                        fieldToggles: nil,
-                        session: session,
-                        forcePOST: true,
-                        isMutation: true
+                    try await submitToggleMutation(
+                        legacyOp: add ? "CreateBookmark" : "DeleteBookmark",
+                        legacyVariables: ["tweet_id": id],
+                        relayOp: add ? "BookmarkAdd" : "BookmarkDelete",
+                        relayVariables: ["tweetId": id],
+                        session: session
                     )
                     return nil
                 case .deletePost(let id):
@@ -1261,6 +1355,57 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         }
     }
 
+    private func submitToggleMutation(
+        legacyOp: String,
+        legacyVariables: [String: Any],
+        relayOp: String,
+        relayVariables: [String: Any],
+        session: ReaderXWebSession
+    ) async throws {
+        // Ensure initial bootstrap has populated prefersRelayMutations before picking the primary protocol.
+        if registry.bearer == nil || registry.syncedAt == nil {
+            _ = try? await ensureRegistry(session: session, force: false)
+        }
+        let preferRelay = registry.prefersRelayMutations
+        let attempts: [(op: String, vars: [String: Any], useRelay: Bool)] = preferRelay
+            ? [(relayOp, relayVariables, true), (legacyOp, legacyVariables, false)]
+            : [(legacyOp, legacyVariables, false), (relayOp, relayVariables, true)]
+
+        var lastError: Error?
+        for (index, attempt) in attempts.enumerated() {
+            do {
+                _ = try await graphQL(
+                    operation: attempt.op,
+                    variables: attempt.vars,
+                    features: nil,
+                    fieldToggles: nil,
+                    session: session,
+                    forcePOST: true,
+                    isMutation: true,
+                    useRelayQueryID: attempt.useRelay
+                )
+                return
+            } catch {
+                lastError = error
+                let isLast = index == attempts.count - 1
+                guard !isLast, Self.shouldFallbackMutationVariant(after: error) else {
+                    throw error
+                }
+            }
+        }
+        if let lastError { throw lastError }
+    }
+
+    private static func shouldFallbackMutationVariant(after error: Error) -> Bool {
+        if let mutation = error as? MutationFailure {
+            return mutation.isSchemaOrNotFound
+        }
+        if let http = error as? HTTPFailure {
+            return http.status == 404 || http.status == 422
+        }
+        return false
+    }
+
     private func mapWriteResponse(status: Int, data: Data) throws {
         let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         let errors = object?["errors"] as? [[String: Any]] ?? []
@@ -1271,13 +1416,18 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             if !(200..<300).contains(status) {
                 throw MutationFailure(writeError: specific, status: status)
             }
+            // Some REST/card endpoints return HTTP 200 with a top-level errors array on failure.
+            if object?["id_str"] == nil && object?["card"] == nil && object?["card_uri"] == nil
+                && object?["media_id_string"] == nil && object?["media_id"] == nil {
+                throw MutationFailure(writeError: specific, status: status)
+            }
         }
         switch status {
         case 200..<300: return
         case 401: throw MutationFailure(writeError: .authorization, status: status)
         case 403:
-            let codes = Set(errors.compactMap { $0["code"] as? Int })
-            if !codes.isDisjoint(with: [32, 64, 239, 326, 353]) {
+            let codes = Self.extractErrorCodes(from: errors)
+            if !codes.isDisjoint(with: [27, 32, 64, 89, 99, 215, 239, 326, 353, 392]) {
                 throw MutationFailure(writeError: .authorization, status: status)
             }
             throw MutationFailure(writeError: .rejected, status: status)
@@ -1315,9 +1465,12 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             variables["conversation_control"] = ["mode": mode]
         }
         if payload.pollOptions.count >= 2 {
-            if let cardURI = try? await createPollCard(options: payload.pollOptions, durationMinutes: payload.pollDurationMinutes, session: session) {
-                variables["card_uri"] = cardURI
-            }
+            let cardURI = try await createPollCard(
+                options: payload.pollOptions,
+                durationMinutes: payload.pollDurationMinutes,
+                session: session
+            )
+            variables["card_uri"] = cardURI
         }
         let response = try await graphQL(
             operation: "CreateTweet",
@@ -1898,11 +2051,13 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         fieldToggles: String?,
         session: ReaderXWebSession,
         forcePOST: Bool = false,
-        isMutation: Bool = false
+        isMutation: Bool = false,
+        useRelayQueryID: Bool = false
     ) async throws -> [String: Any] {
         var remainingSchemaHeals = 2
         var allowRefresh = true
         var forceRefreshNext = false
+        var didRefreshRegistry = false
         var dynamicFeaturesBase = features
         let entryTime = now()
         if isBucketBlocked(operation, at: entryTime) {
@@ -1914,12 +2069,16 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         }
         while true {
             let current: ReaderXWebRegistry
+            let wasForcedRefresh = forceRefreshNext
             do {
                 current = try await ensureRegistry(
                     session: session,
                     force: forceRefreshNext,
                     requiredOperation: forceRefreshNext ? operation : nil
                 )
+                if wasForcedRefresh {
+                    didRefreshRegistry = true
+                }
             } catch let http as HTTPFailure where http.failure == .forbidden || http.failure == .limited {
                 throw http
             } catch ReaderFailure.forbidden {
@@ -1931,8 +2090,16 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                 current = registry
             }
             forceRefreshNext = false
+            let resolvedQueryID: String?
+            if useRelayQueryID {
+                resolvedQueryID = current.relayQueryIDs[operation] ?? Self.defaultRelayQueryIDs[operation]
+            } else if operation == Self.searchOperation {
+                resolvedQueryID = current.relayQueryIDs[operation] ?? current.queryIDs[operation]
+            } else {
+                resolvedQueryID = current.queryIDs[operation]
+            }
             guard let bearer = current.bearer, !bearer.isEmpty,
-                  let queryID = current.queryIDs[operation],
+                  let queryID = resolvedQueryID,
                   ReaderXWebRegistryParser.isValidQueryID(queryID) else {
                 throw ReaderFailure.unavailable
             }
@@ -2006,10 +2173,13 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                 }
             }
 
-            let retryable = [404, 422].contains(http.statusCode) || isQueryError(object)
+            let isEmptyAuthless403 = isMutation
+                && http.statusCode == 403
+                && ((object?["errors"] as? [[String: Any]])?.isEmpty != false)
+            let retryable = [404, 422].contains(http.statusCode) || isQueryError(object) || isEmptyAuthless403
             if retryable, allowRefresh {
                 let currentNow = now()
-                let isWriteOp = isMutation || Self.writeOperations.contains(operation)
+                let isWriteOp = isMutation || Self.writeOperations.contains(operation) || Self.relayWriteOperations.contains(operation)
                 let lastRefresh = isWriteOp ? lastWriteRefreshAttemptAt : lastForceRefreshAttemptAt
                 let cooldown = isWriteOp ? min(policy.registryRefreshCooldown, 60) : policy.registryRefreshCooldown
                 let canForceRefresh = !isBucketBlocked(Self.bootstrapBucket, at: currentNow)
@@ -2040,7 +2210,8 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                     status: http.statusCode,
                     rawData: data,
                     response: http,
-                    mutationOperation: isMutation ? operation : nil
+                    mutationOperation: isMutation ? operation : nil,
+                    didRefreshRegistry: didRefreshRegistry
                 )
             } catch let failure as HTTPFailure where failure.failure == .limited && http.statusCode != 429 {
                 recordBodyRateLimit(bucket: operation, response: http)
@@ -2104,6 +2275,21 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         }
     }
 
+    private func observeRotatedCSRF(
+        in response: HTTPURLResponse,
+        baseSession: ReaderXWebSession,
+        currentToken: String
+    ) async -> String? {
+        guard let freshToken = Self.extractRotatedCSRFToken(from: response),
+              freshToken != currentToken else {
+            return nil
+        }
+        rotatedCSRFSource = baseSession.csrfToken
+        rotatedCSRFToken = freshToken
+        await sessions.updateCSRFToken(freshToken)
+        return freshToken
+    }
+
     private func sendWithCSRFRetry(
         bucket: String,
         session: ReaderXWebSession,
@@ -2113,18 +2299,17 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         let initialSession = effectiveSession(session)
         let firstRequest = try await buildRequest(initialSession)
         let (data, response) = try await sendGoverned(firstRequest, bucket: bucket, exemptFromPacing: exemptFromPacing)
+        let rotated = await observeRotatedCSRF(in: response, baseSession: session, currentToken: initialSession.csrfToken)
         guard response.statusCode == 403,
               Self.responseContainsCSRFError(data),
-              let freshToken = Self.extractRotatedCSRFToken(from: response),
-              freshToken != initialSession.csrfToken else {
+              rotated != nil else {
             return (data, response)
         }
-        rotatedCSRFSource = session.csrfToken
-        rotatedCSRFToken = freshToken
-        await sessions.updateCSRFToken(freshToken)
         let refreshedSession = effectiveSession(session)
         let retryRequest = try await buildRequest(refreshedSession)
-        return try await sendGoverned(retryRequest, bucket: bucket, exemptFromPacing: true)
+        let (retryData, retryResponse) = try await sendGoverned(retryRequest, bucket: bucket, exemptFromPacing: true)
+        _ = await observeRotatedCSRF(in: retryResponse, baseSession: session, currentToken: refreshedSession.csrfToken)
+        return (retryData, retryResponse)
     }
 
     private func makeRequest(
@@ -2224,24 +2409,43 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         }
     }
 
+    private static func extractErrorCodes(from errors: [[String: Any]]) -> Set<Int> {
+        var codes = Set<Int>()
+        for error in errors {
+            if let code = error["code"] as? Int {
+                codes.insert(code)
+            } else if let str = error["code"] as? String, let code = Int(str) {
+                codes.insert(code)
+            }
+            if let ext = error["extensions"] as? [String: Any] {
+                if let code = ext["code"] as? Int {
+                    codes.insert(code)
+                } else if let str = ext["code"] as? String, let code = Int(str) {
+                    codes.insert(code)
+                }
+            }
+        }
+        return codes
+    }
+
     private static func isIdempotentMutationSuccess(
         errors: [[String: Any]],
         operation: String
     ) -> Bool {
-        let codes = Set(errors.compactMap { $0["code"] as? Int })
+        let codes = extractErrorCodes(from: errors)
         let messages = errors.compactMap { ($0["message"] as? String)?.lowercased() }
         switch operation {
         case "FavoriteTweet":
             return codes.contains(139) || messages.contains { $0.contains("already favorited") }
         case "CreateRetweet":
             return codes.contains(327) || messages.contains { $0.contains("already retweeted") }
-        case "CreateBookmark":
-            return messages.contains { $0.contains("already bookmarked") }
-        case "UnfavoriteTweet":
+        case "CreateBookmark", "BookmarkAdd":
+            return codes.contains(405) || messages.contains { $0.contains("already bookmarked") }
+        case "UnfavoriteTweet", "likeButtonControlUnfavoriteMutation":
             return messages.contains { $0.contains("not favorited") || $0.contains("already unfavorited") }
-        case "DeleteRetweet":
+        case "DeleteRetweet", "retweetButtonUnretweetMutation":
             return messages.contains { $0.contains("not retweeted") || $0.contains("already unretweeted") }
-        case "DeleteBookmark":
+        case "DeleteBookmark", "BookmarkDelete":
             return messages.contains { $0.contains("not bookmarked") || $0.contains("bookmark does not exist") }
         default:
             return false
@@ -2252,15 +2456,19 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         _ errors: [[String: Any]],
         operation: String?
     ) -> ReaderWriteError? {
-        let codes = Set(errors.compactMap { $0["code"] as? Int })
+        let codes = extractErrorCodes(from: errors)
         let messages = errors.compactMap { ($0["message"] as? String)?.lowercased() }
-        if !codes.isDisjoint(with: [32, 64, 239, 326, 353]) {
+        let extNames = Set(errors.compactMap { (($0["extensions"] as? [String: Any])?["name"] as? String)?.lowercased() })
+        if !codes.isDisjoint(with: [27, 32, 64, 89, 99, 215, 239, 326, 353, 392])
+            || !extNames.isDisjoint(with: ["authorizationerror", "accessdeniedbybouncer"]) {
             return .authorization
         }
-        if !codes.isDisjoint(with: [88, 185, 344]) {
+        if !codes.isDisjoint(with: [88, 143, 161, 185, 205, 344, 501])
+            || extNames.contains("ratelimitexceeded") {
             return .limited
         }
-        if codes.contains(226) || messages.contains(where: { $0.contains("automated") }) {
+        if !codes.isDisjoint(with: [225, 226, 227, 228, 283, 292, 381, 382, 429])
+            || messages.contains(where: { $0.contains("automated") }) {
             return .antiAutomation
         }
         if codes.contains(187) || messages.contains(where: { $0.contains("duplicate") }) {
@@ -2269,10 +2477,12 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         if codes.contains(186) || messages.contains(where: { $0.contains("bit shorter") || $0.contains("too long") }) {
             return .tooLong
         }
-        if codes.contains(433) || messages.contains(where: { $0.contains("restricted who can reply") || $0.contains("reply") && $0.contains("not allowed") }) {
+        if !codes.isDisjoint(with: [432, 433, 444, 499])
+            || messages.contains(where: { $0.contains("restricted who can reply") || ($0.contains("reply") && $0.contains("not allowed")) }) {
             return .replyRestricted
         }
-        if !codes.isDisjoint(with: [136, 144, 179, 385]) {
+        if !codes.isDisjoint(with: [34, 50, 63, 108, 111, 136, 142, 144, 168, 179, 328, 385, 406, 421, 422, 425, 442, 451, 456, 460, 461, 462, 463, 465, 496])
+            || extNames.contains("genericnotfound") {
             return .unavailableTarget
         }
         if !codes.isDisjoint(with: [158, 160, 162, 386]) {
@@ -2284,26 +2494,65 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         return nil
     }
 
+    private static func hasNonEmptyMutationData(
+        _ dataMap: [String: Any]?,
+        operation: String
+    ) -> Bool {
+        guard let dataMap, !dataMap.isEmpty else { return false }
+        if operation == "CreateTweet" || operation == "CreateNoteTweet" {
+            return extractCreatedTweetID(from: ["data": dataMap]) != nil
+        }
+        func containsValue(_ node: Any) -> Bool {
+            if node is NSNull { return false }
+            if let dict = node as? [String: Any] {
+                return dict.values.contains { containsValue($0) }
+            }
+            if let array = node as? [Any] {
+                return !array.isEmpty
+            }
+            return true
+        }
+        return dataMap.values.contains { containsValue($0) }
+    }
+
     private func decode(
         _ object: [String: Any]?,
         status: Int,
         rawData: Data? = nil,
         response: HTTPURLResponse? = nil,
-        mutationOperation: String? = nil
+        mutationOperation: String? = nil,
+        didRefreshRegistry: Bool = false
     ) throws -> [String: Any] {
         if let mutationOperation, !(200...299).contains(status) {
+            let schemaMismatch = status == 404 || status == 422 || isQueryError(object)
             if let errors = object?["errors"] as? [[String: Any]], !errors.isEmpty,
                let classified = Self.classifyMutationErrors(errors, operation: mutationOperation) {
-                throw MutationFailure(writeError: classified, status: status)
+                throw MutationFailure(
+                    writeError: classified,
+                    status: status,
+                    isSchemaOrNotFound: schemaMismatch && classified == .rejected
+                )
             }
-            if status == 401 || status == 403 {
+            if status == 401 {
                 throw MutationFailure(writeError: .authorization, status: status)
+            }
+            if status == 403 {
+                // If /home succeeded with 200 right before this retry, cookies are valid and an
+                // empty-body 403 indicates edge/anti-automation rejection rather than sign-out.
+                throw MutationFailure(
+                    writeError: didRefreshRegistry ? .antiAutomation : .authorization,
+                    status: status
+                )
             }
             if status == 429 {
                 throw MutationFailure(writeError: .limited, status: 429)
             }
             if (400..<500).contains(status) {
-                throw MutationFailure(writeError: .rejected, status: status)
+                throw MutationFailure(
+                    writeError: .rejected,
+                    status: status,
+                    isSchemaOrNotFound: schemaMismatch
+                )
             }
             throw MutationFailure(writeError: .unknown, status: status)
         }
@@ -2327,16 +2576,20 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                 if Self.isIdempotentMutationSuccess(errors: errors, operation: mutationOperation) {
                     return object
                 }
-                if mutationOperation == "CreateTweet" && Self.extractCreatedTweetID(from: object) != nil {
+                if Self.hasNonEmptyMutationData(dataMap, operation: mutationOperation) {
                     return object
                 }
-                if !hasData, let classified = Self.classifyMutationErrors(errors, operation: mutationOperation) {
-                    throw MutationFailure(writeError: classified, status: status)
+                if let classified = Self.classifyMutationErrors(errors, operation: mutationOperation) {
+                    throw MutationFailure(
+                        writeError: classified,
+                        status: status,
+                        isSchemaOrNotFound: isQueryError(object) && classified == .rejected
+                    )
                 }
             }
             if !hasData {
-                let codes = Set(errors.compactMap { $0["code"] as? Int })
-                if !codes.isDisjoint(with: [32, 64, 239, 326, 353]) {
+                let codes = Self.extractErrorCodes(from: errors)
+                if !codes.isDisjoint(with: [27, 32, 64, 89, 99, 215, 239, 326, 353, 392]) {
                     throw HTTPFailure(failure: .forbidden, status: status)
                 }
                 if codes.contains(88) {
@@ -2428,6 +2681,8 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             throw HTTPFailure(failure: failure, status: homeResponse.statusCode)
         }
 
+        _ = await observeRotatedCSRF(in: homeResponse, baseSession: session, currentToken: activeSession.csrfToken)
+
         var dynamicIndices: [Int]?
         var seededTransactionWithDynamicIndices = false
         if let ondemandURL = ReaderXWebTransactionParser.ondemandScriptURL(in: html) {
@@ -2445,7 +2700,9 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         let hasXWebScripts = queue.contains { $0.path.contains("/x-web/") }
         var seen = Set<URL>()
         var ids = registry.queryIDs
-        var discovered = ReaderXWebRegistryParser.queryIDs(in: html)
+        var relayIDs = registry.relayQueryIDs
+        var discoveredLegacy = ReaderXWebRegistryParser.legacyQueryIDs(in: html)
+        var discoveredRelay = ReaderXWebRegistryParser.relayQueryIDs(in: html)
         var discoveredBearer = ReaderXWebRegistryParser.bearer(in: html)
         while !queue.isEmpty, seen.count < 48 {
             if Task.isCancelled { break }
@@ -2457,7 +2714,8 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             guard let (data, response) = try? await transport.send(request),
                   (200...299).contains(response.statusCode),
                   let script = String(data: data, encoding: .utf8) else { continue }
-            discovered.merge(ReaderXWebRegistryParser.queryIDs(in: script)) { _, new in new }
+            discoveredLegacy.merge(ReaderXWebRegistryParser.legacyQueryIDs(in: script)) { _, new in new }
+            discoveredRelay.merge(ReaderXWebRegistryParser.relayQueryIDs(in: script)) { _, new in new }
             if discoveredBearer == nil {
                 discoveredBearer = ReaderXWebRegistryParser.bearer(in: script)
             }
@@ -2483,15 +2741,23 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             }
             let hasAllCoreOps = Self.coreOperations.allSatisfy { op in
                 if op == "UserRepliesTimeline" {
-                    return discovered["UserRepliesTimeline"] != nil || discovered["UserTweetsAndReplies"] != nil
+                    return discoveredLegacy["UserRepliesTimeline"] != nil || discoveredLegacy["UserTweetsAndReplies"] != nil
                 }
-                return discovered[op] != nil
+                if op == Self.searchOperation {
+                    return discoveredRelay[op] != nil || discoveredLegacy[op] != nil
+                }
+                return discoveredLegacy[op] != nil
             }
-            let hasAllWriteOps = Self.writeOperations.allSatisfy { discovered[$0] != nil }
-            let hasTargetOp = requiredOperation.map { discovered[$0] != nil } ?? true
+            let hasAllLegacyWriteOps = Self.writeOperations.allSatisfy { discoveredLegacy[$0] != nil }
+            let hasAllRelayWriteOps = Self.relayWriteOperations.allSatisfy { discoveredRelay[$0] != nil }
+            let hasTargetOp = requiredOperation.map {
+                discoveredLegacy[$0] != nil || discoveredRelay[$0] != nil
+            } ?? true
             let hasTxIndices = dynamicIndices != nil || !hasXWebScripts
+            let hasWriteCoverage = hasAllLegacyWriteOps || (hasXWebScripts && hasAllRelayWriteOps)
             if (discoveredBearer ?? registry.bearer) != nil,
-               hasAllCoreOps, hasAllWriteOps, hasTargetOp, hasTxIndices {
+               hasTargetOp, hasTxIndices,
+               (hasAllCoreOps && hasWriteCoverage) || (hasXWebScripts && hasAllRelayWriteOps) {
                 break
             }
             for next in ReaderXWebRegistryParser.scriptURLs(in: script, relativeTo: url) where !seen.contains(next) {
@@ -2509,12 +2775,30 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         }
 
         var updatedExtraVars = registry.extraVariables
-        for (op, newID) in discovered where ids[op] != newID {
+        for (op, newID) in discoveredLegacy where ids[op] != newID {
+            updatedExtraVars.removeValue(forKey: op)
+            unsupportedOperations.removeValue(forKey: op)
+        }
+        for (op, newID) in discoveredRelay where relayIDs[op] != newID {
             updatedExtraVars.removeValue(forKey: op)
             unsupportedOperations.removeValue(forKey: op)
         }
         let updatedExtraFeatures = registry.extraFeatures.count >= 48 ? [:] : registry.extraFeatures
-        ids.merge(discovered) { _, new in new }
+        // Keep legacy `client-web` and Relay `x-web` query IDs strictly segregated so Relay
+        // operations (which use camelCase variables such as `tweetId` / `screenName`) never
+        // overwrite legacy snake_case endpoints.
+        ids.merge(discoveredLegacy) { _, new in new }
+        relayIDs.merge(discoveredRelay) { _, new in new }
+        let foundLegacyWrite = Self.writeOperations.contains { discoveredLegacy[$0] != nil }
+        let foundRelayWrite = Self.relayWriteOperations.contains { discoveredRelay[$0] != nil }
+        let prefersRelayMutations: Bool
+        if foundLegacyWrite {
+            prefersRelayMutations = false
+        } else if foundRelayWrite {
+            prefersRelayMutations = true
+        } else {
+            prefersRelayMutations = registry.prefersRelayMutations
+        }
         guard let bearer = discoveredBearer ?? registry.bearer, !bearer.isEmpty else {
             let elapsed = Int(max(0, ProcessInfo.processInfo.systemUptime - started) * 1000)
             diagnostics?.record(operation: .bootstrap, elapsedMs: elapsed,
@@ -2525,6 +2809,8 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         diagnostics?.record(operation: .bootstrap, elapsedMs: elapsed, outcome: .succeeded(cacheHit: false))
         return ReaderXWebRegistry(
             queryIDs: ids,
+            relayQueryIDs: relayIDs,
+            prefersRelayMutations: prefersRelayMutations,
             bearer: bearer,
             syncedAt: now(),
             extraFeatures: updatedExtraFeatures,
@@ -2541,7 +2827,8 @@ enum ReaderXWebParsing {
     }
 
     static func user(from payload: [String: Any]) throws -> (String, ReaderPost.Author, ReaderProfileDetails) {
-        guard let result = object(payload, "data", "user", "result"),
+        guard let result = object(payload, "data", "user", "result")
+            ?? object(payload, "data", "user_result_by_screen_name", "result"),
               let id = result["rest_id"] as? String, !id.isEmpty else {
             throw ReaderFailure.unavailable
         }
@@ -3054,7 +3341,8 @@ enum ReaderXWebParsing {
         let author = parseAuthor(node)
 
         if depth < 1,
-           let retweet = legacy["retweeted_status_result"] as? [String: Any],
+           let retweet = (node["retweeted_status_result"] as? [String: Any])
+            ?? (legacy["retweeted_status_result"] as? [String: Any]),
            let innerRaw = retweet["result"] as? [String: Any],
            let inner = parseTweet(innerRaw, depth: depth + 1) {
             return ParsedTweet(entryID: id, post: inner.post,

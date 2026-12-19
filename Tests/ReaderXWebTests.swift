@@ -113,6 +113,8 @@ enum ReaderXWebTests {
         try await mutationErrorsAndIdempotentResponsesMapCleanly()
         try await csrfRotationOn403Code353RetriesAndPersists()
         try await pollCardPrefersCardURIAndOmitsTransactionHeaderOnCaps()
+        try await xWebRelayIsolationAndDualProtocolMutationFallback()
+        try await mutationNullDataExtensionsCodesAndEmpty403Recovery()
     }
 
     private static func notifications() throws {
@@ -2131,12 +2133,15 @@ enum ReaderXWebTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         let cacheURL = dir.appendingPathComponent("bootstrap.json")
 
-        // Verify legacy v1 cache file is ignored so stale broken transaction keys auto-refresh.
+        // Verify legacy v1 and v2 cache files are ignored so stale/poisoned caches auto-refresh.
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try Data(#"{"version":1,"registry":{"queryIDs":{"FavoriteTweet":"STALE_V1_QID_12345"},"bearer":"old","extraFeatures":{},"extraVariables":{}}}"#.utf8)
-            .write(to: cacheURL)
+        for staleVersion in [1, 2] {
+            try Data(#"{"version":\#(staleVersion),"registry":{"queryIDs":{"FavoriteTweet":"STALE_QID_12345678"},"bearer":"old","extraFeatures":{},"extraVariables":{}}}"#.utf8)
+                .write(to: cacheURL)
+            let staleCache = ReaderXWebBootstrapCache(url: cacheURL)
+            precondition(staleCache.loadRegistry() == nil)
+        }
         let cache = ReaderXWebBootstrapCache(url: cacheURL)
-        precondition(cache.loadRegistry() == nil)
 
         let transport = ReaderXWebFixtureTransport([
             "home": (200, homeHTML),
@@ -2353,6 +2358,270 @@ enum ReaderXWebTests {
         let voteReq = try require(capsReqs.first, "vote req")
         precondition(voteReq.url?.host == "caps.x.com")
         precondition(voteReq.value(forHTTPHeaderField: "x-client-transaction-id") == nil)
+    }
+
+    private static func xWebRelayIsolationAndDualProtocolMutationFallback() async throws {
+        // 1. Bootstrap from pure x-web Relay bundles must NEVER poison legacy queryIDs
+        //    (e.g. UserByScreenName / TweetDetail / FavoriteTweet) while routing mutations
+        //    through live Relay operations with camelCase `tweetId`.
+        let keyBytes = Array(UInt8(0)..<UInt8(48))
+        let rows = (0..<16).map { row in
+            (0..<11).map { column in String(10 + row + column * 10) }.joined(separator: " ")
+        }
+        let path = "M 10,30 C " + rows.joined(separator: " C ")
+        let encodedKey = Data(keyBytes).base64EncodedString()
+        let frames = (0..<4).map { index in
+            #"<svg id="loading-x-anim-\#(index)"><g><path d="M 0 0"/><path d="\#(path)"/></g></svg>"#
+        }.joined()
+        let token = "AAAAAAAAAAAAAAAAAAAA" + String(repeating: "R", count: 44)
+        let homeHTML = """
+        <meta name="twitter-site-verification" content="\(encodedKey)">
+        \(frames)
+        <script src="https://abs.twimg.com/x-web/x-web/entry-client-logged-in-relay.js"></script>
+        """
+        let entryJS = #"""
+        import "./assets/startup-relay-1.js";
+        import "./assets/startup-dynamic-relay.js";
+        import "./assets/deed-actions-relay.js";
+        """#
+        let startupJS = """
+        const auth = "Bearer \(token)";
+        params:{id:`RELAY_USER_QID_123456`,metadata:{},name:`UserByScreenName`,operationKind:`query`};
+        params:{id:`RELAY_DETAIL_QID_1234`,metadata:{},name:`TweetDetail`,operationKind:`query`};
+        """
+        let startupDynamicJS = #"""
+        function nc(){return eve??=W(()=>import(`./tx-relay-999.js`).then(e=>e.default()))}
+        function $0e(e){return async function(t,n){if(t.headers.has(`x-client-transaction-id`))return n(t)}}
+        """#
+        let deedJS = #"""
+        params:{id:`RELAY_FAV_QID_1234567`,metadata:{},name:`FavoriteTweet`,operationKind:`mutation`};
+        params:{id:`RELAY_UNFAV_QID_12345`,metadata:{},name:`likeButtonControlUnfavoriteMutation`,operationKind:`mutation`};
+        params:{id:`RELAY_RT_QID_12345678`,metadata:{},name:`CreateRetweet`,operationKind:`mutation`};
+        params:{id:`RELAY_UNRT_QID_123456`,metadata:{},name:`retweetButtonUnretweetMutation`,operationKind:`mutation`};
+        params:{id:`RELAY_BM_ADD_QID_1234`,metadata:{},name:`BookmarkAdd`,operationKind:`mutation`};
+        params:{id:`RELAY_BM_DEL_QID_1234`,metadata:{},name:`BookmarkDelete`,operationKind:`mutation`};
+        """#
+        let txJS = #"var[ce,X]=[f(e[13],16),g(h(f(e[12],16),f(e[14],16)),f(e[30],16))];"#
+        let userJSON = #"{"data":{"user":{"result":{"rest_id":"42","legacy":{"name":"Alice","screen_name":"alice"}}}}}"#
+        let userTweetsJSON = #"{"data":{"user":{"result":{"timeline":{"timeline":{"instructions":[]}}}}}}"#
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nx-relay-iso-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ReaderXWebBootstrapCache(url: dir.appendingPathComponent("bootstrap.json"))
+
+        let relayTransport = ReaderXWebFixtureTransport([
+            "home": (200, homeHTML),
+            "entry-client-logged-in-relay.js": (200, entryJS),
+            "startup-relay-1.js": (200, startupJS),
+            "startup-dynamic-relay.js": (200, startupDynamicJS),
+            "deed-actions-relay.js": (200, deedJS),
+            "tx-relay-999.js": (200, txJS),
+            "UserByScreenName": (200, userJSON),
+            "UserTweets": (200, userTweetsJSON),
+            "FavoriteTweet": (200, #"{"data":{"favorite_tweet":"Done"}}"#),
+            "likeButtonControlUnfavoriteMutation": (200, #"{"data":{"unfavorite_tweet":"Done"}}"#),
+            "CreateRetweet": (200, #"{"data":{"create_retweet":{"retweet_results":{"result":{"rest_id":"99"}}}}}"#),
+            "retweetButtonUnretweetMutation": (200, #"{"data":{"unretweet":{"source_tweet_results":{"result":{"rest_id":"101"}}}}}"#),
+            "BookmarkAdd": (200, #"{"data":{"tweet_bookmark_put":"Done"}}"#),
+            "BookmarkDelete": (200, #"{"data":{"tweet_bookmark_delete":"Done"}}"#)
+        ])
+        let relaySource = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: relayTransport,
+            storage: cache,
+            policy: .testing
+        )
+        _ = try await relaySource.submitSessionMutation(.like("101", true))
+        _ = try await relaySource.submitSessionMutation(.like("101", false))
+        _ = try await relaySource.submitSessionMutation(.repost("101", true))
+        _ = try await relaySource.submitSessionMutation(.repost("101", false))
+        _ = try await relaySource.submitSessionMutation(.bookmark("101", true))
+        _ = try await relaySource.submitSessionMutation(.bookmark("101", false))
+        _ = try await relaySource.browse(.profile("alice", tab: .posts), cursor: nil)
+
+        let saved = try require(cache.loadRegistry(), "saved registry")
+        precondition(saved.prefersRelayMutations == true)
+        precondition(saved.queryIDs["UserByScreenName"] != "RELAY_USER_QID_123456")
+        precondition(saved.queryIDs["TweetDetail"] != "RELAY_DETAIL_QID_1234")
+        precondition(saved.queryIDs["FavoriteTweet"] != "RELAY_FAV_QID_1234567")
+        precondition(saved.relayQueryIDs["FavoriteTweet"] == "RELAY_FAV_QID_1234567")
+        precondition(saved.relayQueryIDs["BookmarkAdd"] == "RELAY_BM_ADD_QID_1234")
+
+        let relayReqs = await relayTransport.requests()
+        for op in [
+            "FavoriteTweet", "likeButtonControlUnfavoriteMutation",
+            "CreateRetweet", "retweetButtonUnretweetMutation",
+            "BookmarkAdd", "BookmarkDelete"
+        ] {
+            let req = try require(relayReqs.first { $0.url?.lastPathComponent == op }, "req for \(op)")
+            let body = try require(req.httpBody, "body for \(op)")
+            let json = try require(try JSONSerialization.jsonObject(with: body) as? [String: Any], "json for \(op)")
+            let vars = try require(json["variables"] as? [String: Any], "vars for \(op)")
+            precondition(vars["tweetId"] as? String == "101", "Expected camelCase tweetId for \(op)")
+            precondition(vars["tweet_id"] == nil, "Must not send snake_case tweet_id to Relay \(op)")
+        }
+        let profileReq = try require(relayReqs.first { $0.url?.lastPathComponent == "UserByScreenName" }, "profile req")
+        precondition(profileReq.url?.path.contains("RELAY_USER_QID_123456") == false)
+
+        // 2. Legacy-first mode falls back automatically to live Relay mutation on HTTP 404,
+        //    and does NOT fall back redundantly on non-schema errors like rate-limit 429.
+        let fallbackTransport = ReaderXWebFixtureTransport([
+            "UnfavoriteTweet": (404, ""),
+            "likeButtonControlUnfavoriteMutation": (200, #"{"data":{"unfavorite_tweet":"Done"}}"#),
+            "CreateBookmark": (404, ""),
+            "BookmarkAdd": (200, #"{"data":{"tweet_bookmark_put":"Done"}}"#),
+            "DeleteRetweet": (404, ""),
+            "retweetButtonUnretweetMutation": (200, #"{"data":{"unretweet":{}}}"#),
+            "FavoriteTweet": (429, #"{"errors":[{"code":88,"message":"Rate limit"}]}"#)
+        ])
+        let fallbackSource = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: fallbackTransport,
+            bearer: "fixture-bearer",
+            policy: .testing
+        )
+        _ = try await fallbackSource.submitSessionMutation(.like("202", false))
+        _ = try await fallbackSource.submitSessionMutation(.bookmark("202", true))
+        _ = try await fallbackSource.submitSessionMutation(.repost("202", false))
+        do {
+            _ = try await fallbackSource.submitSessionMutation(.like("202", true))
+            preconditionFailure("Expected .limited on 429")
+        } catch ReaderWriteError.limited {}
+        let fbReqs = await fallbackTransport.requests()
+        precondition(fbReqs.contains { $0.url?.lastPathComponent == "likeButtonControlUnfavoriteMutation" })
+        precondition(fbReqs.contains { $0.url?.lastPathComponent == "BookmarkAdd" })
+        precondition(fbReqs.contains { $0.url?.lastPathComponent == "retweetButtonUnretweetMutation" })
+        precondition(fbReqs.filter { $0.url?.lastPathComponent == "FavoriteTweet" }.count == 1)
+    }
+
+    private static func mutationNullDataExtensionsCodesAndEmpty403Recovery() async throws {
+        // 1. HTTP 200 with null/empty mutation fields + errors must throw the classified error (never silently succeed).
+        let nullErrorCases: [(ReaderMutation, String, String, ReaderWriteError)] = [
+            (.like("301", true), "FavoriteTweet",
+             #"{"data":{"favorite_tweet":null},"errors":[{"extensions":{"code":283},"message":"blocked"}]}"#,
+             .antiAutomation),
+            (.repost("301", true), "CreateRetweet",
+             #"{"data":{"create_retweet":{"retweet_results":{}}},"errors":[{"code":226,"message":"automated"}]}"#,
+             .antiAutomation),
+            (.like("301", true), "FavoriteTweet",
+             #"{"data":{"favorite_tweet":null},"errors":[{"code":143,"message":"favorite limit"}]}"#,
+             .limited),
+            (.bookmark("301", true), "CreateBookmark",
+             #"{"data":{"tweet_bookmark_put":null},"errors":[{"code":406,"message":"protected"}]}"#,
+             .unavailableTarget)
+        ]
+        for (mutation, op, body, expected) in nullErrorCases {
+            let t = ReaderXWebFixtureTransport([op: (200, body)])
+            let s = ReaderXWebSource(
+                sessions: ReaderXWebFixtureSession(),
+                transport: t,
+                bearer: "fixture-bearer",
+                policy: .testing
+            )
+            do {
+                _ = try await s.submitSessionMutation(mutation)
+                preconditionFailure("Expected \(expected) for \(op)")
+            } catch let err as ReaderWriteError {
+                precondition(err == expected, "Got \(err), expected \(expected) for \(op)")
+            }
+        }
+
+        // 2. Official code 405 (DuplicateBookmark) with null data succeeds idempotently.
+        let dupBookmarkTransport = ReaderXWebFixtureTransport([
+            "CreateBookmark": (200, #"{"data":{"tweet_bookmark_put":null},"errors":[{"code":405,"message":"Already bookmarked"}]}"#)
+        ])
+        let dupBookmarkSource = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: dupBookmarkTransport,
+            bearer: "fixture-bearer",
+            policy: .testing
+        )
+        _ = try await dupBookmarkSource.submitSessionMutation(.bookmark("302", true))
+
+        // 3. Empty-body HTTP 403 on a mutation refreshes /home + transaction snapshot and retries;
+        //    if the retry still gets empty-body 403 despite /home succeeding (200), map to .antiAutomation
+        //    instead of falsely logging the user out (.authorization).
+        let keyBytes = Array(UInt8(0)..<UInt8(48))
+        let rows = (0..<16).map { row in
+            (0..<11).map { column in String(10 + row + column * 10) }.joined(separator: " ")
+        }
+        let svgPath = "M 10,30 C " + rows.joined(separator: " C ")
+        let encodedKey = Data(keyBytes).base64EncodedString()
+        let frames = (0..<4).map { index in
+            #"<svg id="loading-x-anim-\#(index)"><g><path d="M 0 0"/><path d="\#(svgPath)"/></g></svg>"#
+        }.joined()
+        let homeHTML = #"<meta name="twitter-site-verification" content="\#(encodedKey)">\#(frames)"#
+
+        actor Empty403Transport: ReaderXWebTransport {
+            let homeHTML: String
+            let recoverOnSecond: Bool
+            var retweetCalls = 0
+            var homeCalls = 0
+            init(homeHTML: String, recoverOnSecond: Bool) {
+                self.homeHTML = homeHTML
+                self.recoverOnSecond = recoverOnSecond
+            }
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                let url = request.url!
+                if url.path == "/home" {
+                    homeCalls += 1
+                    let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(homeHTML.utf8), http)
+                }
+                retweetCalls += 1
+                if retweetCalls == 1 || !recoverOnSecond {
+                    let http = HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!
+                    return (Data(), http)
+                }
+                let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"data":{"create_retweet":{"retweet_results":{"result":{"rest_id":"55"}}}}}"#.utf8), http)
+            }
+            func counts() -> (Int, Int) { (homeCalls, retweetCalls) }
+        }
+
+        let recoverTransport = Empty403Transport(homeHTML: homeHTML, recoverOnSecond: true)
+        let recoverSource = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: recoverTransport,
+            bearer: "fixture-bearer",
+            policy: .testing
+        )
+        _ = try await recoverSource.submitSessionMutation(.repost("303", true))
+        let (rHome, rRetweet) = await recoverTransport.counts()
+        precondition(rHome == 1 && rRetweet == 2)
+
+        let blockedTransport = Empty403Transport(homeHTML: homeHTML, recoverOnSecond: false)
+        let blockedSource = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: blockedTransport,
+            bearer: "fixture-bearer",
+            policy: .testing
+        )
+        do {
+            _ = try await blockedSource.submitSessionMutation(.repost("304", true))
+            preconditionFailure("Expected .antiAutomation when /home is 200 but mutation still gets empty 403")
+        } catch ReaderWriteError.antiAutomation {}
+
+        // 4. ReaderXWebCookieSelection prefers newer expiresDate when duplicate ct0 cookies exist.
+        let now = Date()
+        let olderCT0 = HTTPCookie(properties: [
+            .domain: ".x.com", .path: "/", .name: "ct0", .value: "older-token",
+            .expires: now.addingTimeInterval(3600)
+        ])!
+        let newerCT0 = HTTPCookie(properties: [
+            .domain: ".x.com", .path: "/", .name: "ct0", .value: "newer-token",
+            .expires: now.addingTimeInterval(86_400)
+        ])!
+        let auth = HTTPCookie(properties: [
+            .domain: ".x.com", .path: "/", .name: "auth_token", .value: "auth-ok",
+            .expires: now.addingTimeInterval(86_400)
+        ])!
+        // Put olderCT0 AFTER newerCT0 so naive last-wins ordering would pick the wrong one.
+        let picked = try require(
+            ReaderXWebCookieSelection.sessionCookies(from: [auth, newerCT0, olderCT0], now: now),
+            "picked cookies"
+        )
+        precondition(picked["ct0"]?.value == "newer-token")
     }
 
     private static func require<T>(_ value: T?, _ name: String) throws -> T {
