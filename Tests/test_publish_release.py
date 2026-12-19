@@ -56,15 +56,31 @@ class ReleaseTests(unittest.TestCase):
                     release.publish(self.project, "refs/tags/" + self.version, self.sha, directory)
                 (directory / name).write_bytes(b"test")
             tag.assert_not_called()
-            with patch.object(subprocess, "run") as run:
-                run.return_value.returncode = 0
-                run.return_value.stdout = json.dumps({"isDraft": False, "assets": [{"name": n} for n in names]})
+
+            # Same-commit rerun with matching assets is idempotent.
+            same_commit_release = [{
+                "id": 200,
+                "tag_name": self.version,
+                "draft": False,
+                "body": f"Release notes\n\n对应提交 `{self.sha[:12]}`",
+                "assets": [{"name": n} for n in names],
+            }]
+            with patch.object(release, "api", return_value=same_commit_release), \
+                 patch.object(subprocess, "run") as run:
                 release.publish(self.project, "refs/tags/" + self.version, self.sha, directory)
-                self.assertEqual(run.call_count, 1)
-                self.assertEqual(run.call_args.args[0][:3], ["gh", "release", "view"])
-            with patch.object(subprocess, "run") as run, patch.object(subprocess, "check_output", return_value="更新说明"), \
-                 patch.object(release, "api", return_value={"object": {"sha": self.other}}):
-                run.return_value.returncode = 1
+                run.assert_not_called()
+
+            # Fresh release creation when no release exists yet.
+            def fresh_api(path):
+                if path == "releases?per_page=20":
+                    return []
+                if path == "git/ref/heads/main":
+                    return {"object": {"sha": self.other}}
+                raise AssertionError(f"Unexpected api path: {path}")
+
+            with patch.object(subprocess, "run") as run, \
+                 patch.object(subprocess, "check_output", return_value="更新说明"), \
+                 patch.object(release, "api", side_effect=fresh_api):
                 release.publish(self.project, "refs/tags/" + self.version, self.sha, directory)
                 command = run.call_args.args[0]
                 self.assertEqual(command[:4], ["gh", "release", "create", self.version])
@@ -75,6 +91,48 @@ class ReleaseTests(unittest.TestCase):
                 self.assertIn("--verify-tag", command)
                 self.assertIn("--latest=false", command)
                 self.assertIn("更新说明", run.call_args.kwargs["input"])
+
+    def test_retagged_release_replaces_stale_release_and_cleans_untagged_drafts(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(release, "release_tag", return_value=self.version):
+            directory = Path(tmp)
+            names = ["NX-v1.0.0-b1-unsigned.ipa", "SHA256SUMS"]
+            for name in names:
+                (directory / name).write_bytes(b"test")
+
+            stale_releases = [
+                {
+                    "id": 301,
+                    "tag_name": self.version,
+                    "draft": False,
+                    "body": f"Old release\n\n对应提交 `{self.other[:12]}`",
+                    "assets": [{"name": "NX-v1.0.0-b1-app-only-unsigned.ipa"}, {"name": "SHA256SUMS"}],
+                },
+                {
+                    "id": 302,
+                    "tag_name": "untagged-deadbeef",
+                    "draft": True,
+                    "name": "NX v1.0.0",
+                    "assets": [],
+                },
+            ]
+
+            def api_responses(path):
+                if path == "releases?per_page=20":
+                    return stale_releases
+                if path == "git/ref/heads/main":
+                    return {"object": {"sha": self.sha}}
+                raise AssertionError(f"Unexpected api path: {path}")
+
+            with patch.dict("os.environ", {"GH_REPO": "luviris/NX"}), \
+                 patch.object(release, "api", side_effect=api_responses), \
+                 patch.object(subprocess, "check_output", return_value="Release v1.0.0"), \
+                 patch.object(subprocess, "run") as run:
+                release.publish(self.project, "refs/tags/" + self.version, self.sha, directory)
+                commands = [call.args[0] for call in run.call_args_list]
+                self.assertEqual(commands[0], ["gh", "api", "repos/luviris/NX/releases/301", "-X", "DELETE"])
+                self.assertEqual(commands[1][:4], ["gh", "release", "create", self.version])
+                self.assertIn("--latest=true", commands[1])
+                self.assertEqual(commands[2], ["gh", "api", "repos/luviris/NX/releases/302", "-X", "DELETE"])
 
     def test_cleans_up_orphaned_untagged_drafts_only(self):
         releases = [

@@ -68,6 +68,7 @@ targets:
         INFOPLIST_FILE: Extensions/SafariExtension/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         SKIP_INSTALL: YES
+        STRIP_STYLE: non-global
 
   NXShare:
     type: app-extension
@@ -82,6 +83,7 @@ targets:
         INFOPLIST_FILE: Extensions/ShareExtension/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         SKIP_INSTALL: YES
+        STRIP_STYLE: non-global
 
 schemes:
   NX:

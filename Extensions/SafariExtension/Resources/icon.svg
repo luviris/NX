@@ -1,21 +1,24 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>NX Aqua</title>
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#070B14"/>
-      <stop offset="100%" stop-color="#121E36"/>
-    </linearGradient>
-    <linearGradient id="ribbon" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="55%" stop-color="#E0F2FE"/>
-      <stop offset="100%" stop-color="#38BDF8"/>
-    </linearGradient>
-    <linearGradient id="cross" x1="0" y1="1" x2="1" y2="0">
-      <stop offset="0%" stop-color="#0284C7"/>
-      <stop offset="100%" stop-color="#38BDF8"/>
-    </linearGradient>
+    <linearGradient id="reverse" gradientUnits="userSpaceOnUse" x1="105" y1="535" x2="1149" y2="749"><stop offset="0%" stop-color="#34A8FF"/><stop offset="16%" stop-color="#49C6FF"/><stop offset="28%" stop-color="#339DFF"/><stop offset="42%" stop-color="#236CE0"/><stop offset="50%" stop-color="#1759CF"/><stop offset="59%" stop-color="#206ADE"/><stop offset="74%" stop-color="#2A90FD"/><stop offset="86%" stop-color="#2DA6FF"/><stop offset="100%" stop-color="#35A8FF"/></linearGradient>
+    <radialGradient id="leftLight" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(225 449) rotate(-39) scale(253 165)"><stop offset="0%" stop-color="#9DFFF5" stop-opacity="0.98"/><stop offset="12%" stop-color="#9DFFF5" stop-opacity="0.9408"/><stop offset="25%" stop-color="#9DFFF5" stop-opacity="0.8231999999999999"/><stop offset="40%" stop-color="#9DFFF5" stop-opacity="0.6272"/><stop offset="55%" stop-color="#9DFFF5" stop-opacity="0.392"/><stop offset="70%" stop-color="#9DFFF5" stop-opacity="0.1862"/><stop offset="85%" stop-color="#9DFFF5" stop-opacity="0.049"/><stop offset="100%" stop-color="#9DFFF5" stop-opacity="0"/></radialGradient>
+    <radialGradient id="rightLight" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(1005 758) rotate(-22) scale(245 145)"><stop offset="0%" stop-color="#40CDFF" stop-opacity="0.82"/><stop offset="12%" stop-color="#40CDFF" stop-opacity="0.7871999999999999"/><stop offset="25%" stop-color="#40CDFF" stop-opacity="0.6888"/><stop offset="40%" stop-color="#40CDFF" stop-opacity="0.5247999999999999"/><stop offset="55%" stop-color="#40CDFF" stop-opacity="0.328"/><stop offset="70%" stop-color="#40CDFF" stop-opacity="0.1558"/><stop offset="85%" stop-color="#40CDFF" stop-opacity="0.041"/><stop offset="100%" stop-color="#40CDFF" stop-opacity="0"/></radialGradient>
+    <linearGradient id="turn" gradientUnits="userSpaceOnUse" x1="151" y1="531" x2="253" y2="768"><stop offset="0%" stop-color="#195ECE"/><stop offset="39%" stop-color="#2884F8"/><stop offset="71%" stop-color="#35ABFF"/><stop offset="89%" stop-color="#4BD6FF"/><stop offset="100%" stop-color="#70F9F0"/></linearGradient>
+    <linearGradient id="face" gradientUnits="userSpaceOnUse" x1="110" y1="789" x2="1144" y2="495"><stop offset="0%" stop-color="#2685F8"/><stop offset="16%" stop-color="#2F99FF"/><stop offset="31%" stop-color="#40B2FF"/><stop offset="49%" stop-color="#51CEFD"/><stop offset="63%" stop-color="#49E4F3"/><stop offset="77%" stop-color="#2DE9D9"/><stop offset="87%" stop-color="#2BE9DB"/><stop offset="100%" stop-color="#16B9FF"/></linearGradient>
+    <radialGradient id="sky" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(766 841) rotate(34) scale(326 126)"><stop offset="0%" stop-color="#9EFFE5" stop-opacity="0.93"/><stop offset="12%" stop-color="#9EFFE5" stop-opacity="0.8928"/><stop offset="25%" stop-color="#9EFFE5" stop-opacity="0.7812"/><stop offset="40%" stop-color="#9EFFE5" stop-opacity="0.5952000000000001"/><stop offset="55%" stop-color="#9EFFE5" stop-opacity="0.37200000000000005"/><stop offset="70%" stop-color="#9EFFE5" stop-opacity="0.17670000000000002"/><stop offset="85%" stop-color="#9EFFE5" stop-opacity="0.04650000000000001"/><stop offset="100%" stop-color="#9EFFE5" stop-opacity="0"/></radialGradient>
+    <radialGradient id="edge" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(521 463) rotate(42) scale(240 98)"><stop offset="0%" stop-color="#50D7FF" stop-opacity="0.59"/><stop offset="12%" stop-color="#50D7FF" stop-opacity="0.5663999999999999"/><stop offset="25%" stop-color="#50D7FF" stop-opacity="0.49559999999999993"/><stop offset="40%" stop-color="#50D7FF" stop-opacity="0.3776"/><stop offset="55%" stop-color="#50D7FF" stop-opacity="0.236"/><stop offset="70%" stop-color="#50D7FF" stop-opacity="0.11209999999999999"/><stop offset="85%" stop-color="#50D7FF" stop-opacity="0.0295"/><stop offset="100%" stop-color="#50D7FF" stop-opacity="0"/></radialGradient>
+    <radialGradient id="glint" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(649 628) rotate(36) scale(282 126)"><stop offset="0%" stop-color="#7EFAFF" stop-opacity="0.39"/><stop offset="12%" stop-color="#7EFAFF" stop-opacity="0.3744"/><stop offset="25%" stop-color="#7EFAFF" stop-opacity="0.3276"/><stop offset="40%" stop-color="#7EFAFF" stop-opacity="0.24960000000000002"/><stop offset="55%" stop-color="#7EFAFF" stop-opacity="0.15600000000000003"/><stop offset="70%" stop-color="#7EFAFF" stop-opacity="0.0741"/><stop offset="85%" stop-color="#7EFAFF" stop-opacity="0.019500000000000003"/><stop offset="100%" stop-color="#7EFAFF" stop-opacity="0"/></radialGradient>
   </defs>
-  <rect width="128" height="128" rx="28" fill="url(#bg)"/>
-  <!-- Continuous NX-Infinity (∞) geometric ribbon -->
-  <path d="M24 84 V44 C24 35 35 33 41 40 L74 84 C80 91 92 91 98 84 C104 77 104 51 98 44 C92 37 80 37 74 44 L54 71" fill="none" stroke="url(#ribbon)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M54 71 L41 88 C35 95 24 93 24 84" fill="none" stroke="url(#cross)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+  <g transform="translate(512 512) scale(.74) translate(-627 -642)">
+    <path d="M87 642 C87 539 188 469 309 519 C238 513 181 573 181 642 C181 711 238 771 309 765 C188 815 87 745 87 642 Z" fill="url(#turn)"/>
+    <path d="M87 642 C87 539 188 469 309 519 C238 513 181 573 181 642 C181 711 238 771 309 765 C188 815 87 745 87 642 Z" fill="url(#turn)" transform="translate(1254 0) scale(-1 1)"/>
+    <path d="M87 642 C87 505 206 391 345 391 C491 391 594 520 735 642 C796 695 875 752 945 765 C1062 787 1167 732 1167 642 C1167 779 1048 893 909 893 C763 893 660 764 519 642 C458 589 379 532 309 519 C192 497 87 552 87 642 Z" fill="url(#reverse)"/>
+    <path d="M87 642 C87 505 206 391 345 391 C491 391 594 520 735 642 C796 695 875 752 945 765 C1062 787 1167 732 1167 642 C1167 779 1048 893 909 893 C763 893 660 764 519 642 C458 589 379 532 309 519 C192 497 87 552 87 642 Z" fill="url(#leftLight)"/>
+    <path d="M87 642 C87 505 206 391 345 391 C491 391 594 520 735 642 C796 695 875 752 945 765 C1062 787 1167 732 1167 642 C1167 779 1048 893 909 893 C763 893 660 764 519 642 C458 589 379 532 309 519 C192 497 87 552 87 642 Z" fill="url(#rightLight)"/>
+    <path d="M87 642 C87 505 206 391 345 391 C491 391 594 520 735 642 C796 695 875 752 945 765 C1062 787 1167 732 1167 642 C1167 779 1048 893 909 893 C763 893 660 764 519 642 C458 589 379 532 309 519 C192 497 87 552 87 642 Z" fill="url(#face)" transform="translate(0 1284) scale(1 -1)"/>
+    <path d="M87 642 C87 505 206 391 345 391 C491 391 594 520 735 642 C796 695 875 752 945 765 C1062 787 1167 732 1167 642 C1167 779 1048 893 909 893 C763 893 660 764 519 642 C458 589 379 532 309 519 C192 497 87 552 87 642 Z" fill="url(#sky)" transform="translate(0 1284) scale(1 -1)"/>
+    <path d="M87 642 C87 505 206 391 345 391 C491 391 594 520 735 642 C796 695 875 752 945 765 C1062 787 1167 732 1167 642 C1167 779 1048 893 909 893 C763 893 660 764 519 642 C458 589 379 532 309 519 C192 497 87 552 87 642 Z" fill="url(#edge)" transform="translate(0 1284) scale(1 -1)"/>
+    <path d="M87 642 C87 505 206 391 345 391 C491 391 594 520 735 642 C796 695 875 752 945 765 C1062 787 1167 732 1167 642 C1167 779 1048 893 909 893 C763 893 660 764 519 642 C458 589 379 532 309 519 C192 497 87 552 87 642 Z" fill="url(#glint)" transform="translate(0 1284) scale(1 -1)"/>
+  </g>
 </svg>

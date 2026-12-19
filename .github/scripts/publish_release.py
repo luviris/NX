@@ -30,6 +30,13 @@ def release_tag(project, ref, sha):
     return version
 
 
+def delete_release(release_id):
+    subprocess.run(
+        ["gh", "api", f"repos/{os.environ['GH_REPO']}/releases/{release_id}", "-X", "DELETE"],
+        check=True,
+    )
+
+
 def cleanup_untagged_drafts(tag):
     """Remove orphaned untagged draft releases left behind when a release tag is recreated."""
     releases = api("releases?per_page=20")
@@ -40,10 +47,7 @@ def cleanup_untagged_drafts(tag):
         rel_id = rel.get("id")
         rel_tag = str(rel.get("tag_name") or "")
         if rel.get("draft") is True and rel.get("name") == title and rel_tag.startswith("untagged-") and rel_id:
-            subprocess.run(
-                ["gh", "api", f"repos/{os.environ['GH_REPO']}/releases/{rel_id}", "-X", "DELETE"],
-                check=True,
-            )
+            delete_release(rel_id)
 
 
 def publish(project, ref, sha, directory):
@@ -55,22 +59,30 @@ def publish(project, ref, sha, directory):
         raise ValueError("Only the official IPA may be published.")
 
     tag = release_tag(project, ref, sha)
-    existing = subprocess.run(["gh", "release", "view", tag, "--json", "assets,isDraft"],
-                              capture_output=True, text=True)
-    if existing.returncode == 0:
-        release = json.loads(existing.stdout)
-        names = {asset["name"] for asset in release["assets"]}
-        if release["isDraft"] or any(path.name not in names for path in files):
-            raise ValueError(f"Check the existing draft or incomplete release {tag} before retrying.")
-        print(f"Release {tag} already contains the official IPA and checksum.")
-        return
+    commit_marker = f"对应提交 `{sha[:12]}`"
+    releases = api("releases?per_page=20")
+    if isinstance(releases, list):
+        matching = [rel for rel in releases if rel.get("tag_name") == tag]
+        for rel in matching:
+            names = {asset.get("name") for asset in rel.get("assets") or []}
+            body = str(rel.get("body") or "")
+            if (
+                not rel.get("draft")
+                and all(path.name in names for path in files)
+                and commit_marker in body
+            ):
+                print(f"Release {tag} already contains the official IPA and checksum for {sha[:12]}.")
+                return
+        for rel in matching:
+            if rel.get("id"):
+                delete_release(rel["id"])
 
     # A slower build of an older commit must not displace the current release.
     latest = api("git/ref/heads/main")["object"]["sha"] == sha
     message = subprocess.check_output(["git", "log", "-1", "--format=%B"], text=True).strip()
     notes = (f"{message}\n\n适用于 iOS / iPadOS {project.minimum_os} 及以上，安装前需要自签。\n\n"
              f"- `{ipa.name}` 包含主应用、Safari 扩展与系统分享扩展。\n"
-             f"- `SHA256SUMS` 用于校验安装包。\n\n对应提交 `{sha[:12]}`")
+             f"- `SHA256SUMS` 用于校验安装包。\n\n{commit_marker}")
     subprocess.run(["gh", "release", "create", tag, *files, "--verify-tag",
                     "--title", f"NX {tag}", "--notes-file", "-", "--latest=" + str(latest).lower()],
                    input=notes, text=True, check=True)
