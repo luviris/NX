@@ -1,0 +1,16 @@
+[
+  {
+    "id": "lighthouse-2",
+    "name": "灯塔观察站",
+    "handle": "beacon",
+    "publishedAt": "2026-12-10T09:30:00Z",
+    "text": "今天的最后一班渡船，赶在日落前回来了。"
+  },
+  {
+    "id": "lighthouse-1",
+    "name": "灯塔观察站",
+    "handle": "beacon",
+    "publishedAt": "2026-12-10T04:00:00Z",
+    "text": "雾散以后，从塔顶能数出五座小岛。"
+  }
+]

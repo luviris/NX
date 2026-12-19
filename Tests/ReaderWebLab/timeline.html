@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>湖畔手记 · 本地测试</title>
+<style>
+  :root { color-scheme: light dark }
+  body { margin:0; font:15px/1.45 -apple-system,sans-serif; color:CanvasText }
+  header { display:flex; align-items:center; gap:8px; font-size:13px; margin:12px 18px 4px }
+  header::before { content:""; width:8px; height:8px; border-radius:50%; background:#14ae89 }
+  #step { margin-left:auto; color:#12826c }
+  main { height:68px; overflow:hidden }
+  article { height:68px; padding:0 18px; box-sizing:border-box; overflow:hidden }
+  p { margin:0; white-space:pre-line; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical }
+  b { font-size:13px; opacity:0.7 }
+  img { float:right; width:82px; height:54px; object-fit:cover; margin:3px 0 0 10px; border-radius:8px }
+  @media (prefers-color-scheme:dark) { #step { color:#5ddfc0 } }
+</style>
+<header><strong>本地网页</strong><span id="step">准备中</span></header>
+<main id="feed"></main>
+<script>
+'use strict';
+// Only the cards authored by this fixture participate. Each change is read back
+// from its rendered article, including the image's actual load state.
+const feed = document.getElementById('feed');
+const step = document.getElementById('step');
+const cards = new Map();
+const owned = new WeakMap();
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const roundTrips = [];
+const bridge = window.webkit?.messageHandlers?.lakeTest;
+
+function add(id, text) {
+  const article = document.createElement('article');
+  const author = document.createElement('b');
+  author.textContent = id % 2 ? '陆一舟' : '小屿';
+  const body = document.createElement('p');
+  body.textContent = text;
+  article.append(author, body);
+  owned.set(article, id);
+  owned.set(body, id);
+  feed.prepend(article);
+  cards.set(id, { article, author, body });
+}
+
+// Only nodes created by add() have a fixture identity. Watch the fixture's
+// own edits, coalescing a whole DOM turn into one native update.
+async function change(label, edit) {
+  step.textContent = label;
+  const start = performance.now();
+  const ids = await new Promise(resolve => {
+    const observer = new MutationObserver(records => {
+      observer.disconnect();
+      const changed = new Set();
+      for (const record of records) {
+        if (owned.has(record.target)) changed.add(owned.get(record.target));
+        for (const child of record.addedNodes) {
+          if (owned.has(child)) changed.add(owned.get(child));
+        }
+      }
+      resolve(Array.from(feed.children, node => owned.get(node)).filter(id => changed.has(id)));
+    });
+    observer.observe(feed, { childList: true, subtree: true });
+    edit();
+  });
+  feed.scrollTop = cards.get(ids[0]).article.offsetTop - feed.firstChild.offsetTop;
+  const rows = ids.map(id => {
+    const { article, author, body, image } = cards.get(id);
+    return { id, name: author.textContent, text: body.textContent,
+      photo: Boolean(image?.complete && image.naturalWidth && article.contains(image)) };
+  });
+  if (bridge) await bridge.postMessage(JSON.stringify({ rows, roundTrips: [] }));
+  return performance.now() - start;
+}
+
+async function photo(id) {
+  const card = cards.get(id);
+  const image = card.image = new Image();
+  image.alt = '湖上的帆船';
+  image.src = 'lake0.jpg';
+  await image.decode();
+  await change('图片到达 · 第 ' + id + ' 条', () => card.article.prepend(image));
+}
+
+async function run() {
+  const lines = ['夜里下过雨，沿着岸边能闻到松针的味道。', '今天的渡船比昨天早到五分钟。',
+    '在栈桥上等风，云影一点点移到了对岸。', '沿着湖边走了一圈，听到远处的桨声。'];
+  await change('首屏 · 32 条', () => {
+    for (let id = 1; id <= 32; id++) add(id, lines[id % lines.length]);
+  });
+  await wait(800);
+  await change('新增 3 条', () => {
+    add(33, '小船靠岸时，太阳刚好露出来。');
+    add(34, '岛上的灯塔熄了，第一班渡船开了。');
+    add(35, '今天的日出比预报早了两分钟。');
+  });
+  await wait(600);
+  await change('修改正文 · 第 19 条', () => {
+    cards.get(19).body.textContent = '湖畔观测 · 清晨\n风从东边吹来，湖上起了小浪。\n远处能听见第一班渡船。';
+  });
+  await wait(600);
+  await photo(18);
+  await wait(600);
+  await photo(20);
+  await wait(400);
+  await change('重复送达', () => {
+    for (const id of [33, 34, 35]) {
+      const { body } = cards.get(id);
+      body.replaceChildren(document.createTextNode(body.textContent));
+    }
+  });
+  for (let i = 1; i <= 30; i++) {
+    await wait(50);
+    roundTrips.push(await change('连续更新 · ' + i + ' / 30', () => {
+      cards.get(18).body.textContent = '湖面记录 · 第 ' + i + ' 次更新';
+    }));
+  }
+  await wait(450);
+  step.textContent = '同步完成 · 35 条';
+  if (bridge) await bridge.postMessage(JSON.stringify({ rows: [], roundTrips }));
+}
+
+run().catch(error => { step.textContent = '测试中断'; console.error(error); });
+</script>
+</html>

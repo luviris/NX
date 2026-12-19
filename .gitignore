@@ -1,0 +1,14 @@
+# Xcode & Build
+*.xcodeproj
+*.xcworkspace
+build/
+DerivedData/
+/.nx-beta-simulator-udid
+*.ipa
+*.xcarchive
+.DS_Store
+
+# SwiftPM
+.build/
+.swiftpm/
+Package.resolved

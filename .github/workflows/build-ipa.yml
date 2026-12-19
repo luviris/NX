@@ -1,0 +1,112 @@
+name: Build Unsigned iOS IPA
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "自定义主 App Bundle ID（留空使用项目默认值）"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    outputs:
+      artifact_name: ${{ steps.configure.outputs.artifact_name }}
+      app_version: ${{ steps.configure.outputs.app_version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check web scripts and offline fixtures
+        run: |
+          git diff --check
+          for script in Sources/Resources/Scripts/*.js; do
+            node --check "$script"
+          done
+          node Tests/nx_web.test.cjs
+
+      - name: Run build option and core regression tests
+        run: |
+          python3 -B -m unittest discover -s Tests -p 'test_*.py'
+          bash Tests/run_core.sh
+
+      - name: Install XcodeGen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: brew install xcodegen
+
+      - name: Configure app-only build
+        id: configure
+        env:
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+        run: python3 -B .github/scripts/ipa_build.py configure
+
+      - name: Build, verify and package the app-only IPA
+        run: bash .github/scripts/build-ipa.sh
+
+      - name: Generate checksums
+        working-directory: build/ipa
+        run: shasum -a 256 "$IPA_NAME" > SHA256SUMS
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.configure.outputs.artifact_name }}
+          path: |
+            build/ipa/${{ steps.configure.outputs.ipa_name }}
+            build/ipa/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload dSYM Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.configure.outputs.artifact_name }}-dsym
+          path: build/ipa/NX.app.dSYM.zip
+          if-no-files-found: ignore
+          retention-days: 30
+
+  release:
+    needs: build-ipa
+    # Only explicit matching vX.Y.Z tags publish a GitHub Release.
+    if: >-
+      github.event_name == 'push' && !github.event.deleted &&
+      github.ref == format('refs/tags/v{0}', needs.build-ipa.outputs.app_version)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.sha }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build-ipa.outputs.artifact_name }}
+          path: build/ipa
+      - name: Verify release checksums
+        working-directory: build/ipa
+        run: sha256sum --check SHA256SUMS
+      - name: Publish GitHub Release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -B .github/scripts/publish_release.py
+      - name: Update AltStore / SideStore source.json
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -B .github/scripts/update_altstore_source.py

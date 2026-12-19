@@ -1,0 +1,648 @@
+import SwiftUI
+import UIKit
+
+/// NX 4.0 calibrated visual surfaces designed for long-form editorial reading.
+enum NXSurfaceTheme: String, CaseIterable, Codable, Equatable, Sendable {
+    case auto = "跟随系统"
+    case light = "日光白"
+    case paper = "暖纸白"
+    case dim = "深灰夜览"
+    case oled = "纯黑省电"
+
+    var preferredColorScheme: ColorScheme? {
+        switch self {
+        case .auto: return nil
+        case .light, .paper: return .light
+        case .dim, .oled: return .dark
+        }
+    }
+
+    func resolvedScheme(system: ColorScheme) -> ColorScheme {
+        preferredColorScheme ?? system
+    }
+
+    var canvasBackground: Color {
+        switch self {
+        case .auto: return Color(uiColor: .systemBackground)
+        case .light: return Color(red: 1.0, green: 1.0, blue: 1.0)
+        case .paper: return Color(red: 0.980, green: 0.965, blue: 0.933) // #FAF6EE warm archival paper
+        case .dim: return Color(red: 0.082, green: 0.125, blue: 0.169)   // #15202B deep slate
+        case .oled: return Color.black                                   // #000000 pure OLED black
+        }
+    }
+
+    var canvasUIColor: UIColor {
+        switch self {
+        case .auto: return .systemBackground
+        case .light: return .white
+        case .paper: return UIColor(red: 0.980, green: 0.965, blue: 0.933, alpha: 1)
+        case .dim: return UIColor(red: 0.082, green: 0.125, blue: 0.169, alpha: 1)
+        case .oled: return .black
+        }
+    }
+
+    var elevatedSurface: Color {
+        switch self {
+        case .auto: return Color(uiColor: .secondarySystemBackground)
+        case .light: return Color(red: 0.957, green: 0.961, blue: 0.969)
+        case .paper: return Color(red: 0.949, green: 0.925, blue: 0.878) // subtle parchment wash
+        case .dim: return Color(red: 0.110, green: 0.161, blue: 0.220)   // #1C2938
+        case .oled: return Color(red: 0.067, green: 0.075, blue: 0.086)  // #111316
+        }
+    }
+
+    var hairlineBorder: Color {
+        switch self {
+        case .auto: return Color.primary.opacity(0.10)
+        case .light: return Color.black.opacity(0.08)
+        case .paper: return Color(red: 0.17, green: 0.13, blue: 0.09).opacity(0.11)
+        case .dim: return Color.white.opacity(0.10)
+        case .oled: return Color.white.opacity(0.13)
+        }
+    }
+
+    var primaryInk: Color {
+        switch self {
+        case .paper: return Color(red: 0.137, green: 0.122, blue: 0.102) // #231F1A warm charcoal ink
+        case .dim: return Color(red: 0.941, green: 0.957, blue: 0.973)   // #F0F4F8
+        case .oled: return Color(red: 0.961, green: 0.961, blue: 0.969)  // #F5F5F7
+        default: return Color.primary
+        }
+    }
+
+    var secondaryInk: Color {
+        switch self {
+        case .paper: return Color(red: 0.431, green: 0.396, blue: 0.353) // #6E655A warm muted ink
+        case .dim: return Color(red: 0.545, green: 0.596, blue: 0.647)   // #8B98A5
+        case .oled: return Color(red: 0.557, green: 0.576, blue: 0.600)  // #8E9399
+        default: return Color(uiColor: .secondaryLabel)
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .auto: return "circle.lefthalf.filled"
+        case .light: return "sun.max.fill"
+        case .paper: return "book.pages.fill"
+        case .dim: return "moon.stars.fill"
+        case .oled: return "moon.fill"
+        }
+    }
+}
+
+enum NXReadingDensity: String, CaseIterable, Codable, Equatable, Sendable {
+    case compact = "紧凑"
+    case standard = "标准"
+    case magazine = "杂志"
+
+    var verticalPadding: CGFloat {
+        switch self {
+        case .compact: return 9
+        case .standard: return 14
+        case .magazine: return 18
+        }
+    }
+
+    var itemSpacing: CGFloat {
+        switch self {
+        case .compact: return 6
+        case .standard: return 8
+        case .magazine: return 11
+        }
+    }
+
+    var avatarAdjustment: Int {
+        switch self {
+        case .compact: return -4
+        case .standard: return 0
+        case .magazine: return 4
+        }
+    }
+}
+
+enum NXFontDesign: String, CaseIterable, Codable, Equatable, Sendable {
+    case sans = "无衬线"
+    case rounded = "圆体"
+    case serif = "衬线"
+
+    var swiftUIDesign: Font.Design {
+        switch self {
+        case .sans: return .default
+        case .rounded: return .rounded
+        case .serif: return .serif
+        }
+    }
+}
+
+enum NXCardSwipeAction: String, CaseIterable, Codable, Equatable, Sendable {
+    case none = "关闭"
+    case like = "点赞"
+    case bookmark = "X 书签"
+    case reply = "回复"
+    case watchLater = "稍后看"
+    case translate = "翻译"
+
+    var symbol: String {
+        switch self {
+        case .none: return "slash.circle"
+        case .like: return "heart.fill"
+        case .bookmark: return "bookmark.fill"
+        case .reply: return "arrowshape.turn.up.left.fill"
+        case .watchLater: return "clock.fill"
+        case .translate: return "globe"
+        }
+    }
+
+    var uiColor: UIColor {
+        switch self {
+        case .none: return .systemGray
+        case .like: return .systemPink
+        case .bookmark: return .systemBlue
+        case .reply: return .systemIndigo
+        case .watchLater: return .systemOrange
+        case .translate: return .systemTeal
+        }
+    }
+}
+
+/// Exportable / importable JSON configuration for NX 4.0 appearance & gesture preferences.
+struct NXAppearanceExport: Codable, Equatable {
+    var version: Int = 1
+    var surface: NXSurfaceTheme
+    var density: NXReadingDensity
+    var fontDesign: NXFontDesign
+    var fontSize: Int
+    var lineSpacing: Int
+    var avatarSize: Int
+    var mediaRadius: Int
+    var accent: String
+    var zenMode: Bool
+    var leadingSwipe: NXCardSwipeAction
+    var trailingSwipe: NXCardSwipeAction
+    var tabOrder: [String]? = nil
+}
+
+// MARK: - Editorial Badges
+
+struct NXVerifiedBadge: View {
+    let badge: ReaderPost.Author.VerificationBadge
+    var size: CGFloat = 14
+
+    var body: some View {
+        let icon: String
+        let color: Color
+        switch badge {
+        case .blue:
+            icon = "checkmark.seal.fill"
+            color = Color(red: 0.114, green: 0.608, blue: 0.941)
+        case .gold:
+            icon = "checkmark.seal.fill"
+            color = Color(red: 0.878, green: 0.651, blue: 0.118)
+        case .gray:
+            icon = "checkmark.seal.fill"
+            color = Color(red: 0.51, green: 0.56, blue: 0.62)
+        }
+        return Image(systemName: icon)
+            .font(.system(size: size, weight: .semibold))
+            .foregroundStyle(color)
+            .accessibilityLabel(badge == .gold ? "企业认证" : (badge == .gray ? "机构认证" : "已认证账号"))
+    }
+}
+
+// MARK: - Subtle Shimmer Skeleton Screens
+
+struct NXShimmerModifier: ViewModifier {
+    @State private var phase: CGFloat = -0.8
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        if reduceMotion {
+            content.opacity(0.65)
+        } else {
+            content
+                .overlay {
+                    GeometryReader { geo in
+                        LinearGradient(
+                            colors: [.clear, Color.primary.opacity(0.08), .clear],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                        .frame(width: geo.size.width * 0.7)
+                        .offset(x: geo.size.width * phase)
+                        .onAppear {
+                            withAnimation(.linear(duration: 1.35).repeatForever(autoreverses: false)) {
+                                phase = 1.4
+                            }
+                        }
+                    }
+                    .clipped()
+                }
+                .mask(content)
+        }
+    }
+}
+
+struct NXSkeletonCard: View {
+    var showMedia: Bool = false
+    var surface: NXSurfaceTheme = .auto
+
+    var body: some View {
+        HStack(alignment: .top, spacing: ReaderStyle.gutter) {
+            Circle()
+                .fill(surface.elevatedSurface)
+                .frame(width: 42, height: 42)
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 8) {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(surface.elevatedSurface)
+                        .frame(width: 96, height: 13)
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(surface.elevatedSurface)
+                        .frame(width: 64, height: 11)
+                    Spacer()
+                }
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(surface.elevatedSurface)
+                    .frame(height: 13)
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(surface.elevatedSurface)
+                    .frame(maxWidth: 260, minHeight: 13, maxHeight: 13)
+                if showMedia {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(surface.elevatedSurface)
+                        .aspectRatio(1.72, contentMode: .fit)
+                        .padding(.top, 2)
+                }
+                HStack(spacing: 28) {
+                    ForEach(0..<4, id: \.self) { _ in
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(surface.elevatedSurface)
+                            .frame(width: 24, height: 10)
+                    }
+                    Spacer()
+                }
+                .padding(.top, 4)
+            }
+        }
+        .padding(.horizontal, ReaderStyle.margin)
+        .padding(.vertical, 14)
+        .modifier(NXShimmerModifier())
+        .accessibilityHidden(true)
+    }
+}
+
+struct NXSkeletonFeed: View {
+    var surface: NXSurfaceTheme = .auto
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                NXSkeletonCard(showMedia: false, surface: surface)
+                Divider().padding(.leading, ReaderStyle.margin + 53)
+                NXSkeletonCard(showMedia: true, surface: surface)
+                Divider().padding(.leading, ReaderStyle.margin + 53)
+                NXSkeletonCard(showMedia: false, surface: surface)
+                Divider().padding(.leading, ReaderStyle.margin + 53)
+                NXSkeletonCard(showMedia: false, surface: surface)
+            }
+            .frame(maxWidth: 720)
+            .frame(maxWidth: .infinity)
+        }
+        .background(surface.canvasBackground)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("正在加载时间线")
+    }
+}
+
+// MARK: - Persistent Floating New Posts Pill with Micro-Avatar Stack
+
+struct NXNewPostsPill: View {
+    let count: Int
+    let authors: [ReaderPost.Author]
+    let tint: Color
+    let onTint: Color
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                if !authors.isEmpty {
+                    HStack(spacing: -7) {
+                        ForEach(Array(authors.prefix(3).enumerated()), id: \.offset) { idx, author in
+                            ReaderAvatar(handle: author.handle, size: 22, url: author.avatarURL)
+                                .overlay(Circle().stroke(tint, lineWidth: 1.5))
+                                .zIndex(Double(3 - idx))
+                        }
+                    }
+                }
+                Image(systemName: "arrow.up")
+                    .font(.caption.weight(.bold))
+                Text("\(count) 条新动态")
+                    .font(.subheadline.weight(.semibold))
+                    .monospacedDigit()
+            }
+            .foregroundStyle(onTint)
+            .padding(.leading, authors.isEmpty ? 14 : 9)
+            .padding(.trailing, 15)
+            .frame(minHeight: 38)
+            .background(tint, in: Capsule())
+            .shadow(color: tint.opacity(0.32), radius: 10, y: 4)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(count) 条新动态，轻点跳转到最旧一条未读帖")
+        .accessibilityIdentifier("reader.newPostsPill")
+    }
+}
+
+// MARK: - Gap Fill Separator Card
+
+struct NXGapFillBanner: View {
+    let loading: Bool
+    let tint: Color
+    let surface: NXSurfaceTheme
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                if loading {
+                    ProgressView().controlSize(.small).tint(tint)
+                    Text("正在加载中间遗漏帖子…")
+                } else {
+                    Image(systemName: "ellipsis.circle.fill")
+                        .foregroundStyle(tint)
+                    Text("加载中间遗漏帖子")
+                        .foregroundStyle(tint)
+                }
+            }
+            .font(.subheadline.weight(.medium))
+            .frame(maxWidth: .infinity, minHeight: 46)
+            .background(surface.elevatedSurface.opacity(0.75))
+            .overlay(alignment: .top) { Divider() }
+            .overlay(alignment: .bottom) { Divider() }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(loading)
+        .accessibilityIdentifier("reader.gapFill")
+    }
+}
+
+// MARK: - Editorial Post Share Image Card Renderer
+
+struct NXShareablePostCardView: View {
+    let post: ReaderPost
+    let quoted: ReaderPost?
+    let surface: NXSurfaceTheme
+    let tint: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                ReaderAvatar(handle: post.author.handle, size: 46, url: post.author.avatarURL)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(post.author.name)
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(surface.primaryInk)
+                        if let badge = post.author.verified {
+                            NXVerifiedBadge(badge: badge, size: 14)
+                        }
+                    }
+                    Text("@\(post.author.handle)")
+                        .font(.system(size: 13))
+                        .foregroundStyle(surface.secondaryInk)
+                }
+                Spacer()
+                Text("NX")
+                    .font(.system(size: 12, weight: .black, design: .rounded))
+                    .foregroundStyle(tint)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(tint.opacity(0.14), in: Capsule())
+            }
+
+            Text(post.readingText.isEmpty ? post.text : post.readingText)
+                .font(.system(size: 16))
+                .lineSpacing(5)
+                .foregroundStyle(surface.primaryInk)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let quoted {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 5) {
+                        Text(quoted.author.name).font(.system(size: 13, weight: .semibold))
+                        Text("@\(quoted.author.handle)").font(.system(size: 12)).foregroundStyle(surface.secondaryInk)
+                    }
+                    Text(quoted.readingText.isEmpty ? quoted.text : quoted.readingText)
+                        .font(.system(size: 13))
+                        .foregroundStyle(surface.secondaryInk)
+                        .lineLimit(4)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(surface.elevatedSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            HStack {
+                if let date = post.displayDate {
+                    Text(date.formatted(date: .abbreviated, time: .shortened))
+                        .font(.system(size: 12))
+                        .foregroundStyle(surface.secondaryInk)
+                }
+                Spacer()
+                if let likes = post.likeCount, likes > 0 {
+                    Label(ReaderPost.shortCount(likes), systemImage: "heart")
+                        .font(.system(size: 12))
+                        .foregroundStyle(surface.secondaryInk)
+                }
+            }
+            .padding(.top, 4)
+        }
+        .padding(22)
+        .frame(width: 390, alignment: .leading)
+        .background(surface.canvasBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(surface.hairlineBorder, lineWidth: 1)
+        )
+        .padding(16)
+        .background(surface.elevatedSurface)
+    }
+
+    @MainActor
+    static func renderImage(post: ReaderPost, quoted: ReaderPost?, surface: NXSurfaceTheme, tint: Color) -> UIImage? {
+        let view = NXShareablePostCardView(post: post, quoted: quoted, surface: surface, tint: tint)
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 3.0
+        return renderer.uiImage
+    }
+}
+
+// MARK: - Author Quick Peek Sheet (Long-Press Avatar)
+
+struct NXAuthorQuickPeekSheet: View {
+    let author: ReaderPost.Author
+    @ObservedObject var store: ReaderStore
+    let actions: ReaderActions
+    let openProfile: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    private var sectionKey: ReaderSection { .profile(author.handle, tab: .posts) }
+    private var state: ReaderSectionState? { store.sections[sectionKey] }
+    private var details: ReaderProfileDetails? { state?.profileDetails }
+    private var resolvedAuthor: ReaderPost.Author { state?.profile ?? author }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 14) {
+                    ReaderAvatar(handle: resolvedAuthor.handle, size: 60, url: resolvedAuthor.avatarURL)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            Text(resolvedAuthor.name)
+                                .font(.title3.bold())
+                                .lineLimit(1)
+                            if let badge = resolvedAuthor.verified {
+                                NXVerifiedBadge(badge: badge, size: 15)
+                            }
+                            if resolvedAuthor.isProtected {
+                                Image(systemName: "lock.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        HStack(spacing: 6) {
+                            Text("@\(resolvedAuthor.handle)")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            if details?.followedBy == true {
+                                Text("关注了你")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                            }
+                        }
+                    }
+                    Spacer()
+                }
+
+                if let bio = details?.biography {
+                    Text(bio)
+                        .font(.subheadline)
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if state?.loading == true {
+                    ProgressView().controlSize(.small)
+                }
+
+                if let details, details.following != nil || details.followers != nil {
+                    HStack(spacing: 18) {
+                        if let following = details.following {
+                            HStack(spacing: 4) {
+                                Text(ReaderPost.shortCount(following).isEmpty ? "0" : ReaderPost.shortCount(following))
+                                    .fontWeight(.semibold).monospacedDigit()
+                                Text("正在关注").foregroundStyle(.secondary)
+                            }
+                        }
+                        if let followers = details.followers {
+                            HStack(spacing: 4) {
+                                Text(ReaderPost.shortCount(followers).isEmpty ? "0" : ReaderPost.shortCount(followers))
+                                    .fontWeight(.semibold).monospacedDigit()
+                                Text("关注者").foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .font(.subheadline)
+                }
+
+                HStack(spacing: 10) {
+                    if let uid = resolvedAuthor.userID, ReaderMutation.validID(uid),
+                       let isFollowing = details?.isFollowing {
+                        Button {
+                            Task {
+                                _ = await store.toggleFollowOptimistic(
+                                    userID: uid,
+                                    handle: resolvedAuthor.handle,
+                                    currentlyFollowing: isFollowing
+                                )
+                            }
+                        } label: {
+                            Text(isFollowing ? "正在关注" : "关注")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(isFollowing ? .secondary : actions.style.tint)
+                    }
+                    Button {
+                        dismiss()
+                        openProfile()
+                    } label: {
+                        Text("查看完整主页")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(actions.style.tint)
+                }
+                .padding(.top, 4)
+
+                Spacer(minLength: 0)
+            }
+            .padding(20)
+            .navigationTitle("作者速览")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.height(310), .medium])
+        .presentationDragIndicator(.visible)
+        .task {
+            if store.canBrowse, store.sections[sectionKey] == nil {
+                await store.browse(sectionKey, initial: true)
+            }
+        }
+    }
+}
+
+// MARK: - Free Text Selection Sheet
+
+struct NXTextSelectionSheet: View {
+    let text: String
+    let authorHandle: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(text)
+                    .font(.body)
+                    .lineSpacing(6)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(20)
+            }
+            .navigationTitle("划选文字 · @\(authorHandle)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("复制全文") {
+                        UIPasteboard.general.string = text
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
