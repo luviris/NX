@@ -21,12 +21,22 @@
       "tintColor": "#1D9BF0",
       "category": "social",
       "screenshotURLs": [],
-      "version": "1.1.0",
-      "versionDate": "2026-12-19T14:20:43Z",
-      "versionDescription": "Release v1.1.0\n\n- 默认接入免 Key 微软必应翻译并加固谷歌翻译（新增备用节点回退与限流冷却隔离）\n- 适配 X 前端签名与写操作协议，新增 CSRF 轮转重试、幂等码识别与定向自愈，修复互动提示「结果待核对 / X 未接受」\n- 加固全链路请求并发控制与智能限流退避，减少触发「请求过于频繁」\n- 移除 X 官方 OAuth 2.0 授权入口（统一保留基础登录会话直连），移除首页已读淡化/折叠，剪贴板链接提示改为仅启动时提示一次\n- 修复调整阅读外观后闪退及「我的 / 正在关注」空状态循环加载与右上角图标排版\n- 新增中英双语 README 与原生界面核心特性展示图\n\n适用于 iOS / iPadOS 17.0 及以上，安装前需要自签。\n\n- `NX-v1.1.0-b2-unsigned.ipa` 包含主应用、Safari 扩展与系统分享扩展。\n- `SHA256SUMS` 用于校验安装包。\n\n对应提交 `117a71ce2cc6`",
-      "downloadURL": "https://github.com/luviris/NX/releases/download/v1.1.0/NX-v1.1.0-b2-unsigned.ipa",
-      "size": 4719531,
+      "version": "1.1.1",
+      "versionDate": "2026-12-19T14:52:13Z",
+      "versionDescription": "Release v1.1.1\n\n- 隔离 x-web Relay 与旧版 GraphQL 查询表并升级引导缓存至 v3，消除参数不匹配导致的互动失败\n- 为点赞/转发/书签新增旧版与 x-web Relay 双协议自动回退（含 BookmarkAdd / BookmarkDelete）\n- 消除 HTTP 200 空/null data 假成功，补全 extensions.code 与重复书签幂等/限流/风控等官方错误码映射\n- 修复写操作空体 HTTP 403 误清登录通道，增加单次刷新交易签名重试与风控准确归类\n- 主动捕获普通请求与引导响应中的 ct0 CSRF 轮转并修复投票创建失败被静默吞掉的问题\n\n适用于 iOS / iPadOS 17.0 及以上，安装前需要自签。\n\n- `NX-v1.1.1-b3-unsigned.ipa` 包含主应用、Safari 扩展与系统分享扩展。\n- `SHA256SUMS` 用于校验安装包。\n\n对应提交 `b1cf68880352`",
+      "downloadURL": "https://github.com/luviris/NX/releases/download/v1.1.1/NX-v1.1.1-b3-unsigned.ipa",
+      "size": 4736820,
       "versions": [
+        {
+          "version": "1.1.1",
+          "buildVersion": "3",
+          "date": "2026-12-19T14:52:13Z",
+          "localizedDescription": "Release v1.1.1\n\n- 隔离 x-web Relay 与旧版 GraphQL 查询表并升级引导缓存至 v3，消除参数不匹配导致的互动失败\n- 为点赞/转发/书签新增旧版与 x-web Relay 双协议自动回退（含 BookmarkAdd / BookmarkDelete）\n- 消除 HTTP 200 空/null data 假成功，补全 extensions.code 与重复书签幂等/限流/风控等官方错误码映射\n- 修复写操作空体 HTTP 403 误清登录通道，增加单次刷新交易签名重试与风控准确归类\n- 主动捕获普通请求与引导响应中的 ct0 CSRF 轮转并修复投票创建失败被静默吞掉的问题\n\n适用于 iOS / iPadOS 17.0 及以上，安装前需要自签。\n\n- `NX-v1.1.1-b3-unsigned.ipa` 包含主应用、Safari 扩展与系统分享扩展。\n- `SHA256SUMS` 用于校验安装包。\n\n对应提交 `b1cf68880352`",
+          "downloadURL": "https://github.com/luviris/NX/releases/download/v1.1.1/NX-v1.1.1-b3-unsigned.ipa",
+          "size": 4736820,
+          "minOSVersion": "17.0",
+          "sha256": "0a0eabff8654f1ea49bdd9bd39f8771bda39fdb7f8a4c7318243e464287ef44a"
+        },
         {
           "version": "1.1.0",
           "buildVersion": "2",
@@ -60,6 +70,16 @@
     }
   ],
   "news": [
+    {
+      "title": "NX v1.1.1 发布",
+      "identifier": "release-v1.1.1-b3",
+      "caption": "Release v1.1.1",
+      "date": "2026-12-19T14:52:13Z",
+      "tintColor": "#1D9BF0",
+      "appID": "org.nx.app",
+      "notify": true,
+      "url": "https://github.com/luviris/NX/releases/tag/v1.1.1"
+    },
     {
       "title": "NX v1.1.0 发布",
       "identifier": "release-v1.1.0-b2",
