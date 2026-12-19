@@ -33,7 +33,7 @@ NX 以原生 UIKit / SwiftUI 驱动核心时间线、帖子详情、媒体播放
 
 ### 方式一：AltStore / SideStore 在线订阅（推荐）
 
-公开仓每次正式标签发版后会自动维护在线订阅源，可在 **AltStore / SideStore** 中直接添加源以安装并接收后续更新通知：
+可在 **AltStore / SideStore** 中直接添加以下订阅源，一键安装并接收后续版本更新：
 
 ```text
 https://raw.githubusercontent.com/luviris/NX/altstore/source.json
@@ -41,8 +41,6 @@ https://raw.githubusercontent.com/luviris/NX/altstore/source.json
 
 1. 打开 **AltStore** 或 **SideStore**，进入 **Sources（源）** 页面，点击右上角 **`+`**。
 2. 粘贴上方订阅源地址并添加，随后即可在源列表中找到 **NX** 并一键安装/更新。
-
-> 订阅源在首次推送 `v1.0.0` 标签并完成 GitHub Actions 发布后自动生成并持续更新。
 
 ### 方式二：手动下载 IPA 并校验
 
@@ -96,13 +94,6 @@ bash Tests/run_core.sh
 ```
 
 > **iOS 18.5 模拟器调试提示**：若在 iOS 18.5 模拟器运行时遇到 `Library not loaded: /usr/lib/swift/libswiftWebKit.dylib`，可仅在该次模拟器构建命令中附加 `IPHONEOS_DEPLOYMENT_TARGET=18.4`，无需修改 `project.yml`（正式包最低系统保持 iOS 17.0）。
-
----
-
-## 云端构建与发布（GitHub Actions）
-
-- **CI 校验与编译**：向 `main` 推送、提交 Pull Request 或手动触发 `workflow_dispatch`（支持自定义 Bundle ID）都会运行全部离线回归测试，并在 `macos-15` 上编译校验未签名 app-only IPA，结果上传为 Actions Artifacts（**不自动创建 Release**）。
-- **正式发布与订阅源更新**：仅当推送与 `project.yml` 中 `MARKETING_VERSION` 完全一致的正式标签（例如 `v1.0.0`）时，工作流才会验证校验和、自动创建对应的 GitHub Release（附带未签名 IPA 与 `SHA256SUMS`），并自动更新独立 `altstore` 分支上的 `source.json` 供 AltStore / SideStore 在线订阅（不回写 `main` 分支）。
 
 ---
 
