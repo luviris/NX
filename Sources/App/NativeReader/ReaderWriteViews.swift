@@ -1,6 +1,8 @@
 import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
+import ImageIO
+import AVFoundation
 
 private struct ReaderXPageKey: EnvironmentKey {
     static let defaultValue: (@MainActor (URL) -> AnyView)? = nil
@@ -90,7 +92,14 @@ struct ReaderInteractionPresenter: ViewModifier {
                     Button("引用并评论") {
                         let quoteReq = ReaderInteractionRequest(post: choice.post, action: .quote)
                         repostChoice = nil
-                        request = quoteReq
+                        request = nil
+                        // Let the confirmation dialog dismiss cleanly before presenting the quote composer sheet.
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(160))
+                            if request == nil {
+                                request = quoteReq
+                            }
+                        }
                     }
                     Button("取消", role: .cancel) {
                         repostChoice = nil
@@ -669,6 +678,7 @@ struct ReaderComposer: View {
                 HStack {
                     if segments.count > 1 && index > 0 {
                         Button(role: .destructive) {
+                            guard segments.indices.contains(index), segments.count > 1 else { return }
                             segments.remove(at: index)
                             activeSegmentIndex = max(0, min(activeSegmentIndex, segments.count - 1))
                         } label: {
@@ -762,22 +772,105 @@ struct ReaderComposer: View {
         .background(.bar)
     }
 
+    private struct PickedMovieFile: Transferable {
+        let url: URL
+        static var transferRepresentation: some TransferRepresentation {
+            FileRepresentation(contentType: .movie) { movie in
+                SentTransferredFile(movie.url)
+            } importing: { received in
+                let dest = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("nx_pick_\(UUID().uuidString)")
+                    .appendingPathExtension(received.file.pathExtension.isEmpty ? "mp4" : received.file.pathExtension)
+                try? FileManager.default.removeItem(at: dest)
+                try FileManager.default.copyItem(at: received.file, to: dest)
+                return Self(url: dest)
+            }
+        }
+    }
+
+    private nonisolated static func downsamplePickedImage(data: Data) -> (uploadData: Data, thumbnail: UIImage?) {
+        autoreleasepool {
+            let srcOpts = [kCGImageSourceShouldCache: false] as CFDictionary
+            guard let source = CGImageSourceCreateWithData(data as CFData, srcOpts) else {
+                return (data, nil)
+            }
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 330
+            ]
+            let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary)
+                .map { UIImage(cgImage: $0) }
+
+            let uploadOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: false,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 2048
+            ]
+            if let cgUpload = CGImageSourceCreateThumbnailAtIndex(source, 0, uploadOpts as CFDictionary) {
+                let mutable = NSMutableData()
+                if let dest = CGImageDestinationCreateWithData(mutable, UTType.jpeg.identifier as CFString, 1, nil) {
+                    CGImageDestinationAddImage(
+                        dest,
+                        cgUpload,
+                        [kCGImageDestinationLossyCompressionQuality: 0.86] as CFDictionary
+                    )
+                    if CGImageDestinationFinalize(dest), mutable.length > 0 {
+                        return (mutable as Data, thumb)
+                    }
+                }
+            }
+            return (data, thumb)
+        }
+    }
+
     private func loadPickedMedia(_ items: [PhotosPickerItem]) async {
         defer { selectedPhotoItems = [] }
         guard segments.indices.contains(activeSegmentIndex) else { return }
         var loaded = [ReaderComposerAttachment]()
+        let maxVideoBytes: Int64 = 64 * 1024 * 1024
         for item in items {
             let isVideo = item.supportedContentTypes.contains(where: { $0.conforms(to: .movie) || $0.conforms(to: .video) })
-            if let data = try? await item.loadTransferable(type: Data.self), !data.isEmpty {
-                if isVideo {
-                    loaded = [ReaderComposerAttachment(data: data, mimeType: "video/mp4", isVideo: true, thumbnail: nil)]
-                    break
-                } else {
-                    let image = UIImage(data: data)
-                    let jpegData = image?.jpegData(compressionQuality: 0.88) ?? data
-                    loaded.append(ReaderComposerAttachment(data: jpegData, mimeType: "image/jpeg", isVideo: false, thumbnail: image))
-                    if loaded.count >= 4 { break }
+            if isVideo {
+                if let picked = try? await item.loadTransferable(type: PickedMovieFile.self) {
+                    let fileURL = picked.url
+                    let size = ((try? FileManager.default.attributesOfItem(atPath: fileURL.path))?[.size] as? NSNumber)?.int64Value ?? 0
+                    if size <= 0 || size > maxVideoBytes {
+                        try? FileManager.default.removeItem(at: fileURL)
+                        if size > maxVideoBytes {
+                            errorMessage = "所选视频超过 64 MB，请裁剪后再上传。"
+                        }
+                        break
+                    }
+                    let result: (Data?, UIImage?) = await Task.detached(priority: .userInitiated) {
+                        defer { try? FileManager.default.removeItem(at: fileURL) }
+                        let data = try? Data(contentsOf: fileURL)
+                        let asset = AVURLAsset(url: fileURL)
+                        let gen = AVAssetImageGenerator(asset: asset)
+                        gen.appliesPreferredTrackTransform = true
+                        gen.maximumSize = CGSize(width: 330, height: 330)
+                        let cg = try? gen.copyCGImage(at: .zero, actualTime: nil)
+                        let thumb = cg.map { UIImage(cgImage: $0) }
+                        return (data, thumb)
+                    }.value
+                    if let videoData = result.0, !videoData.isEmpty {
+                        loaded = [ReaderComposerAttachment(data: videoData, mimeType: "video/mp4", isVideo: true, thumbnail: result.1)]
+                    }
                 }
+                break
+            } else if let rawData = try? await item.loadTransferable(type: Data.self), !rawData.isEmpty {
+                let processed = await Task.detached(priority: .userInitiated) {
+                    Self.downsamplePickedImage(data: rawData)
+                }.value
+                loaded.append(ReaderComposerAttachment(
+                    data: processed.uploadData,
+                    mimeType: "image/jpeg",
+                    isVideo: false,
+                    thumbnail: processed.thumbnail
+                ))
+                if loaded.count >= 4 { break }
             }
         }
         guard !loaded.isEmpty, segments.indices.contains(activeSegmentIndex) else { return }

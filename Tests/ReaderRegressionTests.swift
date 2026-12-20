@@ -89,6 +89,7 @@ enum ReaderRegressionTests {
         try await requestPolicyStoreBackoffAndFreshness()
         try await nativeHomeSnapshotCaptureAndBanner()
         try await refreshGapDetectionAvoidsFalsePositives()
+        try await crashHardeningAndMemoryBounds()
         try await ReaderResponseTests.run()
         try await ReaderXWebTests.run()
         try await ReaderWriteTests.run()
@@ -1703,5 +1704,135 @@ enum ReaderRegressionTests {
                               afterEntryID: "201", detectGaps: true)
         precondition(timeline.gaps.isEmpty,
                      "Gap-fill page whose oldest item reaches prior entries must close the gap")
+    }
+
+    private static func crashHardeningAndMemoryBounds() async throws {
+        // 1. Poll totalVotes saturates instead of trapping on overflow.
+        let hugePoll = ReaderPost.Poll(
+            choices: [
+                .init(id: 1, label: "A", count: Int.max - 2),
+                .init(id: 2, label: "B", count: 100)
+            ],
+            isFinal: true,
+            endsAt: nil,
+            selectedChoice: nil
+        )
+        precondition(hugePoll.totalVotes == Int.max)
+
+        // 2. ReaderThread.filteredReplyRows(.author) tolerates duplicate reply IDs safely.
+        let author = ReaderPost.Author(name: "Alice", handle: "alice")
+        let focal = ReaderPost(id: "100", author: author, publishedAt: Date(), text: "Root")
+        let dupReply = ReaderPost(id: "101", author: author, publishedAt: Date(), text: "Reply", replyToID: "100")
+        let thread = ReaderThread(post: focal, ancestors: [], replies: [dupReply, dupReply], otherPosts: [], next: nil)
+        precondition(!thread.filteredReplyRows(.author).isEmpty)
+
+        // 3. ReaderXWebParsing handles huge overflow/scientific numeric metadata without Double->Int crash.
+        let overflowPayload: [String: Any] = [
+            "data": [
+                "home": [
+                    "home_timeline_urt": [
+                        "instructions": [
+                            [
+                                "type": "TimelineAddEntries",
+                                "entries": [
+                                    [
+                                        "entryId": "tweet-99001",
+                                        "content": [
+                                            "entryType": "TimelineTimelineItem",
+                                            "itemContent": [
+                                                "tweet_results": [
+                                                    "result": [
+                                                        "__typename": "Tweet",
+                                                        "rest_id": "99001",
+                                                        "core": [
+                                                            "user_results": [
+                                                                "result": [
+                                                                    "rest_id": "77",
+                                                                    "legacy": ["name": "Test", "screen_name": "tester"]
+                                                                ]
+                                                            ]
+                                                        ],
+                                                        "legacy": [
+                                                            "id_str": "99001",
+                                                            "full_text": "Overflow test",
+                                                            "created_at": "Sat Dec 19 10:00:00 +0000 2026"
+                                                        ],
+                                                        "card": [
+                                                            "legacy": [
+                                                                "name": "player",
+                                                                "binding_values": [
+                                                                    ["key": "title", "value": ["string_value": "Huge Card"]],
+                                                                    ["key": "card_url", "value": ["string_value": "https://example.org/v"]],
+                                                                    ["key": "player_stream_url", "value": ["string_value": "https://cdn.example.org/v.mp4"]],
+                                                                    ["key": "player_width", "value": ["string_value": "1e30"]],
+                                                                    ["key": "player_height", "value": ["string_value": "9999999999999999999999999"]],
+                                                                    ["key": "content_duration_seconds", "value": ["string_value": "1e25"]]
+                                                                ]
+                                                            ]
+                                                        ]
+                                                    ]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+        let parsedOverflow = try ReaderXWebParsing.homePage(from: overflowPayload)
+        precondition(parsedOverflow.posts.count == 1 && parsedOverflow.posts[0].id == "99001")
+
+        // 4. ReaderDatabase stale-inode re-acquire never deadlocks poolLock, deduplicates cached entries, and checkpoints WAL.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nx-db-crash-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbURL = dir.appendingPathComponent("reader.sqlite")
+
+        var db1: ReaderDatabase? = try ReaderDatabase(url: dbURL)
+        try db1?.write("hello", key: .lane, account: "42")
+        // Replace underlying file with a fresh inode while db1 is still referenced, then acquire again.
+        let replacementURL = dir.appendingPathComponent("replacement.sqlite")
+        do {
+            let fresh = try ReaderDatabase(url: replacementURL)
+            try fresh.write("world", key: .lane, account: "42")
+            await fresh.checkpointWALPassive()
+        }
+        try FileManager.default.removeItem(at: dbURL)
+        try? FileManager.default.removeItem(atPath: dbURL.path + "-wal")
+        try? FileManager.default.removeItem(atPath: dbURL.path + "-shm")
+        try FileManager.default.moveItem(at: replacementURL, to: dbURL)
+        let db2 = try ReaderDatabase(url: dbURL)
+        db1 = nil
+        await db2.checkpointWALPassive()
+
+        // Duplicate entry_id rows persisted in cached_timeline must deduplicate on hydration and not crash apply().
+        struct WireCachedRecord: Encodable {
+            let entry: ReaderEntry
+            let post: ReaderPost
+            let quoted: ReaderPost?
+        }
+        let dupPost = ReaderPost(id: "501", author: author, publishedAt: Date(), text: "Cached")
+        let dupEntry = ReaderEntry(id: "dup-entry-501", postID: "501")
+        let encoded = try JSONEncoder().encode(WireCachedRecord(entry: dupEntry, post: dupPost, quoted: nil))
+        let snap = CachedTimelineSnapshot(entryID: dupEntry.id, postID: dupPost.id, payload: encoded, cachedAt: Date())
+        try db2.saveTimelineCache([snap, snap], account: "42", lane: .following, limit: 100)
+        let hydratedStore = ReaderStore(source: IdentityFeed(viewer: "42"), account: "x-web", database: db2, cachedViewerID: "42")
+        precondition(hydratedStore.timeline.entries.count == 1, "Hydration must deduplicate cached entry IDs")
+
+        // 5. handleMemoryWarning() prunes inactive lane entries and unreferenced posts without crashing.
+        let memStore = ReaderStore(source: ReaderSamples(delay: 0), account: "mem")
+        memStore.choose(.following)
+        await memStore.start(.following)
+        for _ in 0..<40 {
+            if memStore.timeline.next == nil { break }
+            await memStore.more(.following)
+        }
+        precondition(memStore.timeline.entries.count > 250)
+        memStore.choose(.recommended)
+        memStore.handleMemoryWarning()
+        precondition(memStore.timeline.entries.count <= 200, "Inactive lane should trim to <= 200 entries on memory warning")
     }
 }

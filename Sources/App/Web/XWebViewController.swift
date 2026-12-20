@@ -539,13 +539,35 @@ final class XWebViewController: NSObject, ObservableObject {
         }
     }
 
+    func tearDownWebView(_ target: WKWebView) {
+        if webView === target {
+            observations.forEach { $0.invalidate() }
+            observations.removeAll()
+            cancelPendingPageWork()
+            webView = nil
+        }
+        target.stopLoading()
+        target.navigationDelegate = nil
+        target.uiDelegate = nil
+        target.configuration.userContentController.removeScriptMessageHandler(forName: "nx")
+        target.configuration.userContentController.removeAllUserScripts()
+    }
+
     private func handleScrollOffsetChange(_ scrollView: UIScrollView) {
         guard settings.enhancements.autoHideBottomBar, !pageHasDraft else { return }
         let currentY = scrollView.contentOffset.y
         let maxY = max(0, scrollView.contentSize.height - scrollView.bounds.height)
 
         if currentY <= 20 {
-            if isToolbarHidden { isToolbarHidden = false }
+            if isToolbarHidden {
+                if scrollView.isDragging || scrollView.isDecelerating {
+                    isToolbarHidden = false
+                } else {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.isToolbarHidden = false
+                    }
+                }
+            }
             lastScrollOffsetY = max(0, currentY)
             return
         }
@@ -1098,10 +1120,10 @@ final class XWebViewController: NSObject, ObservableObject {
     func showToast(_ text: String, systemImage: String = "checkmark.circle.fill", isError: Bool = false) {
         let msg = ToastMessage(text: text, systemImage: systemImage, isError: isError)
         toast = msg
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 2_600_000_000)
-            if toast?.id == msg.id {
-                toast = nil
+            if self?.toast?.id == msg.id {
+                self?.toast = nil
             }
         }
     }
@@ -1903,11 +1925,12 @@ extension XWebViewController: WKScriptMessageHandler {
                 let validURLs = urls.filter { isValidHTTPURL($0) != nil }
                 guard !validURLs.isEmpty else { return }
                 let generation = settings.accountSessionGeneration
-                Task {
+                let settings = self.settings
+                Task { @MainActor [weak self] in
                     guard generation == settings.accountSessionGeneration else { return }
                     let result = await MediaSaver.saveImages(urlStrings: validURLs, settings: settings)
                     guard generation == settings.accountSessionGeneration else { return }
-                    showToast(result.message, systemImage: result.success ? "photo.badge.checkmark" : "exclamationmark.triangle.fill", isError: !result.success)
+                    self?.showToast(result.message, systemImage: result.success ? "photo.badge.checkmark" : "exclamationmark.triangle.fill", isError: !result.success)
                 }
             }
 

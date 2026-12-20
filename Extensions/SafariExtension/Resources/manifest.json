@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "在 NX 中打开",
   "description": "自动或一键将 Safari 中的 X / Twitter 链接跳转到 NX 打开。",
-  "version": "1.0.1",
+  "version": "1.0.0",
   "icons": {
     "48": "icon.svg",
     "96": "icon.svg",

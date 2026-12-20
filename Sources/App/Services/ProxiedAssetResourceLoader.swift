@@ -142,6 +142,7 @@ final class ProxiedAssetResourceLoader: NSObject, AVAssetResourceLoaderDelegate 
     private let entryURL: URL
     private let mediaCredentials: MediaRequestCredentials?
     private let preferredQuality: VideoQualityPreference
+    private let callbackQueue: DispatchQueue?
     private let lock = NSLock()
     private var pendingByTaskID: [ProxyStreamTaskID: PendingLoad] = [:]
     private var taskByRequestKey: [ObjectIdentifier: ProxyStreamTask] = [:]
@@ -157,7 +158,8 @@ final class ProxiedAssetResourceLoader: NSObject, AVAssetResourceLoaderDelegate 
         headers: [String: String],
         entryURL: URL,
         mediaCredentials: MediaRequestCredentials? = nil,
-        preferredQuality: VideoQualityPreference = .autoFast
+        preferredQuality: VideoQualityPreference = .autoFast,
+        callbackQueue: DispatchQueue? = nil
     ) {
         self.proxySettings = proxySettings
         self.proxyPassword = proxyPassword
@@ -167,6 +169,7 @@ final class ProxiedAssetResourceLoader: NSObject, AVAssetResourceLoaderDelegate 
         self.entryURL = entryURL
         self.mediaCredentials = mediaCredentials
         self.preferredQuality = preferredQuality
+        self.callbackQueue = callbackQueue
         super.init()
     }
 
@@ -306,32 +309,56 @@ final class ProxiedAssetResourceLoader: NSObject, AVAssetResourceLoaderDelegate 
         }
     }
 
+    private func deliverOnCallbackQueue(_ work: @escaping () -> Void) {
+        if let callbackQueue {
+            callbackQueue.async(execute: work)
+        } else {
+            work()
+        }
+    }
+
+    private func isLoaderCancelled() -> Bool {
+        lock.lock()
+        let cancelled = isCancelled
+        lock.unlock()
+        return cancelled
+    }
+
     fileprivate func handleDidReceive(
         id: ProxyStreamTaskID,
         response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        guard let pending = lookupPending(for: id) else {
+        guard let pending = lookupPending(for: id), !isLoaderCancelled() else {
             completionHandler(.cancel)
             return
         }
 
         guard let httpResponse = response as? HTTPURLResponse else {
             _ = removePending(for: id)
-            pending.loadingRequest.finishLoading(with: URLError(.badServerResponse))
+            let req = pending.loadingRequest
+            deliverOnCallbackQueue {
+                guard !req.isCancelled, !req.isFinished else { return }
+                req.finishLoading(with: URLError(.badServerResponse))
+            }
             completionHandler(.cancel)
             return
         }
 
         guard (200...299).contains(httpResponse.statusCode) else {
             _ = removePending(for: id)
-            pending.loadingRequest.finishLoading(
-                with: NSError(
-                    domain: "NX.ProxiedLoader",
-                    code: httpResponse.statusCode,
-                    userInfo: [NSLocalizedDescriptionKey: "媒体服务器返回 HTTP \(httpResponse.statusCode)"]
+            let statusCode = httpResponse.statusCode
+            let req = pending.loadingRequest
+            deliverOnCallbackQueue {
+                guard !req.isCancelled, !req.isFinished else { return }
+                req.finishLoading(
+                    with: NSError(
+                        domain: "NX.ProxiedLoader",
+                        code: statusCode,
+                        userInfo: [NSLocalizedDescriptionKey: "媒体服务器返回 HTTP \(statusCode)"]
+                    )
                 )
-            )
+            }
             completionHandler(.cancel)
             return
         }
@@ -340,20 +367,27 @@ final class ProxiedAssetResourceLoader: NSObject, AVAssetResourceLoaderDelegate 
         pending.finalResponseURL = httpResponse.url ?? pending.targetURL
         pending.isHLSPlaylist = pending.isPlaylistHint || mime.contains("mpegurl")
 
-        if !pending.isHLSPlaylist, let info = pending.loadingRequest.contentInformationRequest {
+        if !pending.isHLSPlaylist {
+            let contentType: String
             if let uti = UTType(mimeType: mime)?.identifier {
-                info.contentType = uti
+                contentType = uti
             } else if pending.targetURL.pathExtension.lowercased() == "ts" {
-                info.contentType = UTType.mpeg2TransportStream.identifier
+                contentType = UTType.mpeg2TransportStream.identifier
             } else {
-                info.contentType = UTType.mpeg4Movie.identifier
+                contentType = UTType.mpeg4Movie.identifier
             }
             let acceptRanges = (httpResponse.value(forHTTPHeaderField: "Accept-Ranges") ?? "").lowercased()
             let hasContentRange = httpResponse.value(forHTTPHeaderField: "Content-Range") != nil
-            info.isByteRangeAccessSupported = (acceptRanges == "bytes") || hasContentRange || httpResponse.statusCode == 206
+            let byteRangeSupported = (acceptRanges == "bytes") || hasContentRange || httpResponse.statusCode == 206
             let totalLen = Self.resolveTotalLength(from: httpResponse)
-            if totalLen > 0 {
-                info.contentLength = totalLen
+            let req = pending.loadingRequest
+            deliverOnCallbackQueue {
+                guard !req.isCancelled, !req.isFinished, let info = req.contentInformationRequest else { return }
+                info.contentType = contentType
+                info.isByteRangeAccessSupported = byteRangeSupported
+                if totalLen > 0 {
+                    info.contentLength = totalLen
+                }
             }
         }
 
@@ -361,8 +395,7 @@ final class ProxiedAssetResourceLoader: NSObject, AVAssetResourceLoaderDelegate 
     }
 
     fileprivate func handleDidReceive(id: ProxyStreamTaskID, dataTask: URLSessionDataTask, data: Data) {
-        guard let pending = lookupPending(for: id) else { return }
-        if pending.loadingRequest.isCancelled {
+        guard let pending = lookupPending(for: id), !isLoaderCancelled() else {
             dataTask.cancel()
             return
         }
@@ -372,40 +405,55 @@ final class ProxiedAssetResourceLoader: NSObject, AVAssetResourceLoaderDelegate 
                 pending.playlistBuffer.append(data)
             }
         } else {
-            pending.loadingRequest.dataRequest?.respond(with: data)
+            let req = pending.loadingRequest
+            deliverOnCallbackQueue { [weak dataTask] in
+                guard !req.isCancelled, !req.isFinished else {
+                    dataTask?.cancel()
+                    return
+                }
+                req.dataRequest?.respond(with: data)
+            }
         }
     }
 
     fileprivate func handleDidComplete(id: ProxyStreamTaskID, error: Error?) {
         guard let pending = removePending(for: id) else { return }
-        if pending.loadingRequest.isCancelled { return }
+        let req = pending.loadingRequest
+        let isHLS = pending.isHLSPlaylist
+        let playlistBuffer = isHLS ? pending.playlistBuffer : Data()
+        let baseURL = pending.finalResponseURL ?? pending.targetURL
+        let quality = preferredQuality
 
-        if let error {
-            if (error as NSError).code != NSURLErrorCancelled {
-                pending.loadingRequest.finishLoading(with: error)
+        deliverOnCallbackQueue { [weak self] in
+            guard let self, !self.isLoaderCancelled(), !req.isCancelled, !req.isFinished else { return }
+
+            if let error {
+                if (error as NSError).code != NSURLErrorCancelled {
+                    req.finishLoading(with: error)
+                }
+                return
             }
-            return
-        }
 
-        if pending.isHLSPlaylist {
-            if let playlistText = String(data: pending.playlistBuffer, encoding: .utf8) {
+            if isHLS, let playlistText = String(data: playlistBuffer, encoding: .utf8) {
                 let rewritten = HLSPlaylistHelper.rewriteMasterPlaylist(
                     playlistText,
-                    baseURL: pending.finalResponseURL ?? pending.targetURL,
-                    quality: preferredQuality,
+                    baseURL: baseURL,
+                    quality: quality,
                     urlTransform: { Self.proxiedURL(for: $0) ?? $0 }
                 )
                 let rewrittenData = Data(rewritten.utf8)
-                if let info = pending.loadingRequest.contentInformationRequest {
+                guard !req.isCancelled, !req.isFinished else { return }
+                if let info = req.contentInformationRequest {
                     info.contentType = UTType(mimeType: "application/vnd.apple.mpegurl")?.identifier ?? UTType.m3uPlaylist.identifier
                     info.contentLength = Int64(rewrittenData.count)
                     info.isByteRangeAccessSupported = false
                 }
-                pending.loadingRequest.dataRequest?.respond(with: rewrittenData)
+                req.dataRequest?.respond(with: rewrittenData)
             }
-        }
 
-        pending.loadingRequest.finishLoading()
+            guard !req.isCancelled, !req.isFinished else { return }
+            req.finishLoading()
+        }
     }
 
     private func lookupPending(for taskID: ProxyStreamTaskID) -> PendingLoad? {

@@ -111,7 +111,6 @@ enum MediaSaver {
             )
         }
 
-        let session = settings.makeURLSession(timeout: 60)
         var stagedFiles: [URL] = []
         var downloadFailed = 0
         var cancelled = false
@@ -148,6 +147,7 @@ enum MediaSaver {
                     request.setValue(fallbackReferer, forHTTPHeaderField: "Referer")
                 }
 
+                let session = settings.makeURLSession(timeout: 60)
                 let (tempURL, response) = try await session.download(for: request)
                 if Task.isCancelled {
                     try? FileManager.default.removeItem(at: tempURL)
@@ -170,7 +170,11 @@ enum MediaSaver {
                 try? FileManager.default.removeItem(at: destURL)
                 try FileManager.default.moveItem(at: tempURL, to: destURL)
 
-                let finalURL = transcodeWebPIfNeeded(at: destURL, inferredExt: ext)
+                let finalURL = await Task.detached(priority: .userInitiated) {
+                    autoreleasepool {
+                        Self.transcodeWebPIfNeeded(at: destURL, inferredExt: ext)
+                    }
+                }.value
                 if finalURL != destURL {
                     try? FileManager.default.removeItem(at: destURL)
                 }
@@ -253,8 +257,9 @@ enum MediaSaver {
         let isWebPByExt = (inferredExt ?? fileURL.pathExtension).lowercased() == "webp"
         let isWebPByHeader = hasWebPMagicHeader(at: fileURL)
         guard isWebPByExt || isWebPByHeader else { return fileURL }
-        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        let srcOpts = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, srcOpts),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, srcOpts) else {
             return fileURL
         }
         let hasAlpha: Bool = {
@@ -297,18 +302,21 @@ enum MediaSaver {
     static func exportVideoToAnimatedGIF(
         videoURL: URL,
         maxFPS: Int = 12,
-        maxDimension: CGFloat = 720
+        maxDimension: CGFloat = 480
     ) async throws -> URL {
         let asset = AVURLAsset(url: videoURL)
         let duration = try await asset.load(.duration)
-        let seconds = max(0.1, min(30.0, CMTimeGetSeconds(duration)))
-        let fps = max(6, min(20, maxFPS))
-        let frameCount = max(1, min(240, Int((seconds * Double(fps)).rounded(.up))))
+        let rawSeconds = CMTimeGetSeconds(duration)
+        let seconds = rawSeconds.isFinite ? max(0.1, min(30.0, rawSeconds)) : 1.0
+        let fps = max(6, min(15, maxFPS))
+        let maxFrames = 120
+        let frameCount = max(1, min(maxFrames, Int((seconds * Double(fps)).rounded(.up))))
         let frameDelay = seconds / Double(frameCount)
+        let safeDimension = min(max(120, maxDimension), frameCount > 80 ? 400 : 480)
 
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: maxDimension, height: maxDimension)
+        generator.maximumSize = CGSize(width: safeDimension, height: safeDimension)
         generator.requestedTimeToleranceBefore = CMTime(seconds: frameDelay * 0.4, preferredTimescale: 600)
         generator.requestedTimeToleranceAfter = CMTime(seconds: frameDelay * 0.4, preferredTimescale: 600)
 
@@ -343,12 +351,17 @@ enum MediaSaver {
             try Task.checkCancellation()
             let t = CMTime(seconds: Double(idx) * frameDelay, preferredTimescale: 600)
             if let result = try? await generator.image(at: t) {
-                CGImageDestinationAddImage(destination, result.image, frameProperties as CFDictionary)
+                autoreleasepool {
+                    CGImageDestinationAddImage(destination, result.image, frameProperties as CFDictionary)
+                }
                 writtenFrames += 1
             }
         }
 
-        guard writtenFrames > 0, CGImageDestinationFinalize(destination) else {
+        let finalized = autoreleasepool {
+            CGImageDestinationFinalize(destination)
+        }
+        guard writtenFrames > 0, finalized else {
             try? FileManager.default.removeItem(at: outputURL)
             throw MediaDownloadError.message("无法生成动图 GIF 文件。")
         }
@@ -631,7 +644,8 @@ enum MediaSaver {
                 proxyPassword: settings.proxyPassword,
                 headers: headers,
                 entryURL: url,
-                mediaCredentials: request.mediaCredentials
+                mediaCredentials: request.mediaCredentials,
+                callbackQueue: loaderQueue
             )
             let proxiedAsset = AVURLAsset(url: proxiedURL)
             proxiedAsset.resourceLoader.setDelegate(loader, queue: loaderQueue)
@@ -645,7 +659,10 @@ enum MediaSaver {
             }
             asset = AVURLAsset(url: url, options: options.isEmpty ? nil : options)
         }
-        defer { retainedLoader?.cancelAll() }
+        defer {
+            asset.cancelLoading()
+            retainedLoader?.cancelAll()
+        }
 
         let destURL = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
@@ -704,15 +721,53 @@ enum MediaSaver {
             }
             defer { progressPollTask?.cancel() }
 
-            let exportBox = SendableExportBox(exporter)
+            final class LegacyExportGate: @unchecked Sendable {
+                private let lock = NSLock()
+                private var state: Int = 0 // 0 = pending, 1 = started, 2 = cancelled
+                private var resumed = false
+                let exporter: AVAssetExportSession
+                init(_ exporter: AVAssetExportSession) { self.exporter = exporter }
+
+                func startIfNotCancelled(completion: @escaping @Sendable () -> Void) {
+                    lock.lock()
+                    if state == 2 {
+                        let shouldResume = !resumed
+                        resumed = true
+                        lock.unlock()
+                        if shouldResume { completion() }
+                        return
+                    }
+                    state = 1
+                    lock.unlock()
+                    exporter.exportAsynchronously {
+                        self.lock.lock()
+                        let shouldResume = !self.resumed
+                        self.resumed = true
+                        self.lock.unlock()
+                        if shouldResume { completion() }
+                    }
+                }
+
+                func cancel() {
+                    lock.lock()
+                    let wasStarted = (state == 1)
+                    state = 2
+                    lock.unlock()
+                    if wasStarted {
+                        exporter.cancelExport()
+                    }
+                }
+            }
+
+            let gate = LegacyExportGate(exporter)
             await withTaskCancellationHandler {
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    exportBox.exporter.exportAsynchronously {
+                    gate.startIfNotCancelled {
                         continuation.resume()
                     }
                 }
             } onCancel: {
-                exportBox.exporter.cancelExport()
+                gate.cancel()
             }
 
             if Task.isCancelled || exporter.status == .cancelled {

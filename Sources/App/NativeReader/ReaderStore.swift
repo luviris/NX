@@ -221,7 +221,11 @@ struct ReaderPost: Codable, Equatable, Sendable, Identifiable {
         var cardName: String? = nil
 
         var totalVotes: Int {
-            choices.reduce(0) { $0 + max(0, $1.count) }
+            choices.reduce(0) { sum, choice in
+                let value = max(0, choice.count)
+                let (next, overflow) = sum.addingReportingOverflow(value)
+                return overflow ? Int.max : next
+            }
         }
 
         var winningChoiceID: Int? {
@@ -391,7 +395,7 @@ struct ReaderThread: Sendable {
     func filteredReplyRows(_ filter: ReplyFilter) -> [ReplyRow] {
         let rows = replyRows
         guard filter == .author else { return rows }
-        let byID = Dictionary(uniqueKeysWithValues: replies.map { ($0.id, $0) })
+        let byID = Dictionary(replies.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let authorIDs = Set(replies.filter(isAuthor).map(\.id))
         var displayedDepth = [String: Int]()
         return rows.compactMap { row in
@@ -1466,6 +1470,27 @@ struct ReaderTimeline {
     var olderPageCount: Int { consumed.count }
     private var pageStarts = [Int]()
 
+    mutating func pruneMemory(capEntries: Int?) {
+        if let capEntries, entries.count > capEntries {
+            entries = Array(entries.prefix(capEntries))
+            pageStarts = pageStarts.filter { $0 < entries.count }
+            let remainingEntryIDs = Set(entries.map(\.id))
+            gaps = gaps.filter { remainingEntryIDs.contains($0.key) }
+            loadingGaps = loadingGaps.intersection(remainingEntryIDs)
+        }
+        var referenced = Set<String>()
+        referenced.reserveCapacity(entries.count * 2)
+        for entry in entries {
+            referenced.insert(entry.postID)
+            if let quotedID = posts[entry.postID]?.quotedID {
+                referenced.insert(quotedID)
+            }
+        }
+        if posts.count > referenced.count + 40 {
+            posts = posts.filter { referenced.contains($0.key) }
+        }
+    }
+
     func depth(at row: Int) -> Int {
         pageStarts.firstIndex(where: { $0 > row }) ?? pageStarts.count
     }
@@ -1520,7 +1545,7 @@ struct ReaderTimeline {
             incoming[post.id] = post
         }
         if page.next?.isEmpty == true { throw ReaderFailure.invalidCursor }
-        var identities = request == .initial ? [:] : Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0.postID) })
+        var identities = request == .initial ? [:] : Dictionary(entries.map { ($0.id, $0.postID) }, uniquingKeysWith: { first, _ in first })
         var additions = [ReaderEntry]()
         for entry in page.entries {
             guard !entry.id.isEmpty, incoming[entry.postID] != nil || posts[entry.postID] != nil else {
@@ -1610,7 +1635,7 @@ struct ReaderTimeline {
             gaps.removeValue(forKey: afterEntryID)
             return
         }
-        var identities = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0.postID) })
+        var identities = Dictionary(entries.map { ($0.id, $0.postID) }, uniquingKeysWith: { first, _ in first })
         var additions = [ReaderEntry]()
         var hitExisting = false
         for entry in page.entries {
@@ -1784,9 +1809,11 @@ final class ReaderStore: ObservableObject {
                 continue
             }
             var entries = [ReaderEntry]()
+            var seenEntryIDs = Set<String>()
             var posts = [String: ReaderPost]()
             for row in rows {
                 guard let record = try? decoder.decode(CachedTimelineRecord.self, from: row.payload) else { continue }
+                guard seenEntryIDs.insert(record.entry.id).inserted else { continue }
                 entries.append(record.entry)
                 posts[record.post.id] = record.post
                 if let quoted = record.quoted {
@@ -1814,6 +1841,8 @@ final class ReaderStore: ObservableObject {
         }
     }
 
+    private var timelineCacheSaveTasks: [ReaderFeed: Task<Void, Never>] = [:]
+
     private func scheduleTimelineCacheSave(for feed: ReaderFeed) {
         guard isLive, let accountID = storageAccount, ReaderMutation.validID(accountID),
               let actor = database?.asyncEngine else { return }
@@ -1827,7 +1856,10 @@ final class ReaderStore: ObservableObject {
         }
         guard !records.isEmpty else { return }
         let now = Date()
-        Task.detached(priority: .utility) {
+        timelineCacheSaveTasks[feed]?.cancel()
+        timelineCacheSaveTasks[feed] = Task.detached(priority: .utility) {
+            do { try await Task.sleep(nanoseconds: 80_000_000) } catch { return }
+            guard !Task.isCancelled else { return }
             let encoder = JSONEncoder()
             let snapshots: [CachedTimelineSnapshot] = records.compactMap { record in
                 guard let data = try? encoder.encode(record) else { return nil }
@@ -1838,13 +1870,37 @@ final class ReaderStore: ObservableObject {
                     cachedAt: now
                 )
             }
-            guard !snapshots.isEmpty else { return }
+            guard !Task.isCancelled, !snapshots.isEmpty else { return }
             try? await actor.saveTimelineCache(snapshots, account: accountID, lane: column, limit: 100)
         }
     }
 
     func flushPersistence() async {
+        let pendingSaves = Array(timelineCacheSaveTasks.values)
+        timelineCacheSaveTasks.removeAll()
+        for task in pendingSaves { task.cancel() }
+        // Persist latest top timeline slices synchronously via actor before checkpointing WAL.
+        if isLive, let accountID = storageAccount, ReaderMutation.validID(accountID),
+           let actor = database?.asyncEngine {
+            let now = Date()
+            let encoder = JSONEncoder()
+            for (feed, column) in [(ReaderFeed.following, ReaderLane.following), (.recommended, .recommended)] {
+                let state = timeline(for: feed)
+                guard !state.entries.isEmpty else { continue }
+                let snapshots: [CachedTimelineSnapshot] = state.entries.prefix(100).compactMap { entry in
+                    guard let post = self.post(entry.postID) else { return nil }
+                    let quoted = post.quotedID.flatMap { self.post($0) }
+                    let record = CachedTimelineRecord(entry: entry, post: post, quoted: quoted)
+                    guard let data = try? encoder.encode(record) else { return nil }
+                    return CachedTimelineSnapshot(entryID: entry.id, postID: post.id, payload: data, cachedAt: now)
+                }
+                if !snapshots.isEmpty {
+                    try? await actor.saveTimelineCache(snapshots, account: accountID, lane: column, limit: 100)
+                }
+            }
+        }
         await database?.flushDebouncedWrites()
+        await database?.checkpointWALPassive()
     }
 
     static func offline() -> ReaderStore {
@@ -2004,10 +2060,17 @@ final class ReaderStore: ObservableObject {
         cancelAllTranslations()
         progress.detach()
         writer?.reset()
+        timelineCacheSaveTasks.values.forEach { $0.cancel() }
+        timelineCacheSaveTasks.removeAll()
         timeline = ReaderTimeline()
         recommendedTimeline = ReaderTimeline()
         connectedPosts.removeAll()
+        connectedPostOrder.removeAll()
         threads.removeAll()
+        threadOrder.removeAll()
+        translationOrder.removeAll()
+        filteredCache.removeAll()
+        autoTranslatedToday.removeAll()
         threadErrors.removeAll()
         threadMoreErrors.removeAll()
         threadGenerations.removeAll()
@@ -2187,7 +2250,18 @@ final class ReaderStore: ObservableObject {
     }
 
     private func trimMemoryCaches(aggressive: Bool = false) {
-        let maxConnected = aggressive ? 400 : 1500
+        if aggressive {
+            filteredCache.removeAll()
+            // Trim distant entries on the inactive lane and drop unreferenced posts on both lanes.
+            let trimFollowing = (lane != .following && !scrolling.contains(.following)) ? 200 : nil
+            let trimRecommended = (lane != .recommended && !scrolling.contains(.recommended)) ? 200 : nil
+            timeline.pruneMemory(capEntries: trimFollowing)
+            recommendedTimeline.pruneMemory(capEntries: trimRecommended)
+        } else {
+            timeline.pruneMemory(capEntries: nil)
+            recommendedTimeline.pruneMemory(capEntries: nil)
+        }
+        let maxConnected = aggressive ? 350 : 1200
         if connectedPosts.count > maxConnected {
             var protected = Set<String>()
             for e in timeline.entries { protected.insert(e.postID) }
@@ -2204,7 +2278,7 @@ final class ReaderStore: ObservableObject {
             }
             connectedPostOrder = kept
         }
-        let maxThreads = aggressive ? 8 : 30
+        let maxThreads = aggressive ? 8 : 24
         while threadOrder.count > maxThreads {
             let evicted = threadOrder.removeFirst()
             if !loadingThreads.contains(evicted) {
@@ -2213,7 +2287,7 @@ final class ReaderStore: ObservableObject {
                 threadMoreErrors.removeValue(forKey: evicted)
             }
         }
-        let maxTranslations = aggressive ? 60 : 250
+        let maxTranslations = aggressive ? 60 : 220
         while translationOrder.count > maxTranslations {
             let evicted = translationOrder.removeFirst()
             if translationTasks[evicted] == nil {
@@ -2221,9 +2295,10 @@ final class ReaderStore: ObservableObject {
                 hiddenTranslations.remove(evicted)
             }
         }
-        if aggressive && sections.count > 8 {
+        let maxSections = aggressive ? 6 : 12
+        if sections.count > maxSections {
             let inactive = sections.keys.filter { !($0 == .bookmarks || $0 == .notifications) }
-            for key in inactive.prefix(sections.count - 8) {
+            for key in inactive.prefix(sections.count - maxSections) {
                 if sections[key]?.loading != true {
                     sections.removeValue(forKey: key)
                 }
@@ -2338,12 +2413,19 @@ final class ReaderStore: ObservableObject {
         listRevision &+= 1
         cancelAllTimelines()
         self.account = account
+        timelineCacheSaveTasks.values.forEach { $0.cancel() }
+        timelineCacheSaveTasks.removeAll()
         timeline = ReaderTimeline()
         recommendedTimeline = ReaderTimeline()
         threads.removeAll()
+        threadOrder.removeAll()
+        translationOrder.removeAll()
+        filteredCache.removeAll()
+        autoTranslatedToday.removeAll()
         sections.removeAll()
         clearSearches()
         connectedPosts.removeAll()
+        connectedPostOrder.removeAll()
         loadingThreads.removeAll()
         loadingMoreThreads.removeAll()
         threadErrors.removeAll()
@@ -2736,7 +2818,15 @@ final class ReaderStore: ObservableObject {
             if isShowingCachedTimeline { isShowingCachedTimeline = false }
             if canBrowse { rememberPosts(page.posts) }
             else { listRevision &+= 1 }
-            scheduleTimelineCacheSave(for: feed)
+            // Timeline cache only persists the top 100 entries; avoid redundant SQLite rewrites on every older page.
+            switch request {
+            case .initial, .newer:
+                scheduleTimelineCacheSave(for: feed)
+            case .older:
+                if timeline(for: feed).entries.count <= 100 {
+                    scheduleTimelineCacheSave(for: feed)
+                }
+            }
             if samples != nil, feed == .following,
                let first = timeline.entries.first, let last = timeline.entries.last {
                 persist(ReaderWindow(newest: first.id, oldest: last.id), key: .window)

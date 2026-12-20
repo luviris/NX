@@ -179,6 +179,11 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
     private var textureCache: CVMetalTextureCache?
     private var memoryWarningObserver: NSObjectProtocol?
     private var timeJumpedObserver: NSObjectProtocol?
+    private var resignActiveObserver: NSObjectProtocol?
+    private var enterBackgroundObserver: NSObjectProtocol?
+    private var becomeActiveObserver: NSObjectProtocol?
+    private var isAppActive: Bool = true
+    private var lastCommandBuffer: MTLCommandBuffer?
 
     let mtkView: MTKView?
     private var subtitleContainer: UIView?
@@ -274,6 +279,9 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
             if oldValue != isSuspendedForPiP {
                 needsRedraw = true
                 syncActiveState()
+                if isSuspendedForPiP {
+                    drainInFlightCommandBuffer()
+                }
             }
         }
     }
@@ -341,6 +349,7 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
         }
 
         super.init()
+        self.isAppActive = (UIApplication.shared.applicationState == .active)
         self.mtkView?.delegate = self
 
         memoryWarningObserver = NotificationCenter.default.addObserver(
@@ -348,8 +357,40 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 self?.handleMemoryWarning()
+            }
+        }
+
+        // iOS immediately kills processes that submit Metal GPU work after resigning active / entering background.
+        // Observe synchronously on .main (no async Task hop) and drain any in-flight command buffer before returning.
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.suspendForBackgroundTransition()
+            }
+        }
+
+        enterBackgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.suspendForBackgroundTransition()
+            }
+        }
+
+        becomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.resumeFromBackgroundTransition()
             }
         }
 
@@ -371,6 +412,15 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
         if let timeJumpedObserver {
             NotificationCenter.default.removeObserver(timeJumpedObserver)
         }
+        if let resignActiveObserver {
+            NotificationCenter.default.removeObserver(resignActiveObserver)
+        }
+        if let enterBackgroundObserver {
+            NotificationCenter.default.removeObserver(enterBackgroundObserver)
+        }
+        if let becomeActiveObserver {
+            NotificationCenter.default.removeObserver(becomeActiveObserver)
+        }
     }
 
     var isSupported: Bool {
@@ -381,8 +431,36 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
         bgraPipelineState != nil || nv12PipelineState != nil
     }
 
+    private var canSubmitGPUWork: Bool {
+        isAppActive && UIApplication.shared.applicationState == .active
+    }
+
     private var isEffectivelyActive: Bool {
-        (mode != .off) && !isSuspendedForPiP && !isBypassedForHD && (player != nil) && hasCompiledPipeline
+        canSubmitGPUWork && (mode != .off) && !isSuspendedForPiP && !isBypassedForHD && (player != nil) && hasCompiledPipeline
+    }
+
+    private func drainInFlightCommandBuffer() {
+        if let buffer = lastCommandBuffer {
+            lastCommandBuffer = nil
+            if buffer.status == .committed || buffer.status == .scheduled {
+                buffer.waitUntilCompleted()
+            }
+        }
+    }
+
+    private func suspendForBackgroundTransition() {
+        isAppActive = false
+        pendingPausedScrubFrames = 0
+        videoOutput?.suppressesPlayerRendering = false
+        mtkView?.isPaused = true
+        mtkView?.isHidden = true
+        drainInFlightCommandBuffer()
+    }
+
+    private func resumeFromBackgroundTransition() {
+        isAppActive = (UIApplication.shared.applicationState == .active)
+        needsRedraw = true
+        syncActiveState()
     }
 
     func attach(to player: AVPlayer?) {
@@ -424,6 +502,7 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
         mtkView?.isPaused = true
         mtkView?.isHidden = true
         clearSubtitles()
+        drainInFlightCommandBuffer()
         detachOutput()
         if let cache = textureCache {
             CVMetalTextureCacheFlush(cache, 0)
@@ -435,6 +514,7 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
 
     private func handleMemoryWarning() {
         if !isEffectivelyActive {
+            drainInFlightCommandBuffer()
             currentTexture0 = nil
             currentTexture1 = nil
             currentCVTexture0 = nil
@@ -448,7 +528,7 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
     }
 
     private func requestImmediateRedrawIfActive() {
-        guard isEffectivelyActive, let mtkView, currentTexture0 != nil else { return }
+        guard isEffectivelyActive, let mtkView, mtkView.window != nil, currentTexture0 != nil else { return }
         mtkView.draw()
     }
 
@@ -466,7 +546,7 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
                 mtkView.preferredFramesPerSecond = 30
                 mtkView.isPaused = false
             } else {
-                if currentTexture0 != nil && needsRedraw {
+                if currentTexture0 != nil && needsRedraw && mtkView.window != nil && canSubmitGPUWork {
                     mtkView.draw()
                 }
                 mtkView.isPaused = true
@@ -497,8 +577,12 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
     }
 
     private func currentVideoShortEdge() -> Int {
-        if let size = attachedItem?.presentationSize, size.width > 0, size.height > 0 {
-            return Int(round(min(size.width, size.height)))
+        if let size = attachedItem?.presentationSize,
+           size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 {
+            let shortEdge = min(size.width, size.height)
+            if shortEdge < 65_536 {
+                return Int(round(shortEdge))
+            }
         }
         if let tex = currentTexture0 {
             return min(tex.width, tex.height)
@@ -527,7 +611,7 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
             updatePreferredFrameRate()
             // Suppress underlying AVPlayerLayer double-compositing once we have a valid GPU frame
             videoOutput?.suppressesPlayerRendering = hasDeliveredFirstFrame
-            if currentTexture0 != nil && needsRedraw {
+            if currentTexture0 != nil && needsRedraw && mtkView.window != nil && canSubmitGPUWork {
                 mtkView.draw()
             }
         } else {
@@ -569,6 +653,7 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
         legibleOutput = nil
         currentTexture0 = nil
         currentTexture1 = nil
+        drainInFlightCommandBuffer()
         currentCVTexture0 = nil
         currentCVTexture1 = nil
         currentFrameIsNV12 = false
@@ -695,7 +780,10 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
 
     private static func rotationSteps(from t: CGAffineTransform) -> Int32 {
         let angle = atan2(t.b, t.a)
-        let deg = Int(round(angle * 180.0 / .pi))
+        guard angle.isFinite else { return 0 }
+        let degrees = angle * 180.0 / .pi
+        guard degrees.isFinite else { return 0 }
+        let deg = Int(round(degrees))
         let norm = ((deg % 360) + 360) % 360
         switch norm {
         case 45..<135: return 1   // 90° CW
@@ -760,6 +848,9 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
 
     private func renderFrame(in view: MTKView) {
         guard isEffectivelyActive,
+              view.window != nil,
+              view.drawableSize.width.isFinite, view.drawableSize.height.isFinite,
+              view.drawableSize.width >= 1, view.drawableSize.height >= 1,
               let commandQueue,
               let cache = textureCache else {
             return
@@ -873,8 +964,8 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
             return
         }
 
-        let drawableW = max(1.0, Float(view.drawableSize.width))
-        let drawableH = max(1.0, Float(view.drawableSize.height))
+        let drawableW = max(1.0, min(16_384.0, Float(view.drawableSize.width)))
+        let drawableH = max(1.0, min(16_384.0, Float(view.drawableSize.height)))
         let texW = Float(texture0.width)
         let texH = Float(texture0.height)
 
@@ -882,7 +973,10 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
         let srcW: Int
         let srcH: Int
         let videoAspect: Float
-        if let pres = attachedItem?.presentationSize, pres.width > 1, pres.height > 1 {
+        if let pres = attachedItem?.presentationSize,
+           pres.width.isFinite, pres.height.isFinite,
+           pres.width > 1, pres.height > 1,
+           pres.width < 65_536, pres.height < 65_536 {
             srcW = Int(round(pres.width))
             srcH = Int(round(pres.height))
             videoAspect = Float(pres.width / pres.height)
@@ -898,8 +992,10 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
         let viewAspect = drawableW / drawableH
         let scale = Self.aspectScale(videoAspect: videoAspect, viewAspect: viewAspect, gravity: videoGravity)
 
-        let outW = max(1, Int(round(drawableW * min(1.0, scale.x))))
-        let outH = max(1, Int(round(drawableH * min(1.0, scale.y))))
+        let rawOutW = drawableW * min(1.0, max(0.0, scale.x))
+        let rawOutH = drawableH * min(1.0, max(0.0, scale.y))
+        let outW = max(1, rawOutW.isFinite ? Int(round(min(16_384.0, rawOutW))) : Int(drawableW))
+        let outH = max(1, rawOutH.isFinite ? Int(round(min(16_384.0, rawOutH))) : Int(drawableH))
         let resInfo = SRResolutionInfo(sourceWidth: srcW, sourceHeight: srcH, outputWidth: outW, outputHeight: outH)
         if currentResolutionInfo != resInfo {
             currentResolutionInfo = resInfo
@@ -925,6 +1021,25 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()
 
+        // Keep backing CVMetalTexture IOSurfaces alive until the GPU finishes sampling this command buffer.
+        final class RetainedCVTextures: @unchecked Sendable {
+            let a: CVMetalTexture?
+            let b: CVMetalTexture?
+            init(_ a: CVMetalTexture?, _ b: CVMetalTexture?) {
+                self.a = a
+                self.b = b
+            }
+        }
+        let retainedCV = RetainedCVTextures(currentCVTexture0, currentCVTexture1)
+        lastCommandBuffer = commandBuffer
+        commandBuffer.addCompletedHandler { [weak self] completed in
+            _ = retainedCV
+            Task { @MainActor [weak self] in
+                if self?.lastCommandBuffer === completed {
+                    self?.lastCommandBuffer = nil
+                }
+            }
+        }
         commandBuffer.present(drawable)
         commandBuffer.commit()
 

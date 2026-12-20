@@ -14,6 +14,7 @@ struct ContentView: View {
     @State private var showRefreshSnapshot: Bool = false
     @State private var snapshotsAfterSettings = false
     @State private var showTransferHistory: Bool = false
+    @State private var googleDriveAfterTransfers: Bool = false
     @State private var showGoogleDriveSettings: Bool = false
     @State private var showTabBarEditor: Bool = false
     @State private var isDockExpanded: Bool = false
@@ -142,13 +143,18 @@ struct ContentView: View {
             GoogleDriveSettingsView(settings: settings, showDismissButton: true)
                 .presentationCornerRadius(24)
         }
-        .sheet(isPresented: $showTransferHistory) {
+        .sheet(isPresented: $showTransferHistory, onDismiss: {
+            if googleDriveAfterTransfers {
+                googleDriveAfterTransfers = false
+                showGoogleDriveSettings = true
+            }
+        }) {
             TransferHistoryView(
                 settings: settings,
                 showDismissButton: true,
                 onNeedGoogleDriveBinding: {
+                    googleDriveAfterTransfers = true
                     showTransferHistory = false
-                    showGoogleDriveSettings = true
                 }
             )
             .presentationCornerRadius(24)

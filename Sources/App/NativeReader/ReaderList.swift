@@ -90,6 +90,7 @@ struct ReaderList: UIViewControllerRepresentable {
         private var displayedSession: UUID?
         private var appliedRevision: UInt64?
         private var moving = false
+        private var isSwipeEditing = false
         private var deferredUpdate: (ReaderActions, Int, String?)?
         private var pendingSwiftUIUpdate: (ReaderStore, ReaderActions, Int, String?)?
         private var scheduledSwiftUIFlush = false
@@ -212,7 +213,12 @@ struct ReaderList: UIViewControllerRepresentable {
 
         override func viewWillDisappear(_ animated: Bool) {
             stopHiddenMovie(leaving: true)
-            if moving { finishScrolling() }
+            if moving {
+                moving = false
+                isProgrammaticScrolling = false
+                store?.setScrolling(false, in: column)
+            }
+            isSwipeEditing = false
             savePosition()
             appeared = false
             isAppearing = false
@@ -392,16 +398,19 @@ struct ReaderList: UIViewControllerRepresentable {
                 if y <= -scrollView.adjustedContentInset.top + 16 {
                     if isHeaderCollapsed {
                         isHeaderCollapsed = false
-                        onScrollCollapse?(false)
+                        let collapse = onScrollCollapse
+                        DispatchQueue.main.async { collapse?(false) }
                     }
                     lastDragOffsetY = y
                 } else if delta > 34 && !isHeaderCollapsed {
                     isHeaderCollapsed = true
-                    onScrollCollapse?(true)
+                    let collapse = onScrollCollapse
+                    DispatchQueue.main.async { collapse?(true) }
                     lastDragOffsetY = y
                 } else if delta < -28 && isHeaderCollapsed {
                     isHeaderCollapsed = false
-                    onScrollCollapse?(false)
+                    let collapse = onScrollCollapse
+                    DispatchQueue.main.async { collapse?(false) }
                     lastDragOffsetY = y
                 }
             }
@@ -411,17 +420,27 @@ struct ReaderList: UIViewControllerRepresentable {
                 scheduleDebouncedPositionSave()
             }
             if isNetworkLane && scrollView.isDragging && !scrollView.isDecelerating &&
-                scrollView.contentOffset.y <= -scrollView.adjustedContentInset.top {
-                store?.clearNewCount(column)
+                scrollView.contentOffset.y <= -scrollView.adjustedContentInset.top,
+               let store, store.state(for: column).newCount > 0 {
+                let column = self.column
+                DispatchQueue.main.async { [weak store] in
+                    store?.clearNewCount(column)
+                }
             }
         }
 
         private func stopHiddenMovie(leaving: Bool = false) {
-            guard let playback = actions?.playback, let surface = playback.inlineSurface,
+            guard let playback = actions?.playback, playback.inlineID != nil,
+                  let surface = playback.inlineSurface,
                   surface.isDescendant(of: tableView) else { return }
             let visible = tableView.bounds.inset(by: tableView.adjustedContentInset)
-            if leaving || !visible.intersects(surface.convert(surface.bounds, to: tableView)) {
+            if leaving {
                 playback.stopInline()
+            } else if !visible.intersects(surface.convert(surface.bounds, to: tableView)) {
+                let targetID = playback.inlineID
+                DispatchQueue.main.async { [weak playback] in
+                    playback?.stopInline(targetID)
+                }
             }
         }
 
@@ -438,8 +457,9 @@ struct ReaderList: UIViewControllerRepresentable {
                 appliedStorePosition = nil
                 deferredUpdate = nil
                 heights.removeAll()
-            } else if moving, isNetworkLane {
-                // A request may finish during a fling. Keep UIKit's current rows until it stops.
+            } else if (moving && isNetworkLane) || isSwipeEditing || tableView.isEditing {
+                // A request or swipe-action mutation may arrive during a fling or active swipe animation.
+                // Defer table updates until dragging/swipe editing finishes to avoid UIKit reconfigureRows crashes.
                 deferredUpdate = (actions, scrollRequest, scrollTargetID)
                 return
             }
@@ -479,6 +499,8 @@ struct ReaderList: UIViewControllerRepresentable {
                 }()
                 var restoredForAccessibility = false
                 let canApplyIncrementalDiff = !styleChanged
+                    && !tableView.isEditing
+                    && !isSwipeEditing
                     && tableView.window != nil
                     && tableView.numberOfRows(inSection: 0) == previous.count
                 rows = next
@@ -630,10 +652,10 @@ struct ReaderList: UIViewControllerRepresentable {
         private func prefetchTargets(for row: Row) -> [(URL, Int)] {
             var targets: [(URL, Int)] = []
             if let avatar = row.post.author.avatarURL {
-                targets.append((avatar, 120))
+                targets.append((avatar, 144))
             }
             if let quotedAvatar = row.quoted?.author.avatarURL {
-                targets.append((quotedAvatar, 120))
+                targets.append((quotedAvatar, 144))
             }
             for item in row.post.media.prefix(4) {
                 if let url = ReaderPost.Media.secureURL(item.artwork) {
@@ -647,8 +669,8 @@ struct ReaderList: UIViewControllerRepresentable {
                     }
                 }
             }
-            if let cardImage = row.post.linkCard?.imageURL {
-                targets.append((cardImage, 480))
+            if let card = row.post.linkCard, let cardImage = card.imageURL {
+                targets.append((cardImage, card.largeImage ? 840 : 288))
             }
             if let cover = row.post.article?.coverURL {
                 targets.append((cover, 840))
@@ -710,6 +732,7 @@ struct ReaderList: UIViewControllerRepresentable {
                 return cell
             }
             let row = rows[indexPath.row]
+            let column = self.column
             if let actions {
                 var background = UIBackgroundConfiguration.clear()
                 background.backgroundColor = actions.style.surface.canvasUIColor
@@ -734,7 +757,7 @@ struct ReaderList: UIViewControllerRepresentable {
                                 surface: actions.style.surface
                             ) { [weak store] in
                                 guard let store else { return }
-                                Task { await store.fillGap(after: row.entry.id, in: self.column) }
+                                Task { await store.fillGap(after: row.entry.id, in: column) }
                             }
                         }
                     }
@@ -742,6 +765,22 @@ struct ReaderList: UIViewControllerRepresentable {
                 }.margins(.all, 0)
             }
             return cell
+        }
+
+        override func tableView(_ tableView: UITableView, willBeginEditingRowAt indexPath: IndexPath) {
+            isSwipeEditing = true
+        }
+
+        override func tableView(_ tableView: UITableView, didEndEditingRowAt indexPath: IndexPath?) {
+            isSwipeEditing = false
+            guard appeared, !moving, deferredUpdate != nil else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.appeared, !self.moving, !self.isSwipeEditing,
+                      !self.tableView.isEditing, let store = self.store,
+                      let (actions, request, targetID) = self.deferredUpdate else { return }
+                self.deferredUpdate = nil
+                self.update(store, actions: actions, scrollRequest: request, scrollTargetID: targetID)
+            }
         }
 
         private func makeSwipeAction(_ kind: NXCardSwipeAction, for row: Row) -> UIContextualAction? {

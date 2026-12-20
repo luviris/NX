@@ -1937,20 +1937,19 @@ struct ReaderGallery: View {
         }
         recognizingOCR = true
         Task.detached(priority: .userInitiated) {
-            let text: String = await withCheckedContinuation { continuation in
-                let request = VNRecognizeTextRequest { req, _ in
-                    let observations = (req.results as? [VNRecognizedTextObservation]) ?? []
-                    let lines = observations.compactMap { $0.topCandidates(1).first?.string }
-                    continuation.resume(returning: lines.joined(separator: "\n"))
-                }
+            let text: String = autoreleasepool {
+                let request = VNRecognizeTextRequest()
                 request.recognitionLevel = .accurate
                 request.usesLanguageCorrection = true
                 request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP"]
                 let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
                 do {
                     try handler.perform([request])
+                    let observations = request.results ?? []
+                    let lines = observations.compactMap { $0.topCandidates(1).first?.string }
+                    return lines.joined(separator: "\n")
                 } catch {
-                    continuation.resume(returning: "")
+                    return ""
                 }
             }
             await MainActor.run {
@@ -2282,6 +2281,7 @@ struct ReaderGallery: View {
             chrome = true
             pull = 0
             pendingVideoSave = nil
+            loadedPhotos = loadedPhotos.filter { abs($0.key - page) <= 1 }
             if playback.media != current { playback.present(current, active: scenePhase == .active) }
         }
         .onChange(of: chrome, initial: true) { _, visible in
@@ -2380,18 +2380,19 @@ private struct ReaderRemoteGalleryImage: View {
         .task(id: (selected || preload) ? retry : nil) {
             guard selected || preload else {
                 failed = false
+                image = nil
                 if !selected { onImageLoaded?(nil) }
                 return
             }
             failed = false
             let fullURL = ReaderPost.Media.originalImageURL(from: url)
-            if retry == 0, let cached = ImageMemoryCache.shared.image(for: fullURL, maxPixelSize: 4096) {
+            if retry == 0, let cached = ImageMemoryCache.shared.image(for: fullURL, maxPixelSize: 2560) {
                 image = cached
                 if selected { onImageLoaded?(cached) }
                 return
             }
             let loaded = await ImageMemoryCache.shared.loadThumbnail(
-                url: fullURL, maxPixelSize: 4096, session: ImageMemoryCache.shared.activeSession, reload: retry > 0
+                url: fullURL, maxPixelSize: 2560, session: ImageMemoryCache.shared.activeSession, reload: retry > 0
             )
             guard !Task.isCancelled else { return }
             if let loaded {
@@ -2399,7 +2400,7 @@ private struct ReaderRemoteGalleryImage: View {
                 if selected { onImageLoaded?(loaded) }
             } else if selected {
                 let fallback = await ImageMemoryCache.shared.loadThumbnail(
-                    url: url, maxPixelSize: 2048, session: ImageMemoryCache.shared.activeSession, reload: retry > 0
+                    url: url, maxPixelSize: 1800, session: ImageMemoryCache.shared.activeSession, reload: retry > 0
                 )
                 guard !Task.isCancelled else { return }
                 image = fallback

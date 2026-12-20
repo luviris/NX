@@ -69,12 +69,13 @@ final class VideoPrewarmManager {
 
         func invalidate() {
             stopWatching()
-            item.asset.cancelLoading()
+            item.cancelPendingSeeks()
             player.cancelPendingPrerolls()
+            player.pause()
+            item.asset.cancelLoading()
+            player.replaceCurrentItem(with: nil)
             resourceLoader?.cancelAll()
             hlsRewriteLoader?.cancelAll()
-            player.pause()
-            player.replaceCurrentItem(with: nil)
         }
     }
 
@@ -314,7 +315,8 @@ final class VideoPrewarmManager {
                 headers: proxyHeaders,
                 entryURL: url,
                 mediaCredentials: isPublicTwimgCDN ? nil : mediaCredentials,
-                preferredQuality: initialQuality
+                preferredQuality: initialQuality,
+                callbackQueue: loaderQueue
             )
             let proxiedAsset = AVURLAsset(url: proxiedURL)
             proxiedAsset.resourceLoader.setDelegate(proxyLoader, queue: loaderQueue)
@@ -324,7 +326,7 @@ final class VideoPrewarmManager {
                   let rewrittenURL = HLSMasterRewriteLoader.rewriteURL(for: url) {
             // Reorder ONLY the 1KB master .m3u8 so AVPlayer starts directly on 1080p/720p from frame 1,
             // while all media segments still stream natively via CoreMedia https:// HTTP/2 & HTTP/3!
-            let masterLoader = HLSMasterRewriteLoader(quality: initialQuality)
+            let masterLoader = HLSMasterRewriteLoader(quality: initialQuality, callbackQueue: loaderQueue)
             let rewrittenAsset = AVURLAsset(url: rewrittenURL)
             rewrittenAsset.resourceLoader.setDelegate(masterLoader, queue: loaderQueue)
             hlsLoader = masterLoader

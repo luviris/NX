@@ -191,20 +191,25 @@ enum HLSPlaylistHelper {
 /// tier first, while rewriting all sub-playlists and segments to native `https://` URLs so
 /// Apple CoreMedia downloads every single media chunk directly over HTTP/2 & HTTP/3.
 final class HLSMasterRewriteLoader: NSObject, AVAssetResourceLoaderDelegate {
+    private static let sharedSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 20
+        return URLSession(configuration: config)
+    }()
+
     private let quality: VideoQualityPreference
-    private let session: URLSession
+    private let callbackQueue: DispatchQueue?
     private let lock = NSLock()
     private var activeTasks: [ObjectIdentifier: URLSessionDataTask] = [:]
+    private var isCancelled = false
 
     private static let httpScheme = "nxhls-http"
     private static let httpsScheme = "nxhls-https"
 
-    init(quality: VideoQualityPreference) {
+    init(quality: VideoQualityPreference, callbackQueue: DispatchQueue? = nil) {
         self.quality = quality
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 20
-        self.session = URLSession(configuration: config)
+        self.callbackQueue = callbackQueue
         super.init()
     }
 
@@ -234,15 +239,27 @@ final class HLSMasterRewriteLoader: NSObject, AVAssetResourceLoaderDelegate {
 
     func cancelAll() {
         lock.lock()
+        if isCancelled {
+            lock.unlock()
+            return
+        }
+        isCancelled = true
         let tasks = Array(activeTasks.values)
         activeTasks.removeAll()
         lock.unlock()
         tasks.forEach { $0.cancel() }
-        session.invalidateAndCancel()
     }
 
     deinit {
         cancelAll()
+    }
+
+    private func deliverOnCallbackQueue(_ work: @escaping () -> Void) {
+        if let callbackQueue {
+            callbackQueue.async(execute: work)
+        } else {
+            work()
+        }
     }
 
     func resourceLoader(
@@ -256,42 +273,57 @@ final class HLSMasterRewriteLoader: NSObject, AVAssetResourceLoaderDelegate {
 
         let key = ObjectIdentifier(loadingRequest)
         let qualityPref = self.quality
-        let task = session.dataTask(with: targetURL) { [weak self] data, response, error in
-            self?.removeTask(for: key)
-            if let error {
-                if (error as NSError).code != NSURLErrorCancelled {
-                    loadingRequest.finishLoading(with: error)
-                }
-                return
-            }
-            guard let httpResp = response as? HTTPURLResponse,
-                  (200...299).contains(httpResp.statusCode),
-                  let data,
-                  let text = String(data: data, encoding: .utf8) else {
-                loadingRequest.finishLoading(with: URLError(.badServerResponse))
-                return
-            }
-
-            let baseURL = httpResp.url ?? targetURL
-            let rewritten = HLSPlaylistHelper.rewriteMasterPlaylist(
-                text,
-                baseURL: baseURL,
-                quality: qualityPref,
-                urlTransform: { $0 } // Keep native https:// URLs so all segments bypass Swift completely!
-            )
-            let outData = Data(rewritten.utf8)
-            if let info = loadingRequest.contentInformationRequest {
-                info.contentType = UTType(mimeType: "application/vnd.apple.mpegurl")?.identifier ?? UTType.m3uPlaylist.identifier
-                info.contentLength = Int64(outData.count)
-                info.isByteRangeAccessSupported = false
-            }
-            loadingRequest.dataRequest?.respond(with: outData)
-            loadingRequest.finishLoading()
-        }
 
         lock.lock()
+        guard !isCancelled else {
+            lock.unlock()
+            return false
+        }
+        let task = Self.sharedSession.dataTask(with: targetURL) { [weak self] data, response, error in
+            guard let self else { return }
+            self.removeTask(for: key)
+            self.deliverOnCallbackQueue { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let cancelled = self.isCancelled
+                self.lock.unlock()
+                guard !cancelled, !loadingRequest.isCancelled, !loadingRequest.isFinished else { return }
+
+                if let error {
+                    if (error as NSError).code != NSURLErrorCancelled {
+                        loadingRequest.finishLoading(with: error)
+                    }
+                    return
+                }
+                guard let httpResp = response as? HTTPURLResponse,
+                      (200...299).contains(httpResp.statusCode),
+                      let data,
+                      let text = String(data: data, encoding: .utf8) else {
+                    loadingRequest.finishLoading(with: URLError(.badServerResponse))
+                    return
+                }
+
+                let baseURL = httpResp.url ?? targetURL
+                let rewritten = HLSPlaylistHelper.rewriteMasterPlaylist(
+                    text,
+                    baseURL: baseURL,
+                    quality: qualityPref,
+                    urlTransform: { $0 } // Keep native https:// URLs so all segments bypass Swift completely!
+                )
+                let outData = Data(rewritten.utf8)
+                guard !loadingRequest.isCancelled, !loadingRequest.isFinished else { return }
+                if let info = loadingRequest.contentInformationRequest {
+                    info.contentType = UTType(mimeType: "application/vnd.apple.mpegurl")?.identifier ?? UTType.m3uPlaylist.identifier
+                    info.contentLength = Int64(outData.count)
+                    info.isByteRangeAccessSupported = false
+                }
+                loadingRequest.dataRequest?.respond(with: outData)
+                loadingRequest.finishLoading()
+            }
+        }
         activeTasks[key] = task
         lock.unlock()
+
         task.resume()
         return true
     }

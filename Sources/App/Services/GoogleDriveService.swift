@@ -81,7 +81,8 @@ private final class BackgroundTaskToken {
 
     init(name: String) {
         taskID = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
-            Task { @MainActor in
+            // UIKit requires endBackgroundTask synchronously before the expiration handler returns.
+            MainActor.assumeIsolated {
                 self?.end()
             }
         }
@@ -213,32 +214,69 @@ enum GoogleDriveService {
             throw GoogleDriveError.invalidClientID
         }
 
-        let callbackURL: URL = try await withCheckedThrowingContinuation { continuation in
-            let session = ASWebAuthenticationSession(
-                url: authURL,
-                callbackURLScheme: scheme
-            ) { url, error in
-                Task { @MainActor in
-                    GoogleAuthPresentationAnchor.shared.activeSession = nil
-                }
-                if let error {
-                    if let authErr = error as? ASWebAuthenticationSessionError, authErr.code == .canceledLogin {
-                        continuation.resume(throwing: GoogleDriveError.cancelled)
-                    } else {
-                        continuation.resume(throwing: GoogleDriveError.tokenExchangeFailed(error.localizedDescription))
-                    }
+        GoogleAuthPresentationAnchor.shared.activeSession?.cancel()
+        GoogleAuthPresentationAnchor.shared.activeSession = nil
+
+        final class AuthContinuationGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var resumed = false
+            weak var session: ASWebAuthenticationSession?
+
+            func tryResume(_ work: () -> Void) {
+                lock.lock()
+                guard !resumed else {
+                    lock.unlock()
                     return
                 }
-                guard let url else {
-                    continuation.resume(throwing: GoogleDriveError.missingAuthCode)
-                    return
-                }
-                continuation.resume(returning: url)
+                resumed = true
+                lock.unlock()
+                work()
             }
-            session.presentationContextProvider = GoogleAuthPresentationAnchor.shared
-            session.prefersEphemeralWebBrowserSession = false
-            GoogleAuthPresentationAnchor.shared.activeSession = session
-            session.start()
+        }
+
+        let gate = AuthContinuationGate()
+        let callbackURL: URL = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let session = ASWebAuthenticationSession(
+                    url: authURL,
+                    callbackURLScheme: scheme
+                ) { url, error in
+                    Task { @MainActor in
+                        if GoogleAuthPresentationAnchor.shared.activeSession === gate.session {
+                            GoogleAuthPresentationAnchor.shared.activeSession = nil
+                        }
+                    }
+                    gate.tryResume {
+                        if let error {
+                            if let authErr = error as? ASWebAuthenticationSessionError, authErr.code == .canceledLogin {
+                                continuation.resume(throwing: GoogleDriveError.cancelled)
+                            } else {
+                                continuation.resume(throwing: GoogleDriveError.tokenExchangeFailed(error.localizedDescription))
+                            }
+                            return
+                        }
+                        guard let url else {
+                            continuation.resume(throwing: GoogleDriveError.missingAuthCode)
+                            return
+                        }
+                        continuation.resume(returning: url)
+                    }
+                }
+                gate.session = session
+                session.presentationContextProvider = GoogleAuthPresentationAnchor.shared
+                session.prefersEphemeralWebBrowserSession = false
+                GoogleAuthPresentationAnchor.shared.activeSession = session
+                if !session.start() {
+                    GoogleAuthPresentationAnchor.shared.activeSession = nil
+                    gate.tryResume {
+                        continuation.resume(throwing: GoogleDriveError.tokenExchangeFailed("无法启动 Google 授权窗口，请稍后重试。"))
+                    }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                gate.session?.cancel()
+            }
         }
 
         guard let cbComps = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false) else {

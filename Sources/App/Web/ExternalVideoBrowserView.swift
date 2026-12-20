@@ -316,6 +316,8 @@ final class ExternalShieldWebController: NSObject, ObservableObject {
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
+        observations.forEach { $0.invalidate() }
+        observations.removeAll()
         self.webView = webView
 
         observations.append(webView.observe(\.isLoading, options: [.new]) { [weak self] wv, _ in
@@ -634,21 +636,48 @@ extension ExternalShieldWebController: WKScriptMessageHandler {
             break
         }
     }
+    func tearDownWebView(_ target: WKWebView) {
+        if webView === target {
+            observations.forEach { $0.invalidate() }
+            observations.removeAll()
+            webView = nil
+        }
+        target.stopLoading()
+        target.navigationDelegate = nil
+        target.uiDelegate = nil
+        target.configuration.userContentController.removeScriptMessageHandler(forName: "videoShield")
+    }
 }
 
 private struct ShieldWebViewRepresentable: UIViewRepresentable {
     @ObservedObject var controller: ExternalShieldWebController
 
-    func makeUIView(context: Context) -> WKWebView {
-        controller.makeWebView()
+    func makeCoordinator() -> Coordinator {
+        Coordinator(controller: controller)
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    func makeUIView(context: Context) -> WKWebView {
+        context.coordinator.controller = controller
+        return controller.makeWebView()
+    }
 
-    static func dismantleUIView(_ uiView: WKWebView, coordinator: ()) {
-        uiView.stopLoading()
-        uiView.navigationDelegate = nil
-        uiView.uiDelegate = nil
-        uiView.configuration.userContentController.removeScriptMessageHandler(forName: "videoShield")
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.controller = controller
+    }
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        if let controller = coordinator.controller {
+            controller.tearDownWebView(uiView)
+        } else {
+            uiView.stopLoading()
+            uiView.navigationDelegate = nil
+            uiView.uiDelegate = nil
+            uiView.configuration.userContentController.removeScriptMessageHandler(forName: "videoShield")
+        }
+    }
+
+    final class Coordinator {
+        weak var controller: ExternalShieldWebController?
+        init(controller: ExternalShieldWebController) { self.controller = controller }
     }
 }

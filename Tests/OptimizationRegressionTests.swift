@@ -19,6 +19,7 @@ enum OptimizationRegressionTests {
         try clipboardPreferences()
         videoChromeAutoHidePolicy()
         externalVideoStreamPolicyAndRanking()
+        try await crashHardeningRegressions()
         settingsIndex()
         playerGestures()
         try diagnosticReports()
@@ -974,5 +975,61 @@ enum OptimizationRegressionTests {
             committedURL: URL(string: "https://cdn.example.org/page2")!
         )
         precondition(retainedOnNewHTMLPage.isEmpty)
+    }
+
+    private static func crashHardeningRegressions() async throws {
+        // 1. HLSMasterRewriteLoader repeated/concurrent cancelAll never invalidates a shared URLSession.
+        let callbackQueue = DispatchQueue(label: "test.hls.callback")
+        for _ in 0..<8 {
+            let loader = HLSMasterRewriteLoader(quality: .high, callbackQueue: callbackQueue)
+            loader.cancelAll()
+            loader.cancelAll()
+        }
+
+        // 2. TransferSlots.acquire with an already-cancelled Task immediately throws without leaking a waiter.
+        let slots = TransferSlots(1)
+        let blocker = UUID()
+        try await slots.acquire(blocker)
+        let preCancelled = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await slots.acquire(UUID())
+            preconditionFailure("Pre-cancelled acquire must throw")
+        }
+        do {
+            try await preCancelled.value
+            preconditionFailure("Expected CancellationError")
+        } catch is CancellationError {}
+        slots.release(blocker)
+        let after = UUID()
+        try await slots.acquire(after)
+        slots.release(after)
+
+        // 3. BrowsingStorage interleaved saveHistory + clearHistory stays serialized without resurrecting files.
+        let suiteName = "nx.test.browsing.crash.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suiteName, isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let storage = BrowsingStorage(defaults: defaults, storageDirectory: dir)
+        let owner = UUID()
+        for i in 0..<12 {
+            let item = HistoryItem(
+                url: "https://x.com/alice/status/\(1000 + i)",
+                title: "Post \(i)",
+                subtitle: "Body \(i)",
+                kind: .tweet
+            )
+            storage.saveHistory([item], for: owner)
+            storage.clearHistory(owner)
+        }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            storage.afterWrites { continuation.resume() }
+        }
+        let reloaded = await withCheckedContinuation { (continuation: CheckedContinuation<[HistoryItem], Never>) in
+            storage.load(owner) { items, _ in continuation.resume(returning: items) }
+        }
+        precondition(reloaded.isEmpty, "Cleared browsing history must not be resurrected by queued saves")
     }
 }

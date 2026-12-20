@@ -59,6 +59,8 @@ enum NXDeepLink {
 }
 
 final class NXAppDelegate: NSObject, UIApplicationDelegate {
+    private static var didRegisterTransferRefreshTask = false
+
     static func transferRefreshTaskID(bundleID: String? = Bundle.main.bundleIdentifier) -> String {
         let trimmed = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let prefix = trimmed.isEmpty ? "org.nx.app" : trimmed
@@ -66,13 +68,17 @@ final class NXAppDelegate: NSObject, UIApplicationDelegate {
     }
 
     static var transferRefreshTaskID: String {
-        transferRefreshTaskID(bundleID: Bundle.main.bundleIdentifier)
+        if let permitted = Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String],
+           let match = permitted.first(where: { $0.hasSuffix(".transfer.refresh") }) {
+            return match
+        }
+        return transferRefreshTaskID(bundleID: Bundle.main.bundleIdentifier)
     }
 
     @MainActor
     static func scheduleTransferRefreshIfNeeded() {
         TransferManager.shared.persistNow()
-        guard TransferManager.shared.hasActiveTransfers else { return }
+        guard didRegisterTransferRefreshTask, TransferManager.shared.hasActiveTransfers else { return }
         let req = BGProcessingTaskRequest(identifier: transferRefreshTaskID)
         req.requiresNetworkConnectivity = true
         req.requiresExternalPower = false
@@ -83,7 +89,7 @@ final class NXAppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        BGTaskScheduler.shared.register(
+        Self.didRegisterTransferRefreshTask = BGTaskScheduler.shared.register(
             forTaskWithIdentifier: Self.transferRefreshTaskID,
             using: nil
         ) { task in

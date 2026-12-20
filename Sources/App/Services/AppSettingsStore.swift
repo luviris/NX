@@ -122,7 +122,10 @@ final class AppSettingsStore: ObservableObject {
     func toggleLater(_ address: String, title: String) {
         guard let url = NXSavedLink.clean(address, postOnly: true) else { return }
         if shelf.later.contains(where: { $0.address == url }) { shelf.later.removeAll { $0.address == url } }
-        else { shelf.later.insert(NXSavedLink(title: String(title.prefix(100)), address: url, icon: "bookmark"), at: 0) }
+        else {
+            shelf.later.insert(NXSavedLink(title: String(title.prefix(100)), address: url, icon: "bookmark"), at: 0)
+            if shelf.later.count > 400 { shelf.later = Array(shelf.later.prefix(400)) }
+        }
     }
     func pin(_ link: NXSavedLink) {
         guard let address = NXSavedLink.clean(link.address) else { return }
@@ -130,7 +133,8 @@ final class AppSettingsStore: ObservableObject {
         copy.address = address
         copy.title = String(link.title.prefix(45))
         var pins = shelf.pins.filter { $0.id != link.id && $0.address != address }
-        pins.insert(copy,at: 0)
+        pins.insert(copy, at: 0)
+        if pins.count > 50 { pins = Array(pins.prefix(50)) }
         shelf.pins = pins
     }
     func unpin(_ id: UUID) {
@@ -144,6 +148,12 @@ final class AppSettingsStore: ObservableObject {
         let key = handle.lowercased()
         guard !key.isEmpty else { return }
         shelf.notes[key] = text.isEmpty ? nil : String(text.prefix(180))
+        if shelf.notes.count > 400 {
+            let overflow = shelf.notes.count - 400
+            for k in shelf.notes.keys.sorted().prefix(overflow) where k != key {
+                shelf.notes.removeValue(forKey: k)
+            }
+        }
     }
     var todayCount: Int { Calendar.current.isDateInToday(shelf.quotaDay) ? shelf.used : 0 }
     func allowAutomaticTranslation() -> Bool {
@@ -368,19 +378,36 @@ final class AppSettingsStore: ObservableObject {
         }
     }
 
+    private var cachedAccountDataStores: [UUID: WKWebsiteDataStore] = [:]
+    private var appliedProxyByStoreKey: [String: AppliedProxy] = [:]
+
     var activeAccount: AccountProfile {
-        accounts.first(where: { $0.id == activeAccountID }) ?? accounts[0]
+        accounts.first(where: { $0.id == activeAccountID })
+            ?? accounts.first
+            ?? AccountProfile(name: "默认账号", isDefault: true)
     }
 
     func activeWebsiteDataStore() -> WKWebsiteDataStore {
         let account = activeAccount
         let store: WKWebsiteDataStore
+        let storeKey: String
         if account.isDefault {
             store = WKWebsiteDataStore.default()
+            storeKey = "default"
         } else {
-            store = WKWebsiteDataStore(forIdentifier: account.id)
+            if let existing = cachedAccountDataStores[account.id] {
+                store = existing
+            } else {
+                let created = WKWebsiteDataStore(forIdentifier: account.id)
+                cachedAccountDataStores[account.id] = created
+                store = created
+            }
+            storeKey = account.id.uuidString
         }
-        ProxyManager.apply(to: store, settings: proxy, password: proxyPassword)
+        if appliedProxyByStoreKey[storeKey] != appliedProxy {
+            ProxyManager.apply(to: store, settings: proxy, password: proxyPassword)
+            appliedProxyByStoreKey[storeKey] = appliedProxy
+        }
         return store
     }
 
@@ -393,9 +420,12 @@ final class AppSettingsStore: ObservableObject {
     }
 
     func removeAccount(_ account: AccountProfile) {
-        guard !account.isDefault, TransferManager.shared.activeRecords(for: account.id).isEmpty else { return }
+        guard !account.isDefault, accounts.count > 1,
+              TransferManager.shared.activeRecords(for: account.id).isEmpty else { return }
         TransferManager.shared.clearFinished(for: account.id)
         accounts.removeAll(where: { $0.id == account.id })
+        cachedAccountDataStores.removeValue(forKey: account.id)
+        appliedProxyByStoreKey.removeValue(forKey: account.id.uuidString)
         loads[account.id] = nil
         historyRevisions[account.id] = nil
         dirtyHistoryAccounts.remove(account.id)
@@ -465,7 +495,8 @@ final class AppSettingsStore: ObservableObject {
         }
         saveCodable(normalized, key: Keys.proxy)
         appliedProxy = next
-        cachedURLSessions.values.forEach { $0.finishTasksAndInvalidate() }
+        // Delegate-less URLSessions have no retain cycle and reclaim automatically once in-flight tasks finish.
+        // Never call finishTasksAndInvalidate() here because concurrent async callers may still hold a reference.
         cachedURLSessions.removeAll()
         applyProxy()
         VideoPrewarmManager.shared.clearAll()
@@ -473,10 +504,17 @@ final class AppSettingsStore: ObservableObject {
     }
 
     func applyProxy() {
-        ProxyManager.apply(to: WKWebsiteDataStore.default(), settings: proxy, password: proxyPassword)
+        let defaultStore = WKWebsiteDataStore.default()
+        ProxyManager.apply(to: defaultStore, settings: proxy, password: proxyPassword)
+        appliedProxyByStoreKey["default"] = appliedProxy
         for account in accounts where !account.isDefault {
-            let store = WKWebsiteDataStore(forIdentifier: account.id)
+            let store = cachedAccountDataStores[account.id] ?? {
+                let created = WKWebsiteDataStore(forIdentifier: account.id)
+                cachedAccountDataStores[account.id] = created
+                return created
+            }()
             ProxyManager.apply(to: store, settings: proxy, password: proxyPassword)
+            appliedProxyByStoreKey[account.id.uuidString] = appliedProxy
         }
     }
 
@@ -787,6 +825,7 @@ final class AppSettingsStore: ObservableObject {
 
     private var flushTask: UIBackgroundTaskIdentifier = .invalid
     private var flushGeneration = 0
+    private var flushTimeoutTask: Task<Void, Never>?
 
     func flushPendingHistorySave() {
         flushSpots()
@@ -794,7 +833,10 @@ final class AppSettingsStore: ObservableObject {
         historySaveTask = nil
         if UIApplication.shared.applicationState != .active, flushTask == .invalid {
             flushTask = UIApplication.shared.beginBackgroundTask(withName: "NXBrowsingSave") { [weak self] in
-                Task { @MainActor in self?.endFlush() }
+                // UIKit requires endBackgroundTask to be called synchronously before the expiration handler returns.
+                MainActor.assumeIsolated {
+                    self?.endFlush()
+                }
             }
         }
         persistDirtyHistories()
@@ -802,14 +844,24 @@ final class AppSettingsStore: ObservableObject {
     }
 
     private func endFlush() {
+        flushTimeoutTask?.cancel()
+        flushTimeoutTask = nil
         guard flushTask != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(flushTask)
+        let id = flushTask
         flushTask = .invalid
+        UIApplication.shared.endBackgroundTask(id)
     }
 
     private func finishFlushWhenIdle() {
         flushGeneration &+= 1
         let generation = flushGeneration
+        flushTimeoutTask?.cancel()
+        // Never leave a background assertion open indefinitely if a load is stalled; bound to 8 seconds.
+        flushTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            guard !Task.isCancelled, let self, self.flushGeneration == generation else { return }
+            self.endFlush()
+        }
         guard loads.isEmpty else { return }
         storage.afterWrites { [weak self] in
             guard let self, self.flushGeneration == generation else { return }
@@ -931,6 +983,13 @@ final class AppSettingsStore: ObservableObject {
 
     private static func hasStoredRecords(forKey key: String) -> Bool {
         guard let data = UserDefaults.standard.data(forKey: key), !data.isEmpty else { return false }
+        // Fast-path avoid full multi-MB JSON deserialization on cold launch when payload is a non-empty JSON array.
+        if data.count > 64 {
+            let trimmedFirst = data.first { $0 != 0x20 && $0 != 0x09 && $0 != 0x0A && $0 != 0x0D }
+            if trimmedFirst == UInt8(ascii: "[") {
+                return true
+            }
+        }
         // Unknown old row types should still be visible as unassigned legacy data.
         let rows = (try? JSONSerialization.jsonObject(with: data)) as? [Any]
         return rows?.isEmpty != true

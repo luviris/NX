@@ -200,11 +200,13 @@ final class BrowsingStorage: @unchecked Sendable {
         lock.lock()
         revisions[key, default: 0] &+= 1
         lock.unlock()
-        if let url = fileURL(for: key) { try? FileManager.default.removeItem(at: url) }
         defaults.removeObject(forKey: key)
-        if let also {
-            if let alsoURL = fileURL(for: also) { try? FileManager.default.removeItem(at: alsoURL) }
-            defaults.removeObject(forKey: also)
+        if let also { defaults.removeObject(forKey: also) }
+        let keyURL = fileURL(for: key)
+        let alsoURL = also.flatMap { fileURL(for: $0) }
+        queue.async {
+            if let keyURL { try? FileManager.default.removeItem(at: keyURL) }
+            if let alsoURL { try? FileManager.default.removeItem(at: alsoURL) }
         }
     }
     func clearHistory(_ owner: UUID) { invalidate(history(owner), also: progress(owner)) }

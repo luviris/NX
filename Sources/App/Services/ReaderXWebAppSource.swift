@@ -485,11 +485,11 @@ private final class ReaderProxySessionBox: @unchecked Sendable {
             lock.unlock()
             return
         }
-        let old = session
         signature = nextSig
+        // Delegate-less URLSessions reclaim automatically once in-flight tasks finish;
+        // never call finishTasksAndInvalidate() while async callers may still hold the prior session.
         session = Self.buildSession(proxy: proxy, password: password)
         lock.unlock()
-        old.finishTasksAndInvalidate()
     }
 
     private static func makeSignature(proxy: ProxySettings, password: String) -> String {

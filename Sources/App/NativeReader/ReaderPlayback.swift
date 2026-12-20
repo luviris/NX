@@ -658,7 +658,10 @@ final class ReaderPlayback: ObservableObject {
         cancelTimeout()
         observations.removeAll()
         checkpoint()
+        player?.cancelPendingPrerolls()
+        player?.currentItem?.cancelPendingSeeks()
         player?.pause()
+        player?.currentItem?.asset.cancelLoading()
         player?.replaceCurrentItem(with: nil)
         player = nil
         activeItemCancel?()
@@ -884,10 +887,9 @@ struct ReaderInlineMovie: View {
                 Color.black
                 ReaderMovieSurface(playback: playback)
                     .id(playback.player.map(ObjectIdentifier.init))
-                ReaderMovieStatus(playback: playback)
+                ReaderMovieStatus(playback: playback, allowsQualitySwitch: false)
                 VStack(spacing: 0) {
                     HStack(spacing: 0) {
-                        ReaderQualityMenu(playback: playback)
                         Spacer()
                         control("arrow.up.left.and.arrow.down.right", "全屏播放", action: expand)
                     }
@@ -934,7 +936,12 @@ struct ReaderInlineMovie: View {
                 .accessibilityIdentifier("reader.media.\(item.artwork)")
             }
         }
-        .onDisappear { playback.stopInline(id) }
+        .onDisappear {
+            guard playback.inlineID == id else { return }
+            DispatchQueue.main.async {
+                playback.stopInline(id)
+            }
+        }
     }
 
     private func control(_ icon: String, _ label: String, action: @escaping () -> Void) -> some View {
@@ -1154,6 +1161,12 @@ private struct ReaderAVPlayerRepresentable: UIViewControllerRepresentable {
 
     static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: Coordinator) {
         coordinator.releaseSuperResolution()
+        if coordinator.parent.isPictureInPictureActive {
+            let onPiPChanged = coordinator.parent.onPiPChanged
+            DispatchQueue.main.async {
+                onPiPChanged(false)
+            }
+        }
         uiViewController.delegate = nil
     }
 
@@ -1210,7 +1223,10 @@ private struct ReaderAVPlayerRepresentable: UIViewControllerRepresentable {
             host.onStateChanged = nil
             host.tearDown()
             host.overlayView?.removeFromSuperview()
-            parent.onSuperResolutionState(false, nil)
+            let onState = parent.onSuperResolutionState
+            DispatchQueue.main.async {
+                onState(false, nil)
+            }
         }
 
         @objc func handleSingleTap(_ gesture: UITapGestureRecognizer) {
@@ -1320,7 +1336,27 @@ private struct ReaderAVPlayerRepresentable: UIViewControllerRepresentable {
         }
 
         nonisolated func playerViewControllerWillStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
-            Task { @MainActor in self.parent.onPiPChanged(true) }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self.srHost?.configure(
+                        player: self.parent.player,
+                        mode: self.parent.superResolutionMode,
+                        videoGravity: self.parent.videoGravity,
+                        suspendedForPiP: true
+                    )
+                    self.parent.onPiPChanged(true)
+                }
+            } else {
+                Task { @MainActor in
+                    self.srHost?.configure(
+                        player: self.parent.player,
+                        mode: self.parent.superResolutionMode,
+                        videoGravity: self.parent.videoGravity,
+                        suspendedForPiP: true
+                    )
+                    self.parent.onPiPChanged(true)
+                }
+            }
         }
 
         nonisolated func playerViewControllerDidStopPictureInPicture(_ playerViewController: AVPlayerViewController) {
@@ -1341,13 +1377,14 @@ private struct ReaderAVPlayerRepresentable: UIViewControllerRepresentable {
 
 private struct ReaderMovieStatus: View {
     @ObservedObject var playback: ReaderPlayback
+    var allowsQualitySwitch = true
 
     var body: some View {
         switch playback.phase {
         case .loading, .waiting:
             VStack(spacing: 5) {
                 ProgressView(playback.phase == .loading ? "正在加载视频" : "正在缓冲").tint(.white)
-                if playback.slow && (playback.media?.variants.count ?? 0) > 1 {
+                if allowsQualitySwitch && playback.slow && (playback.media?.variants.count ?? 0) > 1 {
                     Text("加载较慢，可切换画质").font(.caption)
                 }
             }

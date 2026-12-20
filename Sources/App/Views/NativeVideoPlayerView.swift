@@ -482,8 +482,9 @@ struct NativeVideoPlayerView: View {
                                                 .lineLimit(1)
                                         }
                                         Spacer()
-                                        if transfer.progress > 0 {
-                                            Text("\(Int(round(transfer.progress * 100)))%")
+                                        if transfer.progress.isFinite && transfer.progress > 0 {
+                                            let pct = Int(round(min(1.0, max(0.0, transfer.progress)) * 100))
+                                            Text("\(pct)%")
                                                 .font(.caption2.monospacedDigit().weight(.bold))
                                                 .foregroundStyle(Color.white)
                                         } else {
@@ -620,6 +621,9 @@ struct NativeVideoPlayerView: View {
             sceneInactive = false
             if player != nil && waitingForVideo { scheduleSlowHint() }
             if showTopControls { scheduleAutoHideIfPlaying() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            sceneInactive = true
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
             sceneInactive = true
@@ -1188,16 +1192,16 @@ struct NativeVideoPlayerView: View {
         timeControlObservation = nil
         presentationSizeObservation?.invalidate()
         presentationSizeObservation = nil
-        resourceLoader?.cancelAll()
-        resourceLoader = nil
-        hlsRewriteLoader?.cancelAll()
-        hlsRewriteLoader = nil
         player?.cancelPendingPrerolls()
         player?.currentItem?.cancelPendingSeeks()
         player?.pause()
         player?.currentItem?.asset.cancelLoading()
         player?.replaceCurrentItem(with: nil)
         player = nil
+        resourceLoader?.cancelAll()
+        resourceLoader = nil
+        hlsRewriteLoader?.cancelAll()
+        hlsRewriteLoader = nil
         if deactivateAudioSession {
             VideoPrewarmManager.shared.deactivateAudioSessionAsync()
         }
@@ -1596,10 +1600,18 @@ private struct AVPlayerContainer: UIViewControllerRepresentable {
         }
 
         nonisolated func playerViewControllerWillStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
-            Task { @MainActor in
-                self.isUsingPictureInPicture = true
-                self.srOverlay?.isSuspendedForPiP = true
-                self.onPiPChanged?(true)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self.isUsingPictureInPicture = true
+                    self.srOverlay?.isSuspendedForPiP = true
+                    self.onPiPChanged?(true)
+                }
+            } else {
+                Task { @MainActor in
+                    self.isUsingPictureInPicture = true
+                    self.srOverlay?.isSuspendedForPiP = true
+                    self.onPiPChanged?(true)
+                }
             }
         }
 

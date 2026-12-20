@@ -629,7 +629,27 @@ private struct ReaderShell: View {
                 clipboardTask = nil
                 hasClipboardLink = false
                 store.writer?.flushDrafts()
-                Task { await store.flushPersistence() }
+                @MainActor final class BackgroundFlushHandle {
+                    private var taskID: UIBackgroundTaskIdentifier = .invalid
+                    init() {
+                        taskID = UIApplication.shared.beginBackgroundTask(withName: "NXReaderFlush") { [weak self] in
+                            MainActor.assumeIsolated {
+                                self?.end()
+                            }
+                        }
+                    }
+                    func end() {
+                        guard taskID != .invalid else { return }
+                        let current = taskID
+                        taskID = .invalid
+                        UIApplication.shared.endBackgroundTask(current)
+                    }
+                }
+                let bgHandle = BackgroundFlushHandle()
+                Task { @MainActor in
+                    defer { bgHandle.end() }
+                    await store.flushPersistence()
+                }
             }
         }
         .onAppear { detectClipboardLinkOnLaunchIfNeeded() }
@@ -1117,12 +1137,14 @@ private struct ReaderStack: View {
     @State private var showSnapshots = false
     @State private var snapshotsAfterSettings = false
     @State private var showSignIn = false
+    @State private var recoverAfterSignIn = false
     @State private var showTransfers = false
     @State private var showDM = false
     @State private var peekedAuthor: ReaderPost.Author? = nil
     @State private var selectedTextPost: ReaderPost? = nil
     @State private var shareCardPayload: (post: ReaderPost, quoted: ReaderPost?)? = nil
     @State private var aiTextTask: NXTextAITask? = nil
+    @State private var pendingAITextTaskAfterGallery: NXTextAITask? = nil
     @State private var pendingDeletePost: ReaderPost? = nil
     @State private var savingImages = false
     @State private var saveToast: ReaderMediaSaveFeedback?
@@ -1470,7 +1492,12 @@ private struct ReaderStack: View {
             }
         }
         .modifier(ReaderInteractionPresenter(store: store, request: $request, open: actions.open))
-        .fullScreenCover(item: $gallery) {
+        .fullScreenCover(item: $gallery, onDismiss: {
+            if let pending = pendingAITextTaskAfterGallery {
+                pendingAITextTaskAfterGallery = nil
+                aiTextTask = pending
+            }
+        }) {
             ReaderGallery(
                 selection: $0,
                 playback: playback,
@@ -1478,10 +1505,10 @@ private struct ReaderStack: View {
                 activeTransfer: activeTransfer,
                 transfersSheet: transfersSheet,
                 onTranslateText: translator == nil ? nil : { text in
-                    aiTextTask = NXTextAITask(text: text, mode: .translate)
+                    pendingAITextTaskAfterGallery = NXTextAITask(text: text, mode: .translate)
                 },
                 onSummarizeText: translator == nil ? nil : { text in
-                    aiTextTask = NXTextAITask(text: text, mode: .summarize)
+                    pendingAITextTaskAfterGallery = NXTextAITask(text: text, mode: .summarize)
                 }
             )
         }
@@ -1569,11 +1596,16 @@ private struct ReaderStack: View {
                     .presentationCornerRadius(24)
             }
         }
-        .sheet(isPresented: $showSignIn) {
+        .sheet(isPresented: $showSignIn, onDismiss: {
+            if recoverAfterSignIn {
+                recoverAfterSignIn = false
+                showSaveToast(ReaderMediaSaveFeedback(success: true, message: "X 会话已更新，正在刷新内容…"))
+                Task { await store.recoverAfterSignIn() }
+            }
+        }) {
             if let signInSheet {
                 signInSheet {
-                    showSaveToast(ReaderMediaSaveFeedback(success: true, message: "X 会话已更新，正在刷新内容…"))
-                    Task { await store.recoverAfterSignIn() }
+                    recoverAfterSignIn = true
                 }
                 .presentationCornerRadius(24)
             }
@@ -1617,6 +1649,7 @@ private struct ReaderHome: View {
     @State private var showFiles = false
     @State private var importing = false
     @State private var showDiagnostics = false
+    @State private var openSettingsAfterDiagnostics = false
     @State private var bootstrapStatus: ReaderBootstrapStatus?
     @State private var imageCacheStats: (files: Int, bytes: Int64) = (0, 0)
     @State private var showingErrorPill = false
@@ -1711,7 +1744,7 @@ private struct ReaderHome: View {
             scrollRequests[store.lane, default: 0] += 1
         case .prevPost:
             guard !visibleEntries.isEmpty else { return }
-            keyboardCursorIndex = max(0, keyboardCursorIndex - 1)
+            keyboardCursorIndex = min(visibleEntries.count - 1, max(0, keyboardCursorIndex - 1))
             let entry = visibleEntries[keyboardCursorIndex].entry
             scrollTargetIDs[store.lane] = entry.id
             scrollRequests[store.lane, default: 0] += 1
@@ -1879,7 +1912,15 @@ private struct ReaderHome: View {
         .task(id: online ? visibleFeed : nil) {
             await checkWhileReading(online ? visibleFeed : nil)
         }
-        .sheet(isPresented: $showDiagnostics) { diagnostics }
+        .onChange(of: store.lane) { _, _ in
+            keyboardCursorIndex = 0
+        }
+        .sheet(isPresented: $showDiagnostics, onDismiss: {
+            if openSettingsAfterDiagnostics {
+                openSettingsAfterDiagnostics = false
+                openSettings?()
+            }
+        }) { diagnostics }
         .sheet(isPresented: $showListManager) {
             NXListManagerSheet(store: store, tint: actions.style.tint)
         }
@@ -2347,10 +2388,10 @@ private struct ReaderHome: View {
                             }
                         }
                         .accessibilityIdentifier("reader.clearBootstrapCache")
-                        if let openSettings {
+                        if openSettings != nil {
                             Button {
+                                openSettingsAfterDiagnostics = true
                                 showDiagnostics = false
-                                openSettings()
                             } label: {
                                 Label("打开应用设置与故障日志", systemImage: "doc.text.magnifyingglass")
                             }
@@ -2361,8 +2402,10 @@ private struct ReaderHome: View {
                 Section("本机图片缓存") {
                     LabeledContent("缩略图缓存", value: "\(imageCacheStats.files) 个文件 · \(ByteCountFormatter.string(fromByteCount: imageCacheStats.bytes, countStyle: .file))")
                     Button("清理图片磁盘缓存") {
-                        ImageMemoryCache.shared.clearDiskCache()
-                        imageCacheStats = ImageMemoryCache.shared.diskCacheSummary()
+                        Task {
+                            await ImageMemoryCache.shared.clearDiskCacheAsync()
+                            imageCacheStats = await ImageMemoryCache.shared.diskCacheSummaryAsync()
+                        }
                     }
                     .disabled(imageCacheStats.files == 0)
                     .accessibilityIdentifier("reader.clearImageCache")
@@ -2390,7 +2433,7 @@ private struct ReaderHome: View {
             .navigationTitle("阅读诊断").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("完成") { showDiagnostics = false } }
             .task {
-                imageCacheStats = ImageMemoryCache.shared.diskCacheSummary()
+                imageCacheStats = await ImageMemoryCache.shared.diskCacheSummaryAsync()
                 if store.isLive {
                     bootstrapStatus = await store.bootstrapStatus()
                 }

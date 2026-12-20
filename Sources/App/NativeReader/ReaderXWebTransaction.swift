@@ -188,7 +188,18 @@ actor ReaderXWebTransactionIDProvider: ReaderXWebTransactionIDProviding {
         )
         request.setValue(session.cookieHeader, forHTTPHeaderField: "Cookie")
         do {
-            let (data, response) = try await transport.send(request)
+            let (data, response): (Data, HTTPURLResponse) = try await {
+                do {
+                    return try await transport.send(request)
+                } catch {
+                    guard ReaderXWebSource.isTransientBootstrapTransportError(error), !Task.isCancelled else {
+                        throw error
+                    }
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard !Task.isCancelled else { throw CancellationError() }
+                    return try await transport.send(request)
+                }
+            }()
             let elapsed = Int(max(0, ProcessInfo.processInfo.systemUptime - started) * 1000)
             if Self.isLoginRedirect(response) {
                 recordFailureBackoff(response: response)

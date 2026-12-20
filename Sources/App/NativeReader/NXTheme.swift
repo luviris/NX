@@ -423,9 +423,13 @@ struct NXShareablePostCardView: View {
                     .background(tint.opacity(0.14), in: Capsule())
             }
 
-            Text(post.readingText.isEmpty ? post.text : post.readingText)
+            let rawBody = post.readingText.isEmpty ? post.text : post.readingText
+            let truncated = rawBody.count > 1200
+            let displayBody = truncated ? (String(rawBody.prefix(1200)) + "…") : rawBody
+            Text(displayBody)
                 .font(.system(size: 16))
                 .lineSpacing(5)
+                .lineLimit(28)
                 .foregroundStyle(surface.primaryInk)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -476,7 +480,7 @@ struct NXShareablePostCardView: View {
     static func renderImage(post: ReaderPost, quoted: ReaderPost?, surface: NXSurfaceTheme, tint: Color) -> UIImage? {
         let view = NXShareablePostCardView(post: post, quoted: quoted, surface: surface, tint: tint)
         let renderer = ImageRenderer(content: view)
-        renderer.scale = 3.0
+        renderer.scale = 2.0
         return renderer.uiImage
     }
 }

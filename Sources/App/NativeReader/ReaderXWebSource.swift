@@ -100,6 +100,7 @@ enum ReaderXWebRegistryParser {
             || lower.hasPrefix("heart-flip-")
             || lower.hasPrefix("lottie-")
             || lower.hasPrefix("emoji-")
+            || lower.hasPrefix("mf-manifest")
     }
 
     static func scriptURLs(in text: String, relativeTo baseURL: URL? = nil) -> [URL] {
@@ -495,6 +496,12 @@ struct ReaderXWebRequestPolicy: Sendable {
     var burst429MaxDelay: TimeInterval
     /// Maximum cooldown for true window exhaustion (`x-rate-limit-remaining == 0` or explicit `Retry-After`).
     var hard429MaxDelay: TimeInterval
+    /// Number of static `abs.twimg.com` JS bundle chunks fetched concurrently per wave during bootstrap.
+    var bootstrapScriptConcurrency: Int = 6
+    /// Soft time budget (seconds) for scanning additional lazy chunks once bearer + transaction indices are ready (0 disables).
+    var bootstrapScanBudget: TimeInterval = 8.0
+    /// Delay before the single transient transport retry on `GET https://x.com/home` (e.g. proxy TLS reset).
+    var bootstrapRetryDelay: TimeInterval = 0.25
 
     static let live = ReaderXWebRequestPolicy(
         maxConcurrentRequests: 2,
@@ -507,7 +514,10 @@ struct ReaderXWebRequestPolicy: Sendable {
         profileCacheTTL: 300,
         burst429BaseDelay: 15,
         burst429MaxDelay: 60,
-        hard429MaxDelay: 900
+        hard429MaxDelay: 900,
+        bootstrapScriptConcurrency: 6,
+        bootstrapScanBudget: 8.0,
+        bootstrapRetryDelay: 0.25
     )
 
     static let testing = ReaderXWebRequestPolicy(
@@ -521,7 +531,10 @@ struct ReaderXWebRequestPolicy: Sendable {
         profileCacheTTL: 300,
         burst429BaseDelay: 15,
         burst429MaxDelay: 60,
-        hard429MaxDelay: 900
+        hard429MaxDelay: 900,
+        bootstrapScriptConcurrency: 6,
+        bootstrapScanBudget: 0,
+        bootstrapRetryDelay: 0
     )
 }
 
@@ -1175,7 +1188,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         guard !pending.isEmpty else { return thread }
         let all = [thread.post] + thread.ancestors + thread.replies + thread.otherPosts + thread.references
         let hydrated = await hydrateVMAPs(in: all, pending: pending)
-        let byID = Dictionary(uniqueKeysWithValues: hydrated.map { ($0.id, $0) })
+        let byID = Dictionary(hydrated.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return ReaderThread(
             post: byID[thread.post.id] ?? thread.post,
             ancestors: thread.ancestors.map { byID[$0.id] ?? $0 },
@@ -1192,7 +1205,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
     ) async -> ReaderThreadPage {
         guard !pending.isEmpty else { return page }
         let hydrated = await hydrateVMAPs(in: page.posts + page.references, pending: pending)
-        let byID = Dictionary(uniqueKeysWithValues: hydrated.map { ($0.id, $0) })
+        let byID = Dictionary(hydrated.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return ReaderThreadPage(
             posts: page.posts.map { byID[$0.id] ?? $0 },
             references: page.references.map { byID[$0.id] ?? $0 },
@@ -1746,7 +1759,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         var segmentIndex = 0
         while offset < data.count {
             let end = min(data.count, offset + chunkSize)
-            let chunk = data[offset..<end]
+            let chunk = data[(data.startIndex + offset)..<(data.startIndex + end)]
             let boundary = "NXBoundary-\(UUID().uuidString)"
             var multipart = Data()
             func appendField(_ name: String, _ value: String) {
@@ -1999,7 +2012,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         }
         let parsed = try ReaderXWebParsing.sectionWithPendingVMAPs(from: payload, section: section)
         let page = await hydrateVMAPs(in: parsed.page, pending: parsed.pendingVMAPs)
-        let index = Dictionary(uniqueKeysWithValues: page.posts.map { ($0.id, $0) })
+        let index = Dictionary(page.posts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let mediaOnly: Bool
         switch section {
         case .media, .profile(_, tab: .media): mediaOnly = true
@@ -2056,7 +2069,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         }
         let parsed = try ReaderXWebParsing.sectionWithPendingVMAPs(from: payload, section: .search(term, order: order))
         let page = await hydrateVMAPs(in: parsed.page, pending: parsed.pendingVMAPs)
-        let index = Dictionary(uniqueKeysWithValues: page.posts.map { ($0.id, $0) })
+        let index = Dictionary(page.posts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let posts = page.entries.compactMap { index[$0.postID] }
         return ReaderSectionPage(posts: posts, references: page.posts, next: page.next)
     }
@@ -2084,7 +2097,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             features: Self.timelineFeatures, fieldToggles: nil, session: session)
         let parsed = try ReaderXWebParsing.homePageWithPendingVMAPs(from: payload)
         let page = await hydrateVMAPs(in: parsed.page, pending: parsed.pendingVMAPs)
-        let index = Dictionary(uniqueKeysWithValues: page.posts.map { ($0.id, $0) })
+        let index = Dictionary(page.posts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         candidates += page.entries.compactMap { index[$0.postID] }
         var seen = Set<String>()
         let posts = candidates.filter {
@@ -2807,6 +2820,30 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         return fresh
     }
 
+    static func isTransientBootstrapTransportError(_ error: Error) -> Bool {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .secureConnectionFailed, .networkConnectionLost, .cannotConnectToHost, .timedOut:
+                return true
+            default:
+                return false
+            }
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            switch nsError.code {
+            case NSURLErrorSecureConnectionFailed,
+                 NSURLErrorNetworkConnectionLost,
+                 NSURLErrorCannotConnectToHost,
+                 NSURLErrorTimedOut:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
     private func fetchRegistry(
         session: ReaderXWebSession,
         requiredOperation: String? = nil
@@ -2821,7 +2858,20 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         home.setValue(activeSession.cookieHeader, forHTTPHeaderField: "Cookie")
         let (homeData, homeResponse): (Data, HTTPURLResponse)
         do {
-            (homeData, homeResponse) = try await sendGoverned(home, bucket: Self.bootstrapBucket)
+            (homeData, homeResponse) = try await {
+                do {
+                    return try await sendGoverned(home, bucket: Self.bootstrapBucket)
+                } catch {
+                    guard Self.isTransientBootstrapTransportError(error), !Task.isCancelled else {
+                        throw error
+                    }
+                    if policy.bootstrapRetryDelay > 0 {
+                        try? await sleep(policy.bootstrapRetryDelay)
+                    }
+                    guard !Task.isCancelled else { throw CancellationError() }
+                    return try await sendGoverned(home, bucket: Self.bootstrapBucket, exemptFromPacing: true)
+                }
+            }()
         } catch let http as HTTPFailure {
             let elapsed = Int(max(0, ProcessInfo.processInfo.systemUptime - started) * 1000)
             diagnostics?.record(operation: .bootstrap, elapsedMs: elapsed,
@@ -2870,81 +2920,165 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         var discoveredLegacy = ReaderXWebRegistryParser.legacyQueryIDs(in: html)
         var discoveredRelay = ReaderXWebRegistryParser.relayQueryIDs(in: html)
         var discoveredBearer = ReaderXWebRegistryParser.bearer(in: html)
-        while !queue.isEmpty, seen.count < 48 {
+        let maxScannedScripts = 48
+        let batchSize = max(1, policy.bootstrapScriptConcurrency)
+        let activeTransport = self.transport
+        let userAgent = Self.userAgent
+
+        scanLoop: while !queue.isEmpty, seen.count < maxScannedScripts {
             if Task.isCancelled { break }
-            let url = queue.removeFirst()
-            guard seen.insert(url).inserted else { continue }
-            var request = URLRequest(url: url)
-            request.httpShouldHandleCookies = false
-            request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-            guard let (data, response) = try? await transport.send(request),
-                  (200...299).contains(response.statusCode),
-                  let script = String(data: data, encoding: .utf8) else { continue }
-            discoveredLegacy.merge(ReaderXWebRegistryParser.legacyQueryIDs(in: script)) { _, new in new }
-            discoveredRelay.merge(ReaderXWebRegistryParser.relayQueryIDs(in: script)) { _, new in new }
-            if discoveredBearer == nil {
-                discoveredBearer = ReaderXWebRegistryParser.bearer(in: script)
+            var wave = [URL]()
+            let firstIsPrioritized = requiredOperation == Self.searchOperation
+                && prioritizedSearchScripts.contains(queue[0])
+            while !queue.isEmpty, wave.count < batchSize, seen.count < maxScannedScripts {
+                if firstIsPrioritized && !prioritizedSearchScripts.contains(queue[0]) {
+                    break
+                }
+                let candidate = queue.removeFirst()
+                if seen.insert(candidate).inserted {
+                    wave.append(candidate)
+                }
             }
-            if dynamicIndices == nil,
-               let txURL = ReaderXWebTransactionParser.xWebTransactionScriptURL(in: script, relativeTo: url) {
-                var txReq = URLRequest(url: txURL)
-                txReq.httpShouldHandleCookies = false
-                txReq.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-                if let (txData, txResp) = try? await transport.send(txReq),
-                   (200...299).contains(txResp.statusCode),
-                   let txScript = String(data: txData, encoding: .utf8),
-                   let parsedIndices = ReaderXWebTransactionParser.indices(fromOndemandScript: txScript) {
-                    dynamicIndices = parsedIndices
-                    if let snapshot = ReaderXWebTransactionParser.snapshot(
-                        from: html,
-                        keyByteIndices: parsedIndices,
-                        loadedAt: now()
-                    ) {
-                        await onTransactionSnapshot?(snapshot)
-                        seededTransactionWithDynamicIndices = true
+            guard !wave.isEmpty else { continue }
+
+            let fetchedWave: [(Int, URL, String?)]
+            if wave.count == 1 {
+                let url = wave[0]
+                var request = URLRequest(url: url)
+                request.httpShouldHandleCookies = false
+                request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+                let script: String?
+                if let (data, response) = try? await activeTransport.send(request),
+                   (200...299).contains(response.statusCode) {
+                    script = String(data: data, encoding: .utf8)
+                } else {
+                    script = nil
+                }
+                fetchedWave = [(0, url, script)]
+            } else {
+                fetchedWave = await withTaskGroup(of: (Int, URL, String?).self) { group in
+                    for (index, url) in wave.enumerated() {
+                        group.addTask {
+                            if Task.isCancelled { return (index, url, nil) }
+                            var request = URLRequest(url: url)
+                            request.httpShouldHandleCookies = false
+                            request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+                            guard let (data, response) = try? await activeTransport.send(request),
+                                  (200...299).contains(response.statusCode),
+                                  let script = String(data: data, encoding: .utf8) else {
+                                return (index, url, nil)
+                            }
+                            return (index, url, script)
+                        }
+                    }
+                    var collected = [(Int, URL, String?)]()
+                    collected.reserveCapacity(wave.count)
+                    for await item in group {
+                        collected.append(item)
+                    }
+                    return collected.sorted { $0.0 < $1.0 }
+                }
+            }
+
+            var wavePrioritizedNext = [URL]()
+            var waveRegularNext = [URL]()
+            for (_, url, maybeScript) in fetchedWave {
+                if Task.isCancelled { break scanLoop }
+                guard let script = maybeScript else { continue }
+                var foundTxURL: URL?
+                var prioritizedNext: [URL] = []
+                var regularNext: [URL] = []
+                autoreleasepool {
+                    discoveredLegacy.merge(ReaderXWebRegistryParser.legacyQueryIDs(in: script)) { _, new in new }
+                    discoveredRelay.merge(ReaderXWebRegistryParser.relayQueryIDs(in: script)) { _, new in new }
+                    if discoveredBearer == nil {
+                        discoveredBearer = ReaderXWebRegistryParser.bearer(in: script)
+                    }
+                    if dynamicIndices == nil {
+                        foundTxURL = ReaderXWebTransactionParser.xWebTransactionScriptURL(in: script, relativeTo: url)
+                    }
+                    if requiredOperation == Self.searchOperation {
+                        prioritizedNext = ReaderXWebRegistryParser.searchRouteScriptURLs(in: script, relativeTo: url)
+                            .filter { !seen.contains($0) }
+                        if prioritizedSearchScripts.contains(url) {
+                            for child in ReaderXWebRegistryParser.scriptURLs(in: script, relativeTo: url)
+                                where !seen.contains(child) && !prioritizedNext.contains(child) {
+                                prioritizedNext.append(child)
+                            }
+                        }
+                    }
+                    regularNext = ReaderXWebRegistryParser.scriptURLs(in: script, relativeTo: url)
+                }
+                if dynamicIndices == nil, let txURL = foundTxURL {
+                    var txReq = URLRequest(url: txURL)
+                    txReq.httpShouldHandleCookies = false
+                    txReq.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+                    if let (txData, txResp) = try? await activeTransport.send(txReq),
+                       (200...299).contains(txResp.statusCode),
+                       let txScript = String(data: txData, encoding: .utf8),
+                       let parsedIndices = autoreleasepool(invoking: { ReaderXWebTransactionParser.indices(fromOndemandScript: txScript) }) {
+                        dynamicIndices = parsedIndices
+                        if let snapshot = ReaderXWebTransactionParser.snapshot(
+                            from: html,
+                            keyByteIndices: parsedIndices,
+                            loadedAt: now()
+                        ) {
+                            await onTransactionSnapshot?(snapshot)
+                            seededTransactionWithDynamicIndices = true
+                        }
                     }
                 }
-            }
-            let hasAllCoreOps = Self.coreOperations.allSatisfy { op in
-                if op == "UserRepliesTimeline" {
-                    return discoveredLegacy["UserRepliesTimeline"] != nil || discoveredLegacy["UserTweetsAndReplies"] != nil
+                for next in prioritizedNext where !wavePrioritizedNext.contains(next) {
+                    wavePrioritizedNext.append(next)
                 }
-                if op == Self.searchOperation {
-                    return discoveredRelay[op] != nil || discoveredLegacy[op] != nil
+                for next in regularNext where !waveRegularNext.contains(next) {
+                    waveRegularNext.append(next)
                 }
-                return discoveredLegacy[op] != nil
+                let hasAllCoreOps = Self.coreOperations.allSatisfy { op in
+                    if op == "UserRepliesTimeline" {
+                        return discoveredLegacy["UserRepliesTimeline"] != nil || discoveredLegacy["UserTweetsAndReplies"] != nil
+                    }
+                    if op == Self.searchOperation {
+                        return discoveredRelay[op] != nil || discoveredLegacy[op] != nil
+                    }
+                    return discoveredLegacy[op] != nil
+                }
+                let hasAllLegacyWriteOps = Self.writeOperations.allSatisfy { discoveredLegacy[$0] != nil }
+                let hasAllRelayWriteOps = Self.relayWriteOperations.allSatisfy { discoveredRelay[$0] != nil }
+                let hasTargetOp = requiredOperation.map {
+                    discoveredLegacy[$0] != nil || discoveredRelay[$0] != nil
+                } ?? true
+                let hasTxIndices = dynamicIndices != nil || !hasXWebScripts
+                let hasWriteCoverage = hasAllLegacyWriteOps || (hasXWebScripts && hasAllRelayWriteOps)
+                let satisfiedTargetedSearch = requiredOperation == Self.searchOperation
+                    && (discoveredRelay[Self.searchOperation] != nil || discoveredLegacy[Self.searchOperation] != nil)
+                let budgetExceeded = policy.bootstrapScanBudget > 0
+                    && (ProcessInfo.processInfo.systemUptime - started) >= policy.bootstrapScanBudget
+                if (discoveredBearer ?? registry.bearer) != nil,
+                   hasTargetOp,
+                   satisfiedTargetedSearch
+                    || (hasTxIndices && ((hasAllCoreOps && hasWriteCoverage) || (hasXWebScripts && hasAllRelayWriteOps) || budgetExceeded)) {
+                    break scanLoop
+                }
             }
-            let hasAllLegacyWriteOps = Self.writeOperations.allSatisfy { discoveredLegacy[$0] != nil }
-            let hasAllRelayWriteOps = Self.relayWriteOperations.allSatisfy { discoveredRelay[$0] != nil }
-            let hasTargetOp = requiredOperation.map {
+            if !wavePrioritizedNext.isEmpty {
+                prioritizedSearchScripts.formUnion(wavePrioritizedNext)
+                queue.removeAll { wavePrioritizedNext.contains($0) }
+                queue.insert(contentsOf: wavePrioritizedNext, at: 0)
+            }
+            for next in waveRegularNext where !seen.contains(next) && !queue.contains(next) {
+                queue.append(next)
+            }
+            let postWaveTargetOK = requiredOperation.map {
                 discoveredLegacy[$0] != nil || discoveredRelay[$0] != nil
             } ?? true
-            let hasTxIndices = dynamicIndices != nil || !hasXWebScripts
-            let hasWriteCoverage = hasAllLegacyWriteOps || (hasXWebScripts && hasAllRelayWriteOps)
-            let satisfiedTargetedSearch = requiredOperation == Self.searchOperation
-                && (discoveredRelay[Self.searchOperation] != nil || discoveredLegacy[Self.searchOperation] != nil)
-            if (discoveredBearer ?? registry.bearer) != nil,
-               hasTargetOp,
-               satisfiedTargetedSearch || (hasTxIndices && ((hasAllCoreOps && hasWriteCoverage) || (hasXWebScripts && hasAllRelayWriteOps))) {
-                break
-            }
-            if requiredOperation == Self.searchOperation {
-                var prioritized = ReaderXWebRegistryParser.searchRouteScriptURLs(in: script, relativeTo: url)
-                    .filter { !seen.contains($0) }
-                if prioritizedSearchScripts.contains(url) {
-                    for child in ReaderXWebRegistryParser.scriptURLs(in: script, relativeTo: url)
-                        where !seen.contains(child) && !prioritized.contains(child) {
-                        prioritized.append(child)
-                    }
-                }
-                if !prioritized.isEmpty {
-                    prioritizedSearchScripts.formUnion(prioritized)
-                    queue.removeAll { prioritized.contains($0) }
-                    queue.insert(contentsOf: prioritized, at: 0)
-                }
-            }
-            for next in ReaderXWebRegistryParser.scriptURLs(in: script, relativeTo: url) where !seen.contains(next) && !queue.contains(next) {
-                queue.append(next)
+            let postWaveTxOK = dynamicIndices != nil || !hasXWebScripts
+            if policy.bootstrapScanBudget > 0,
+               (ProcessInfo.processInfo.systemUptime - started) >= policy.bootstrapScanBudget,
+               (discoveredBearer ?? registry.bearer) != nil,
+               postWaveTxOK,
+               postWaveTargetOK {
+                break scanLoop
             }
         }
 
@@ -3395,7 +3529,7 @@ enum ReaderXWebParsing {
         // A position before or after the focal post does not establish a relationship.
         var seen = Set<String>()
         let posts = collected.tweets.map(\.post).filter { seen.insert($0.id).inserted }
-        let index = Dictionary(uniqueKeysWithValues: posts.map { ($0.id, $0) })
+        let index = Dictionary(posts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         guard let focal = index[postID] else { throw ReaderFailure.malformed }
         var chain: Set = [postID]
         var ancestors = [ReaderPost]()
@@ -3853,7 +3987,9 @@ enum ReaderXWebParsing {
         if let str = raw as? String {
             let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
             if let value = Int(trimmed) { return value }
-            if let doubleVal = Double(trimmed), doubleVal.isFinite { return Int(doubleVal.rounded()) }
+            if let doubleVal = Double(trimmed), doubleVal.isFinite {
+                return Int(exactly: doubleVal.rounded())
+            }
         }
         return nil
     }

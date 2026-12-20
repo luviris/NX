@@ -26,6 +26,51 @@ final class ImageMemoryCache: @unchecked Sendable {
         var subscribers: Int
     }
 
+    private actor DecodeLimiter {
+        private let limit: Int
+        private var running = 0
+        private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+
+        init(limit: Int) { self.limit = max(1, limit) }
+
+        func acquire() async -> Bool {
+            if Task.isCancelled { return false }
+            if running < limit {
+                running += 1
+                return true
+            }
+            let id = UUID()
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    if Task.isCancelled {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    waiters.append((id, continuation))
+                }
+            } onCancel: {
+                Task { await self.cancelWaiter(id) }
+            }
+        }
+
+        private func cancelWaiter(_ id: UUID) {
+            if let idx = waiters.firstIndex(where: { $0.id == id }) {
+                let waiter = waiters.remove(at: idx)
+                waiter.continuation.resume(returning: false)
+            }
+        }
+
+        func release() {
+            if !waiters.isEmpty {
+                let next = waiters.removeFirst()
+                next.continuation.resume(returning: true)
+                return
+            }
+            running = max(0, running - 1)
+        }
+    }
+
+    private let decodeLimiter = DecodeLimiter(limit: 3)
     private let diskQueue = DispatchQueue(label: "org.nx.imageDiskCache", qos: .utility)
     private let sessionLock = NSLock()
     private let inFlightLock = NSLock()
@@ -168,7 +213,7 @@ final class ImageMemoryCache: @unchecked Sendable {
         let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ??
             Int(image.size.width * image.size.height * image.scale * image.scale * 4)
         // Large originals are retained by visible pages only, never by the thumbnail cache.
-        guard cost <= 24 * 1024 * 1024 else { return }
+        guard cost <= 28 * 1024 * 1024 else { return }
         cache.setObject(image, forKey: cacheKey(for: url, maxPixelSize: maxPixelSize), cost: max(1, cost))
     }
 
@@ -179,10 +224,19 @@ final class ImageMemoryCache: @unchecked Sendable {
             return mem
         }
         guard let diskFile = diskFileURL(for: url) else { return nil }
-        let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
-            guard FileManager.default.fileExists(atPath: diskFile.path) else { return nil }
-            return Self.downsampleImage(at: diskFile, maxPixelSize: maxPixelSize)
-        }.value
+        guard FileManager.default.fileExists(atPath: diskFile.path) else { return nil }
+        guard await decodeLimiter.acquire() else { return nil }
+        let decoded: UIImage?
+        if Task.isCancelled {
+            decoded = nil
+        } else {
+            decoded = await Task.detached(priority: .userInitiated) {
+                autoreleasepool {
+                    Self.downsampleImage(at: diskFile, maxPixelSize: maxPixelSize)
+                }
+            }.value
+        }
+        await decodeLimiter.release()
         guard !Task.isCancelled else { return nil }
         if let decoded {
             touchDiskFile(diskFile)
@@ -221,10 +275,10 @@ final class ImageMemoryCache: @unchecked Sendable {
             inFlightLock.unlock()
             return
         }
-        let resolvedSession = session ?? activeSession
         let task = Task(priority: .utility) { [weak self] in
             guard let self else { return }
-            _ = await self.loadThumbnail(url: url, maxPixelSize: maxPixelSize, session: resolvedSession, reload: false)
+            let currentSession = session ?? self.activeSession
+            _ = await self.loadThumbnail(url: url, maxPixelSize: maxPixelSize, session: currentSession, reload: false)
             self.finishPrefetchTask(key: key)
         }
         prefetchTasks[key] = task
@@ -262,9 +316,18 @@ final class ImageMemoryCache: @unchecked Sendable {
             return nil
         }
         guard !Task.isCancelled else { return nil }
-        let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
-            Self.downsampleImage(data: data, maxPixelSize: maxPixelSize)
-        }.value
+        guard await decodeLimiter.acquire() else { return nil }
+        let decoded: UIImage?
+        if Task.isCancelled {
+            decoded = nil
+        } else {
+            decoded = await Task.detached(priority: .userInitiated) {
+                autoreleasepool {
+                    Self.downsampleImage(data: data, maxPixelSize: maxPixelSize)
+                }
+            }.value
+        }
+        await decodeLimiter.release()
         guard !Task.isCancelled else { return nil }
         if let decoded {
             store(decoded, for: url, maxPixelSize: maxPixelSize)
@@ -431,9 +494,19 @@ final class ImageMemoryCache: @unchecked Sendable {
     nonisolated private static func downsampleImage(data: Data, maxPixelSize: Int) -> UIImage? {
         let srcOpts = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithData(data as CFData, srcOpts) else {
+            return nil
+        }
+        if let thumb = createThumbnail(from: source, maxPixelSize: maxPixelSize) {
+            return thumb
+        }
+        // Only fall back to UIImage(data:) if header metadata confirms dimensions fit safely in memory.
+        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let width = props[kCGImagePropertyPixelWidth] as? Int,
+           let height = props[kCGImagePropertyPixelHeight] as? Int,
+           width > 0, height > 0, width * height <= 6_000_000 {
             return UIImage(data: data)
         }
-        return createThumbnail(from: source, maxPixelSize: maxPixelSize) ?? UIImage(data: data)
+        return nil
     }
 
     nonisolated private static func createThumbnail(from source: CGImageSource, maxPixelSize: Int) -> UIImage? {
@@ -465,7 +538,7 @@ struct NativeImageViewerView: View {
     @State private var isSaving: Bool = false
     @State private var showPhotoPermissionAlert: Bool = false
 
-    private static let galleryPixelLimit = 4096
+    private static let galleryPixelLimit = 2560
 
     init(request: ImageViewerRequest, settings: AppSettingsStore) {
         self.request = request
@@ -707,7 +780,7 @@ struct NativeImageViewerView: View {
 }
 
 private struct ZoomableProxiedImagePage: View {
-    private static let maxDecodePixels = 4096
+    private static let maxDecodePixels = 2560
 
     let url: URL
     @ObservedObject var settings: AppSettingsStore
@@ -873,6 +946,7 @@ struct ZoomableImageScrollView: UIViewRepresentable {
             let pull = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.pull(_:)))
             pull.maximumNumberOfTouches = 1
             pull.delegate = context.coordinator
+            context.coordinator.pullGesture = pull
             scrollView.addGestureRecognizer(pull)
         }
 
@@ -885,16 +959,28 @@ struct ZoomableImageScrollView: UIViewRepresentable {
         context.coordinator.onPullDown = onPullDown
         if context.coordinator.imageView?.image !== image {
             context.coordinator.imageView?.image = image
+            context.coordinator.isResettingZoom = true
             scrollView.setZoomScale(1.0, animated: false)
+            context.coordinator.isResettingZoom = false
+            context.coordinator.reportZoomStateIfChanged(false)
         }
+    }
+
+    static func dismantleUIView(_ uiView: UIScrollView, coordinator: Coordinator) {
+        uiView.delegate = nil
+        coordinator.pullGesture?.delegate = nil
+        coordinator.pullGesture = nil
     }
 
     final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate {
         weak var scrollView: UIScrollView?
         weak var imageView: UIImageView?
+        weak var pullGesture: UIPanGestureRecognizer?
         var onZoomChanged: (Bool) -> Void
         var onSingleTap: () -> Void
         var onPullDown: ((CGFloat, Bool) -> Void)?
+        var isResettingZoom = false
+        private var lastReportedZoomed = false
 
         init(onZoomChanged: @escaping (Bool) -> Void, onSingleTap: @escaping () -> Void) {
             self.onZoomChanged = onZoomChanged
@@ -905,8 +991,28 @@ struct ZoomableImageScrollView: UIViewRepresentable {
             imageView
         }
 
+        func reportZoomStateIfChanged(_ zoomed: Bool) {
+            guard zoomed != lastReportedZoomed else { return }
+            lastReportedZoomed = zoomed
+            let callback = onZoomChanged
+            DispatchQueue.main.async {
+                callback(zoomed)
+            }
+        }
+
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
-            onZoomChanged(scrollView.zoomScale > 1.02)
+            let zoomed = scrollView.zoomScale > 1.02
+            if isResettingZoom {
+                reportZoomStateIfChanged(zoomed)
+                return
+            }
+            if zoomed != lastReportedZoomed {
+                lastReportedZoomed = zoomed
+                let callback = onZoomChanged
+                DispatchQueue.main.async {
+                    callback(zoomed)
+                }
+            }
         }
 
         private var canPull: Bool {

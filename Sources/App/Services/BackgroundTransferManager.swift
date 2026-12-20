@@ -69,6 +69,8 @@ final class BackgroundTransferManager: NSObject, URLSessionDownloadDelegate, URL
     private let persistenceQueue = DispatchQueue(label: "org.nx.backgroundTransfer.persistence", qos: .utility)
     private var sessionsByIdentifier: [String: URLSession] = [:]
     private var sessionLastUsedAt: [String: Date] = [:]
+    private var sessionReservations: [String: Int] = [:]
+    private var invalidatingSessionIDs: Set<String> = []
     private var downloadJobs: [TaskKey: DownloadJob] = [:]
     private var uploadJobs: [TaskKey: UploadJob] = [:]
     private var activeTasks: [TaskKey: URLSessionTask] = [:]
@@ -515,8 +517,9 @@ final class BackgroundTransferManager: NSObject, URLSessionDownloadDelegate, URL
                 onProgress: onProgress
             )
         }
-        let session = sessionFor(proxySettings: proxySettings, proxyPassword: proxyPassword)
+        let (session, reservedID) = reserveSession(proxySettings: proxySettings, proxyPassword: proxyPassword)
         do {
+            defer { releaseSessionReservation(reservedID) }
             return try await runDownload(
                 request: request,
                 session: session,
@@ -550,12 +553,18 @@ final class BackgroundTransferManager: NSObject, URLSessionDownloadDelegate, URL
         recovery: MediaTransferRecoveryContext?,
         onProgress: @escaping @MainActor (TransferProgressUpdate) -> Void
     ) async throws -> (URL, URLResponse) {
+        try Task.checkCancellation()
         let sessionID = sessionIdentifier(for: session)
         let task = session.downloadTask(with: request)
         let key = TaskKey(sessionID: sessionID, taskID: task.taskIdentifier)
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    task.cancel()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 lock.lock()
                 downloadJobs[key] = DownloadJob(
                     onProgress: onProgress,
@@ -637,8 +646,9 @@ final class BackgroundTransferManager: NSObject, URLSessionDownloadDelegate, URL
             try? FileManager.default.removeItem(at: uploadSource)
         }
 
-        let session = sessionFor(proxySettings: proxySettings, proxyPassword: proxyPassword)
+        let (session, reservedID) = reserveSession(proxySettings: proxySettings, proxyPassword: proxyPassword)
         do {
+            defer { releaseSessionReservation(reservedID) }
             return try await runUpload(
                 request: request,
                 fromFile: uploadSource,
@@ -672,12 +682,18 @@ final class BackgroundTransferManager: NSObject, URLSessionDownloadDelegate, URL
         uploadID: UUID?,
         onProgress: @escaping @MainActor (TransferProgressUpdate) -> Void
     ) async throws -> (Data, URLResponse) {
+        try Task.checkCancellation()
         let sessionID = sessionIdentifier(for: session)
         let task = session.uploadTask(with: request, fromFile: fileURL)
         let key = TaskKey(sessionID: sessionID, taskID: task.taskIdentifier)
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    task.cancel()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 lock.lock()
                 uploadJobs[key] = UploadJob(
                     onProgress: onProgress,
@@ -705,15 +721,21 @@ final class BackgroundTransferManager: NSObject, URLSessionDownloadDelegate, URL
         task?.cancel()
     }
 
-    private func sessionFor(proxySettings: ProxySettings, proxyPassword: String) -> URLSession {
+    private func reserveSession(proxySettings: ProxySettings, proxyPassword: String) -> (URLSession, String) {
         let baseID = backgroundSessionIdentifier(for: proxySettings, password: proxyPassword)
         var evictedSessions: [URLSession] = []
         let resolved: URLSession
+        let identifier: String
         lock.lock()
         // Existing system jobs already own their proxy configuration. A restored listener
         // without it must not accept new requests to a supposed proxy route.
-        let identifier = replayOnlyProxySessions.contains(baseID) ? baseID + "." + currentProcessSuffix : baseID
+        var candidate = replayOnlyProxySessions.contains(baseID) ? baseID + "." + currentProcessSuffix : baseID
+        if invalidatingSessionIDs.contains(candidate) {
+            candidate = baseID + "." + UUID().uuidString.lowercased()
+        }
+        identifier = candidate
         sessionLastUsedAt[identifier] = Date()
+        sessionReservations[identifier, default: 0] += 1
         if let existing = sessionsByIdentifier[identifier] {
             resolved = existing
         } else {
@@ -728,7 +750,19 @@ final class BackgroundTransferManager: NSObject, URLSessionDownloadDelegate, URL
         }
         lock.unlock()
         for evicted in evictedSessions { evicted.finishTasksAndInvalidate() }
-        return resolved
+        return (resolved, identifier)
+    }
+
+    private func releaseSessionReservation(_ identifier: String) {
+        lock.lock()
+        if let count = sessionReservations[identifier] {
+            if count <= 1 {
+                sessionReservations.removeValue(forKey: identifier)
+            } else {
+                sessionReservations[identifier] = count - 1
+            }
+        }
+        lock.unlock()
     }
 
     private func reconnectBackgroundSession(identifier: String) -> URLSession {
@@ -752,7 +786,9 @@ final class BackgroundTransferManager: NSObject, URLSessionDownloadDelegate, URL
 
     private func evictIdleSessionsLocked(keeping protectedID: String) -> [URLSession] {
         guard sessionsByIdentifier.count > maxCachedBackgroundSessions else { return [] }
+        let reservedIDs = Set(sessionReservations.compactMap { $0.value > 0 ? $0.key : nil })
         let busySessionIDs = Set(activeTasks.keys.map(\.sessionID))
+            .union(reservedIDs)
             .union(journal.values.filter { $0.outcome == .pending }.map(\.sessionID))
             .union(systemCompletionHandlers.keys)
         let evictable = sessionsByIdentifier.keys
@@ -762,6 +798,7 @@ final class BackgroundTransferManager: NSObject, URLSessionDownloadDelegate, URL
         var remaining = sessionsByIdentifier.count
         for id in evictable where remaining > maxCachedBackgroundSessions {
             if let session = sessionsByIdentifier.removeValue(forKey: id) {
+                invalidatingSessionIDs.insert(id)
                 evicted.append(session)
                 remaining -= 1
             }
@@ -1054,6 +1091,53 @@ final class BackgroundTransferManager: NSObject, URLSessionDownloadDelegate, URL
                 upJob.continuation.resume(returning: (upJob.responseBuffer, response))
             } else {
                 upJob.continuation.resume(throwing: URLError(.badServerResponse))
+            }
+        }
+    }
+
+    func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+        let sessionID = sessionIdentifier(for: session)
+        let failure: Error = error ?? URLError(.cancelled)
+        var orphanedDownloads: [DownloadJob] = []
+        var orphanedUploads: [UploadJob] = []
+        var completionHandler: (() -> Void)?
+
+        lock.lock()
+        if sessionsByIdentifier[sessionID] === session {
+            sessionsByIdentifier.removeValue(forKey: sessionID)
+            sessionLastUsedAt.removeValue(forKey: sessionID)
+            replayOnlyProxySessions.remove(sessionID)
+        }
+        invalidatingSessionIDs.remove(sessionID)
+
+        let dlKeys = downloadJobs.keys.filter { $0.sessionID == sessionID }
+        for key in dlKeys {
+            if let job = downloadJobs.removeValue(forKey: key) {
+                orphanedDownloads.append(job)
+            }
+            activeTasks.removeValue(forKey: key)
+        }
+        let upKeys = uploadJobs.keys.filter { $0.sessionID == sessionID }
+        for key in upKeys {
+            if let job = uploadJobs.removeValue(forKey: key) {
+                orphanedUploads.append(job)
+            }
+            activeTasks.removeValue(forKey: key)
+        }
+        if let identifier = session.configuration.identifier {
+            completionHandler = systemCompletionHandlers.removeValue(forKey: identifier)
+        }
+        lock.unlock()
+
+        for job in orphanedDownloads {
+            job.continuation.resume(throwing: failure)
+        }
+        for job in orphanedUploads {
+            job.continuation.resume(throwing: failure)
+        }
+        if let completionHandler {
+            DispatchQueue.main.async {
+                completionHandler()
             }
         }
     }

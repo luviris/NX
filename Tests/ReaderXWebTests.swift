@@ -117,6 +117,7 @@ enum ReaderXWebTests {
         try await mutationNullDataExtensionsCodesAndEmpty403Recovery()
         try await searchRelayMediaEntities2AndRouteDiscovery()
         try await externalLinkVideoCardsExtractPlayableNativeMediaAndVMAP()
+        try await coldBootstrapConcurrentWavesBudgetAndTransientHomeRetry()
     }
 
     private static func notifications() throws {
@@ -3072,6 +3073,118 @@ enum ReaderXWebTests {
         _ = try await vmapSource.following(account: "1", request: .initial)
         let vmapReqs = await vmapTransport.requests().filter { $0.url?.lastPathComponent == "clip801.vmap" }
         precondition(vmapReqs.count == 1, "VMAP variants should be cached across fetches")
+    }
+
+    private static func coldBootstrapConcurrentWavesBudgetAndTransientHomeRetry() async throws {
+        // 1. Transient error classifier retries TLS/socket drops only, never cert mismatch or offline/cancel.
+        precondition(ReaderXWebSource.isTransientBootstrapTransportError(URLError(.secureConnectionFailed)))
+        precondition(ReaderXWebSource.isTransientBootstrapTransportError(URLError(.networkConnectionLost)))
+        precondition(ReaderXWebSource.isTransientBootstrapTransportError(URLError(.cannotConnectToHost)))
+        precondition(ReaderXWebSource.isTransientBootstrapTransportError(URLError(.timedOut)))
+        precondition(!ReaderXWebSource.isTransientBootstrapTransportError(URLError(.notConnectedToInternet)))
+        precondition(!ReaderXWebSource.isTransientBootstrapTransportError(URLError(.cancelled)))
+        precondition(!ReaderXWebSource.isTransientBootstrapTransportError(URLError(.serverCertificateUntrusted)))
+
+        // 2. mf-manifest.js (unrelated xchat embed manifest) is filtered out of script discovery.
+        let manifestHTML = """
+        <script src="https://abs.twimg.com/x-web/x-web/entry-client-aaa.js"></script>
+        <script src="https://abs.twimg.com/x-web/xchat/embed/deadbeef/mf-manifest.js"></script>
+        """
+        let discoveredScripts = ReaderXWebRegistryParser.scriptURLs(in: manifestHTML)
+        precondition(discoveredScripts.count == 1 && discoveredScripts[0].lastPathComponent == "entry-client-aaa.js")
+
+        // 3. Cold bootstrap retries transient /home SSL error once, fetches script waves concurrently,
+        //    and stops scanning remaining lazy chunks once soft bootstrapScanBudget is reached.
+        let bearerToken = "AAAAAAAAAAAAAAAAAAAA" + String(repeating: "B", count: 44)
+        let txScriptJS = #"const f=(e)=>parseInt(e[1], 16)+parseInt(e[2], 16)+parseInt(e[3], 16)+parseInt(e[4], 16);"#
+        let chunkImports = (0..<18).map { #"import "./c_lazy_\#($0).js";"# }.joined(separator: "\n")
+        let entryJS = """
+        import "./assets/startup-dynamic-wave.js";
+        import "./assets/startup-vendor-wave.js";
+        import "./assets/startup-wave.js";
+        """
+        let startupDynamicJS = """
+        const tx=async()=>{const m=await import("./c_tx_99.js"); headers["x-client-transaction-id"]=m.g();};
+        \(chunkImports)
+        """
+        let startupJS = #"const b="Bearer \#(bearerToken)";"#
+        let verifyMeta = Data((0..<48).map { UInt8(($0 * 7 + 3) & 0xFF) }).base64EncodedString()
+        let homeHTML = """
+        <html><head>
+        <meta name="twitter-site-verification" content="\(verifyMeta)">
+        <script src="https://abs.twimg.com/x-web/x-web/entry-client-wave.js"></script>
+        </head><body>
+        <svg id="loading-x-anim-0"><g><path></path><path d="M 1 2 C 10 20 30 40 50 60 70 80 90 100 110 120"></path></g></svg>
+        <svg id="loading-x-anim-1"><g><path></path><path d="M 2 3 C 11 21 31 41 51 61 71 81 91 101 111 121"></path></g></svg>
+        <svg id="loading-x-anim-2"><g><path></path><path d="M 3 4 C 12 22 32 42 52 62 72 82 92 102 112 122"></path></g></svg>
+        <svg id="loading-x-anim-3"><g><path></path><path d="M 4 5 C 13 23 33 43 53 63 73 83 93 103 113 123"></path></g></svg>
+        </body></html>
+        """
+        let emptyFeedJSON = #"{"data":{"home":{"home_timeline_urt":{"instructions":[]}}}}"#
+
+        actor ConcurrentBootstrapTransport: ReaderXWebTransport {
+            let responses: [String: String]
+            var homeAttempts = 0
+            var activeChunks = 0
+            var peakChunkConcurrency = 0
+            var fetchedLazyCount = 0
+
+            init(_ responses: [String: String]) { self.responses = responses }
+
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                let url = request.url!
+                let name = url.lastPathComponent
+                if name == "home" {
+                    homeAttempts += 1
+                    if homeAttempts == 1 {
+                        throw URLError(.secureConnectionFailed)
+                    }
+                    let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(responses["home"]!.utf8), http)
+                }
+                if name == "HomeLatestTimeline" {
+                    let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(responses["HomeLatestTimeline"]!.utf8), http)
+                }
+                if name.hasPrefix("startup") || name.hasPrefix("c_lazy_") {
+                    activeChunks += 1
+                    peakChunkConcurrency = max(peakChunkConcurrency, activeChunks)
+                    if name.hasPrefix("c_lazy_") { fetchedLazyCount += 1 }
+                    try? await Task.sleep(for: .milliseconds(35))
+                    activeChunks -= 1
+                }
+                let body = responses[name] ?? "export const noop = 1;"
+                let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(body.utf8), http)
+            }
+
+            func stats() -> (homeAttempts: Int, peakConcurrency: Int, lazyCount: Int) {
+                (homeAttempts, peakChunkConcurrency, fetchedLazyCount)
+            }
+        }
+
+        let transport = ConcurrentBootstrapTransport([
+            "home": homeHTML,
+            "entry-client-wave.js": entryJS,
+            "startup-dynamic-wave.js": startupDynamicJS,
+            "startup-vendor-wave.js": "export const v = 1;",
+            "startup-wave.js": startupJS,
+            "c_tx_99.js": txScriptJS,
+            "HomeLatestTimeline": emptyFeedJSON
+        ])
+        var policy = ReaderXWebRequestPolicy.testing
+        policy.bootstrapScriptConcurrency = 4
+        policy.bootstrapScanBudget = 0.05 // 50ms budget: should stop right after startup wave + at most 1 lazy wave
+        let source = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: transport,
+            policy: policy
+        )
+        _ = try await source.following(account: "1", request: .initial)
+        let stats = await transport.stats()
+        precondition(stats.homeAttempts == 2, "Expected 1 transient SSL retry on /home, got \(stats.homeAttempts)")
+        precondition(stats.peakConcurrency >= 2, "Expected concurrent script wave fetching, peak=\(stats.peakConcurrency)")
+        precondition(stats.lazyCount < 18, "Soft bootstrapScanBudget should cut off remaining lazy chunks early, fetched=\(stats.lazyCount)")
     }
 
     private static func require<T>(_ value: T?, _ name: String) throws -> T {

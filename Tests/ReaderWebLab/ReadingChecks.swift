@@ -165,6 +165,10 @@ enum ReadingChecks {
                   let layer = playback.inlineSurface?.layer as? AVPlayerLayer else { return false }
             return layer.player === player && layer.isReadyForDisplay && !layer.videoRect.isEmpty
         }
+        vc.view.layoutIfNeeded()
+        let hasInlineExpand = hasAccessibilityElement(in: vc.view, identifier: nil, label: "全屏播放")
+        let hasInlineQuality = hasAccessibilityElement(in: vc.view, identifier: "reader.quality", label: "视频画质")
+        out["inlineHidesQualityMenu"] = hasInlineExpand && !hasInlineQuality
         playback.togglePlay()
         let pausedAt = playback.player?.currentTime().seconds ?? 0
         let beforeLayer = playback.inlineSurface?.layer
@@ -192,6 +196,7 @@ enum ReadingChecks {
 
     private static func runGalleryAutoHideCheck(in host: UIViewController, media: ReaderPost.Media) async -> [String: Bool] {
         var out = [
+            "galleryShowsQualityMenu": false,
             "galleryChromeAutoHides": false,
             "galleryChromeRevealsOnPause": false,
             "galleryChromeRehidesOnResume": false,
@@ -248,6 +253,12 @@ enum ReadingChecks {
         disabledVC.view.layoutIfNeeded()
         if await wait({ disabledPlayback.isActivelyPlaying }) {
             try? await Task.sleep(for: .milliseconds(450))
+            disabledVC.view.layoutIfNeeded()
+            out["galleryShowsQualityMenu"] = hasAccessibilityElement(
+                in: disabledVC.view,
+                identifier: "reader.quality",
+                label: "视频画质"
+            )
             out["galleryChromeRespectsDisabled"] = disabledChromeVisible
         }
         disabledVC.willMove(toParent: nil)
@@ -384,6 +395,44 @@ enum ReadingChecks {
         coordinator.handleDoubleTap(doubleTap)
         out["imageDoubleTapReset"] = await wait { abs(scrollView.zoomScale - 1.0) < 0.02 && !isZoomed }
         return out
+    }
+
+    private static func hasAccessibilityElement(in root: AnyObject, identifier: String?, label: String?) -> Bool {
+        var visited = Set<ObjectIdentifier>()
+        var stack: [AnyObject] = [root]
+        while let current = stack.popLast() {
+            let key = ObjectIdentifier(current)
+            guard visited.insert(key).inserted else { continue }
+            if let identifier,
+               let identified = current as? UIAccessibilityIdentification,
+               identified.accessibilityIdentifier == identifier {
+                return true
+            }
+            if let label,
+               let object = current as? NSObject,
+               object.accessibilityLabel == label {
+                return true
+            }
+            if let view = current as? UIView {
+                stack.append(contentsOf: view.subviews)
+            }
+            if let object = current as? NSObject {
+                if let elements = object.accessibilityElements {
+                    for element in elements {
+                        stack.append(element as AnyObject)
+                    }
+                }
+                let count = object.accessibilityElementCount()
+                if count != NSNotFound && count > 0 {
+                    for index in 0..<count {
+                        if let element = object.accessibilityElement(at: index) {
+                            stack.append(element as AnyObject)
+                        }
+                    }
+                }
+            }
+        }
+        return false
     }
 
     private static func wait(_ condition: () -> Bool) async -> Bool {

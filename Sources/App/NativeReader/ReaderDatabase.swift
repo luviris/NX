@@ -94,27 +94,40 @@ final class ReaderSQLiteEngine: @unchecked Sendable {
         let key = normalized.path
         let currentIdentity = Self.fileIdentity(at: key)
 
+        var releaseOutsideLock: ReaderSQLiteEngine?
         poolLock.lock()
-        if let box = pool[key], let existing = box.value,
-           box.identity != nil, box.identity == currentIdentity {
-            poolLock.unlock()
-            return existing
+        if let box = pool[key], let existing = box.value {
+            if box.identity != nil, box.identity == currentIdentity {
+                poolLock.unlock()
+                return existing
+            }
+            // Keep any stale handle alive until after poolLock.unlock() so its deinit
+            // can never re-enter the non-reentrant poolLock on the same thread.
+            releaseOutsideLock = existing
         }
         poolLock.unlock()
+        releaseOutsideLock = nil
 
         let created = try ReaderSQLiteEngine(url: normalized, poolKey: key)
         let createdIdentity = Self.fileIdentity(at: key)
 
+        var winner: ReaderSQLiteEngine = created
         poolLock.lock()
         // If another caller raced to open the same file, prefer the existing live handle.
         if let box = pool[key], let existing = box.value,
            box.identity != nil, box.identity == createdIdentity {
-            poolLock.unlock()
-            return existing
+            winner = existing
+            // Keep `created` alive until after unlock so Release -O ARC cannot drop it under poolLock.
+            releaseOutsideLock = created
+        } else {
+            if let stale = pool[key]?.value {
+                releaseOutsideLock = stale
+            }
+            pool[key] = WeakBox(created, identity: createdIdentity)
         }
-        pool[key] = WeakBox(created, identity: createdIdentity)
         poolLock.unlock()
-        return created
+        withExtendedLifetime(releaseOutsideLock) {}
+        return winner
     }
 
     private static func fileIdentity(at path: String) -> FileIdentity? {
@@ -141,50 +154,84 @@ final class ReaderSQLiteEngine: @unchecked Sendable {
         sqlite3_close_v2(connection)
     }
 
+    private enum OpenError: Error {
+        case corrupt
+        case transient
+    }
+
+    private static func isCorruptionCode(_ code: Int32) -> Bool {
+        let primary = code & 0xFF
+        return primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB || primary == SQLITE_FORMAT
+    }
+
     private static func openConfiguredAndRecoverIfCorrupt(at url: URL) throws -> OpaquePointer {
         do {
             return try openAndMigrate(at: url)
-        } catch {
-            // Self-heal corrupted or truncated database files instead of permanently failing storage.
+        } catch OpenError.corrupt {
+            // Self-heal only verified corrupt/truncated database files; never wipe on transient SQLITE_BUSY/IO errors.
             removeDatabaseArtifacts(at: url)
-            return try openAndMigrate(at: url)
+            do {
+                return try openAndMigrate(at: url)
+            } catch {
+                throw ReaderDatabase.Failure.storage
+            }
+        } catch {
+            throw ReaderDatabase.Failure.storage
         }
     }
 
     private static func openAndMigrate(at url: URL) throws -> OpaquePointer {
         var db: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
-        guard sqlite3_open_v2(url.path, &db, flags, nil) == SQLITE_OK, let db else {
+        let openRC = sqlite3_open_v2(url.path, &db, flags, nil)
+        guard openRC == SQLITE_OK, let db else {
             if let db { sqlite3_close_v2(db) }
-            throw ReaderDatabase.Failure.storage
+            throw isCorruptionCode(openRC) ? OpenError.corrupt : OpenError.transient
         }
 
         do {
             sqlite3_busy_timeout(db, 3000)
 
-            let currentVersion = try queryInt32(db, sql: "PRAGMA user_version;")
+            let currentVersion: Int32
+            do {
+                currentVersion = try queryInt32(db, sql: "PRAGMA user_version;")
+            } catch {
+                throw isCorruptionCode(sqlite3_errcode(db)) ? OpenError.corrupt : OpenError.transient
+            }
             if currentVersion == 0 {
                 // Must be set before creating initial tables to take effect without a full VACUUM.
                 _ = sqlite3_exec(db, "PRAGMA auto_vacuum = INCREMENTAL;", nil, nil, nil)
             }
-            guard sqlite3_exec(db, "PRAGMA journal_mode = WAL;", nil, nil, nil) == SQLITE_OK,
-                  sqlite3_exec(db, "PRAGMA synchronous = NORMAL;", nil, nil, nil) == SQLITE_OK,
-                  sqlite3_exec(db, "PRAGMA temp_store = MEMORY;", nil, nil, nil) == SQLITE_OK,
-                  sqlite3_exec(db, "PRAGMA foreign_keys = ON;", nil, nil, nil) == SQLITE_OK else {
-                throw ReaderDatabase.Failure.storage
+            for pragma in [
+                "PRAGMA journal_mode = WAL;",
+                "PRAGMA synchronous = NORMAL;",
+                "PRAGMA temp_store = MEMORY;",
+                "PRAGMA foreign_keys = ON;"
+            ] {
+                let rc = sqlite3_exec(db, pragma, nil, nil, nil)
+                if rc != SQLITE_OK {
+                    throw isCorruptionCode(rc) ? OpenError.corrupt : OpenError.transient
+                }
             }
 
             // Fast structural check catches corrupt pages or non-SQLite headers immediately on open.
-            let health = try queryString(db, sql: "PRAGMA quick_check(1);")
+            let health: String
+            do {
+                health = try queryString(db, sql: "PRAGMA quick_check(1);")
+            } catch {
+                throw isCorruptionCode(sqlite3_errcode(db)) ? OpenError.corrupt : OpenError.transient
+            }
             guard health.lowercased() == "ok" else {
-                throw ReaderDatabase.Failure.storage
+                throw OpenError.corrupt
             }
 
             try migrateIfNeeded(db, from: currentVersion)
             return db
         } catch {
+            let errCode = sqlite3_errcode(db)
             sqlite3_close_v2(db)
-            throw error
+            if error is OpenError { throw error }
+            throw isCorruptionCode(errCode) ? OpenError.corrupt : OpenError.transient
         }
     }
 
@@ -563,6 +610,12 @@ final class ReaderSQLiteEngine: @unchecked Sendable {
         }
     }
 
+    func checkpointWALPassive() {
+        lock.lock()
+        defer { lock.unlock() }
+        _ = sqlite3_wal_checkpoint_v2(connection, nil, SQLITE_CHECKPOINT_PASSIVE, nil, nil)
+    }
+
     func checkpointAndVacuum() throws {
         lock.lock()
         defer { lock.unlock() }
@@ -700,6 +753,11 @@ actor ReaderDatabaseActor {
         try engine.wipeAccount(account)
     }
 
+    func checkpointWALPassive() {
+        flushDebouncedWrites()
+        engine.checkpointWALPassive()
+    }
+
     func checkpointAndVacuum() throws {
         flushDebouncedWrites()
         try engine.checkpointAndVacuum()
@@ -791,6 +849,10 @@ final class ReaderDatabase {
 
     func flushDebouncedWrites() async {
         await asyncEngine.flushDebouncedWrites()
+    }
+
+    func checkpointWALPassive() async {
+        await asyncEngine.checkpointWALPassive()
     }
 
     func saveTimelineCache(

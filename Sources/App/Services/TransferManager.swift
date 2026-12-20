@@ -8,7 +8,8 @@ private final class BackgroundTaskGuard {
 
     init(name: String) {
         id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
-            Task { @MainActor in
+            // UIKit requires endBackgroundTask synchronously before the expiration handler returns.
+            MainActor.assumeIsolated {
                 self?.end()
             }
         }
