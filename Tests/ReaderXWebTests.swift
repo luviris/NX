@@ -116,6 +116,7 @@ enum ReaderXWebTests {
         try await xWebRelayIsolationAndDualProtocolMutationFallback()
         try await mutationNullDataExtensionsCodesAndEmpty403Recovery()
         try await searchRelayMediaEntities2AndRouteDiscovery()
+        try await externalLinkVideoCardsExtractPlayableNativeMediaAndVMAP()
     }
 
     private static func notifications() throws {
@@ -2799,6 +2800,254 @@ enum ReaderXWebTests {
         precondition(fetchedURLs.contains { $0.path.contains("/NEW_SEARCH_QID_987654/SearchByRawQuery") })
         precondition(fetchedURLs.filter { $0.lastPathComponent.hasPrefix("c_dummy_") }.isEmpty,
                      "Should prioritize /search route chunks instead of scanning unrelated routes")
+    }
+
+    private static func externalLinkVideoCardsExtractPlayableNativeMediaAndVMAP() async throws {
+        // 1. Unified card (video_website), swipeable video carousel without details.title, photo-only unified_card,
+        //    legacy dict-binding player_stream_url, and embed-only third-party player card.
+        let videoWebsiteUnified = #"""
+        {"type":"video_website","components":["media_1","details_1"],
+          "component_objects":{
+            "media_1":{"type":"media","data":{"id":"13_701","destination":"browser_1"}},
+            "details_1":{"type":"details","data":{"title":{"content":"Full Feature Clip"},"subtitle":{"content":"Watch on Example"},"destination":"browser_1"}}
+          },
+          "destination_objects":{
+            "browser_1":{"type":"browser_with_docked_media","data":{"media_id":"13_701","url_data":{"url":"https://example.org/watch/701","vanity":"example.org"}}}
+          },
+          "media_entities":{
+            "13_701":{
+              "id_str":"701","media_key":"13_701","type":"video",
+              "media_url_https":"https://pbs.twimg.com/amplify_video_thumb/701/img/thumb.jpg",
+              "original_info":{"width":1280,"height":720},
+              "video_info":{"aspect_ratio":[16,9],"duration_millis":42000,"variants":[
+                {"content_type":"application/x-mpegURL","url":"https://video.twimg.com/amplify_video/701/pl/master.m3u8?tag=14"},
+                {"bitrate":2176000,"content_type":"video/mp4","url":"https://video.twimg.com/amplify_video/701/vid/avc1/1280x720/clip.mp4?tag=14"},
+                {"bitrate":832000,"content_type":"video/mp4","url":"https://video.twimg.com/amplify_video/701/vid/avc1/640x360/clip.mp4?tag=14"}
+              ]}
+            }
+          }
+        }
+        """#
+        let swipeableUnified = #"""
+        {"type":"video_carousel_website",
+          "component_objects":{
+            "swipe_1":{"type":"swipeable_media","data":{"media_list":[
+              {"id":"13_702b","destination":"dest_1"},
+              {"id":"13_702a","destination":"dest_1"}
+            ]}}
+          },
+          "destination_objects":{
+            "dest_1":{"type":"browser","data":{"url_data":{"url":"https://clips.example.net/reel","vanity":"clips.example.net"}}}
+          },
+          "media_entities":{
+            "13_702a":{"id_str":"7021","type":"video","media_url_https":"https://pbs.twimg.com/amplify_video_thumb/7021/img/a.jpg",
+              "video_info":{"duration_millis":15000,"variants":[{"bitrate":900000,"content_type":"video/mp4","url":"https://video.twimg.com/amplify_video/7021/vid/a.mp4"}]}},
+            "13_702b":{"id_str":"7022","type":"video","media_url_https":"https://pbs.twimg.com/amplify_video_thumb/7022/img/b.jpg",
+              "video_info":{"duration_millis":20000,"variants":[{"content_type":"application/x-mpegURL","url":"https://video.twimg.com/amplify_video/7022/pl/b.m3u8"}]}}
+          }
+        }
+        """#
+        let photoUnified = #"""
+        {"type":"image_website","components":["media_1","details_1"],
+          "component_objects":{
+            "media_1":{"type":"media","data":{"id":"3_703","destination":"dest_1"}},
+            "details_1":{"type":"details","data":{"title":{"content":"Photo Article"},"destination":"dest_1"}}
+          },
+          "destination_objects":{
+            "dest_1":{"type":"browser","data":{"url_data":{"url":"https://news.example.org/story","vanity":"news.example.org"}}}
+          },
+          "media_entities":{
+            "3_703":{"id_str":"703","type":"photo","media_url_https":"https://pbs.twimg.com/media/photo703.jpg"}
+          }
+        }
+        """#
+
+        func escapeJSON(_ raw: String) -> String {
+            let data = try! JSONSerialization.data(withJSONObject: [raw])
+            let arr = String(data: data, encoding: .utf8)!
+            return String(arr.dropFirst().dropLast())
+        }
+
+        let cardsJSON = """
+        {"data":{"home":{"home_timeline_urt":{"instructions":[
+          {"type":"TimelineAddEntries","entries":[
+            {"entryId":"tweet-701","content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{
+              "rest_id":"701","core":{"user_results":{"result":{"legacy":{"name":"Clipper","screen_name":"clipper"}}}},
+              "legacy":{"full_text":"Check out this video https://t.co/v701","created_at":"Wed Oct 10 20:19:24 +0000 2018"},
+              "card":{"rest_id":"https://t.co/v701","legacy":{
+                "name":"unified_card","url":"https://t.co/v701",
+                "binding_values":[{"key":"unified_card","value":{"string_value":\(escapeJSON(videoWebsiteUnified))}}]
+              }}
+            }}}}},
+            {"entryId":"tweet-702","content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{
+              "rest_id":"702","core":{"user_results":{"result":{"legacy":{"name":"Carousel","screen_name":"carousel"}}}},
+              "legacy":{"full_text":"Two videos","created_at":"Wed Oct 10 20:19:24 +0000 2018"},
+              "card":{"legacy":{
+                "name":"unified_card",
+                "binding_values":[{"key":"unified_card","value":{"string_value":\(escapeJSON(swipeableUnified))}}]
+              }}
+            }}}}},
+            {"entryId":"tweet-703","content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{
+              "rest_id":"703","core":{"user_results":{"result":{"legacy":{"name":"News","screen_name":"news"}}}},
+              "legacy":{"full_text":"Read story","created_at":"Wed Oct 10 20:19:24 +0000 2018"},
+              "card":{"legacy":{
+                "name":"unified_card",
+                "binding_values":[{"key":"unified_card","value":{"string_value":\(escapeJSON(photoUnified))}}]
+              }}
+            }}}}},
+            {"entryId":"tweet-704","content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{
+              "rest_id":"704","core":{"user_results":{"result":{"legacy":{"name":"Player","screen_name":"player"}}}},
+              "legacy":{"full_text":"Direct stream card","created_at":"Wed Oct 10 20:19:24 +0000 2018"},
+              "card":{"legacy":{
+                "name":"player",
+                "binding_values":{
+                  "title":{"string_value":"Streamable Clip"},
+                  "website_url":{"string_value":"https://stream.example.com/v/704"},
+                  "vanity_url":{"string_value":"stream.example.com"},
+                  "player_stream_url":{"string_value":"https://cdn.example.com/v/704/video.mp4"},
+                  "player_stream_content_type":{"string_value":"video/mp4"},
+                  "player_image_large":{"image_value":{"url":"https://pbs.twimg.com/card_img/704/thumb.jpg","width":1280,"height":720}},
+                  "content_duration_seconds":{"string_value":"35"}
+                }
+              }}
+            }}}}},
+            {"entryId":"tweet-705","content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{
+              "rest_id":"705","core":{"user_results":{"result":{"legacy":{"name":"Embed","screen_name":"embed"}}}},
+              "legacy":{"full_text":"Watch embed","created_at":"Wed Oct 10 20:19:24 +0000 2018"},
+              "card":{"legacy":{
+                "name":"player",
+                "binding_values":[
+                  {"key":"title","value":{"string_value":"External Embed Video"}},
+                  {"key":"card_url","value":{"string_value":"https://video.example.org/watch?v=705"}},
+                  {"key":"player_url","value":{"string_value":"https://video.example.org/embed/705"}},
+                  {"key":"player_image_large","value":{"image_value":{"url":"https://pbs.twimg.com/card_img/705/thumb.jpg"}}}
+                ]
+              }}
+            }}}}}
+          ]}
+        ]}}}}
+        """
+        let obj = try require(try JSONSerialization.jsonObject(with: Data(cardsJSON.utf8)) as? [String: Any], "cardsRoot")
+        let page = try ReaderXWebParsing.homePage(from: obj)
+        let byID = Dictionary(uniqueKeysWithValues: page.posts.map { ($0.id, $0) })
+
+        // 701: unified_card video_website -> native playable video + compact link card (no duplicate thumbnail) + dangling t.co stripped
+        let p701 = try require(byID["701"], "701")
+        precondition(p701.media.count == 1)
+        precondition(p701.media[0].movie == "https://video.twimg.com/amplify_video/701/pl/master.m3u8?tag=14")
+        precondition(p701.media[0].variants.count == 3)
+        precondition(p701.media[0].artwork == "https://pbs.twimg.com/amplify_video_thumb/701/img/thumb.jpg")
+        precondition(p701.media[0].duration == 42)
+        precondition(p701.readingText == "Check out this video")
+        let card701 = try require(p701.linkCard, "card701")
+        precondition(card701.url.absoluteString == "https://example.org/watch/701")
+        precondition(card701.title == "Full Feature Clip")
+        precondition(card701.imageURL == nil && !card701.largeImage && card701.isVideoCard)
+
+        // 702: swipeable_media carousel preserves slide order (7022 before 7021) even without details.title
+        let p702 = try require(byID["702"], "702")
+        precondition(p702.media.map(\.mediaID) == ["7022", "7021"])
+        precondition(p702.media[0].variants.first?.adaptive == true)
+        precondition(p702.media[1].movie == "https://video.twimg.com/amplify_video/7021/vid/a.mp4")
+        let card702 = try require(p702.linkCard, "card702")
+        precondition(card702.domain == "clips.example.net" && card702.imageURL == nil && card702.isVideoCard)
+
+        // 703: photo-only unified_card stays a normal image LinkCard and does not pollute post.media
+        let p703 = try require(byID["703"], "703")
+        precondition(p703.media.isEmpty)
+        let card703 = try require(p703.linkCard, "card703")
+        precondition(card703.imageURL?.absoluteString == "https://pbs.twimg.com/media/photo703.jpg")
+        precondition(card703.largeImage && !card703.isVideoCard)
+
+        // 704: legacy dict-binding player_stream_url extracts native video and strips duplicate thumbnail
+        let p704 = try require(byID["704"], "704")
+        precondition(p704.media.count == 1)
+        precondition(p704.media[0].movie == "https://cdn.example.com/v/704/video.mp4")
+        precondition(p704.media[0].duration == 35)
+        precondition(p704.media[0].artwork == "https://pbs.twimg.com/card_img/704/thumb.jpg")
+        let card704 = try require(p704.linkCard, "card704")
+        precondition(card704.imageURL == nil && card704.isVideoCard)
+
+        // 705: embed-only player card (no direct stream) retains thumbnail with isVideoCard badge flag
+        let p705 = try require(byID["705"], "705")
+        precondition(p705.media.isEmpty)
+        let card705 = try require(p705.linkCard, "card705")
+        precondition(card705.imageURL?.absoluteString == "https://pbs.twimg.com/card_img/705/thumb.jpg")
+        precondition(card705.isVideoCard)
+
+        // 2. Backward-compatible LinkCard Codable decoding without `isVideoCard` key
+        let legacyCardJSON = #"{"url":"https://example.org","title":"Old","domain":"example.org","largeImage":true}"#
+        let decodedLegacyCard = try JSONDecoder().decode(ReaderPost.LinkCard.self, from: Data(legacyCardJSON.utf8))
+        precondition(!decodedLegacyCard.isVideoCard && decodedLegacyCard.largeImage)
+
+        // 3. VMAP XML parsing & async ReaderXWebSource hydration with caching
+        let vmapXML = #"""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <vmap:VMAP xmlns:vmap="http://www.iab.net/vmap-1.0" xmlns:tw="http://twitter.com/schema/videoVMapV2.xsd">
+          <vmap:Extensions>
+            <tw:amplify>
+              <tw:content>
+                <MediaFiles>
+                  <MediaFile><![CDATA[https://video.twimg.com/amplify_video/801/vid/640x360/fallback.mp4]]></MediaFile>
+                </MediaFiles>
+                <tw:videoVariants>
+                  <tw:videoVariant url="https://video.twimg.com/amplify_video/801/pl/master.m3u8" content_type="application/x-mpegURL" />
+                  <tw:videoVariant url="https://video.twimg.com/amplify_video/801/vid/1280x720/hd.mp4" content_type="video/mp4" bit_rate="2176000" />
+                </tw:videoVariants>
+              </tw:content>
+            </tw:amplify>
+          </vmap:Extensions>
+        </vmap:VMAP>
+        """#
+        let parsedVMAP = ReaderXWebParsing.vmapVariants(from: Data(vmapXML.utf8))
+        precondition(parsedVMAP.count == 3)
+        precondition(parsedVMAP[0].adaptive && parsedVMAP[0].url.absoluteString == "https://video.twimg.com/amplify_video/801/pl/master.m3u8")
+        precondition(parsedVMAP[1].bitrate == 2176000 && parsedVMAP[1].url.absoluteString.contains("1280x720"))
+
+        let vmapTimeline = #"""
+        {"data":{"home":{"home_timeline_urt":{"instructions":[
+          {"type":"TimelineAddEntries","entries":[
+            {"entryId":"tweet-801","content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{
+              "rest_id":"801","core":{"user_results":{"result":{"legacy":{"name":"Amplify","screen_name":"amplify"}}}},
+              "legacy":{"full_text":"Legacy amplify video card","created_at":"Wed Oct 10 20:19:24 +0000 2018"},
+              "card":{"legacy":{
+                "name":"promo_video_website",
+                "binding_values":[
+                  {"key":"amplify_url_vmap","value":{"string_value":"https://amp.twimg.com/prod/multibr_v_1/vmap/clip801.vmap"}},
+                  {"key":"amplify_content_id","value":{"string_value":"801"}},
+                  {"key":"website_url","value":{"string_value":"https://brand.example.org/page"}},
+                  {"key":"website_title","value":{"string_value":"Amplify Landing"}},
+                  {"key":"player_image_large","value":{"image_value":{"url":"https://pbs.twimg.com/amplify_video_thumb/801/img/p.jpg","width":800,"height":450}}},
+                  {"key":"content_duration_seconds","value":{"string_value":"28"}}
+                ]
+              }}
+            }}}}}
+          ]}
+        ]}}}}
+        """#
+        let vmapTransport = ReaderXWebFixtureTransport([
+            "HomeLatestTimeline": (200, vmapTimeline),
+            "clip801.vmap": (200, vmapXML)
+        ])
+        let vmapSource = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: vmapTransport,
+            queryIDs: ["HomeLatestTimeline": "1234567890123456"],
+            bearer: "AAAAAAAAAAAAAAAAAAAA" + String(repeating: "V", count: 44),
+            policy: .testing
+        )
+        let firstVMAPPage = try await vmapSource.following(account: "1", request: .initial)
+        let p801 = try require(firstVMAPPage.posts.first(where: { $0.id == "801" }), "801")
+        precondition(p801.media.count == 1)
+        precondition(p801.media[0].movie == "https://video.twimg.com/amplify_video/801/pl/master.m3u8")
+        precondition(p801.media[0].variants.count == 3)
+        precondition(p801.media[0].duration == 28)
+        precondition(p801.linkCard?.imageURL == nil && p801.linkCard?.url.absoluteString == "https://brand.example.org/page")
+
+        // Second fetch must reuse cached VMAP without refetching clip801.vmap
+        _ = try await vmapSource.following(account: "1", request: .initial)
+        let vmapReqs = await vmapTransport.requests().filter { $0.url?.lastPathComponent == "clip801.vmap" }
+        precondition(vmapReqs.count == 1, "VMAP variants should be cached across fetches")
     }
 
     private static func require<T>(_ value: T?, _ name: String) throws -> T {

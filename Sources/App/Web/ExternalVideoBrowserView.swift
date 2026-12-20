@@ -23,7 +23,11 @@ struct ExternalVideoBrowserView: View {
     ) {
         self.request = request
         self.settings = settings
-        _shieldController = StateObject(wrappedValue: ExternalShieldWebController(initialURL: request.url, settings: settings))
+        _shieldController = StateObject(wrappedValue: ExternalShieldWebController(
+            initialURL: request.url,
+            initialTitle: request.title,
+            settings: settings
+        ))
     }
 
     var body: some View {
@@ -98,7 +102,7 @@ struct ExternalVideoBrowserView: View {
                                 if shieldController.sniffedStreams.count > 1 {
                                     Menu("选择视频流") {
                                         ForEach(Array(shieldController.sniffedStreams.enumerated()), id: \.element.url) { index, item in
-                                            Button("流 #\(index + 1): \(item.url.lastPathComponent)") {
+                                            Button(ExternalVideoStreamPolicy.displayLabel(for: item, index: index)) {
                                                 launchNative(item)
                                             }
                                         }
@@ -164,11 +168,16 @@ struct ExternalVideoBrowserView: View {
             .fullScreenCover(item: $activeNativeVideo) { videoReq in
                 NativeVideoPlayerView(request: videoReq, settings: settings)
             }
+            .onChange(of: shieldController.navigationRevision) { _, _ in
+                didAutoLaunchNativePlayer = false
+                pendingNativeLaunch = nil
+            }
             .onChange(of: shieldController.sniffedStreams) { _, newStreams in
                 if settings.enhancements.autoOpenSniffedExternalVideo,
                    !didAutoLaunchNativePlayer,
                    activeNativeVideo == nil,
                    let preferred = shieldController.preferredStream,
+                   ExternalVideoStreamPolicy.shouldAutoOpen(preferred),
                    !newStreams.isEmpty {
                     didAutoLaunchNativePlayer = true
                     launchNative(preferred)
@@ -180,19 +189,13 @@ struct ExternalVideoBrowserView: View {
     private func launchNative(_ stream: SniffedStream) {
         let launchID = UUID()
         pendingNativeLaunch = launchID
+        shieldController.pauseWebVideos()
         shieldController.buildPlaybackRequest(for: stream) { playbackRequest in
             guard pendingNativeLaunch == launchID else { return }
             pendingNativeLaunch = nil
             activeNativeVideo = playbackRequest
         }
     }
-}
-
-struct SniffedStream: Identifiable, Equatable {
-    var id: String { url.absoluteString }
-    let url: URL
-    let referer: String
-    let title: String
 }
 
 @MainActor
@@ -206,14 +209,17 @@ final class ExternalShieldWebController: NSObject, ObservableObject {
     @Published var lastBlockedRedirectURL: URL?
     @Published var sniffedStreams: [SniffedStream] = []
     @Published var originalYouTubeURL: URL?
+    @Published var navigationRevision: Int = 0
 
     weak var webView: WKWebView?
     private let settings: AppSettingsStore
+    private let initialTitle: String
     private var allowOnceURL: URL?
     private let owner: UUID
     private let generation: UUID
     private var permitDeadline: Date = .distantPast
     private var pendingHost: String?
+    private var lastCommittedPageKey: String?
     @Published var interrupted = false
     private var isCurrent: Bool { settings.activeAccountID == owner && settings.accountSessionGeneration == generation }
     private func endPermit() {
@@ -225,15 +231,12 @@ final class ExternalShieldWebController: NSObject, ObservableObject {
     private var resolvedUserAgent: String?
     private var observations: [NSKeyValueObservation] = []
 
-    private static let redirectorHosts: Set<String> = [
-        "t.co", "bit.ly", "tinyurl.com", "ow.ly", "buff.ly", "is.gd", "rebrand.ly"
-    ]
-
     private static let allowedNonHTTPSchemes: Set<String> = [
         "about", "blob", "data"
     ]
 
-    init(initialURL: URL, settings: AppSettingsStore) {
+    init(initialURL: URL, initialTitle: String = "", settings: AppSettingsStore) {
+        self.initialTitle = initialTitle
         if settings.enhancements.rewriteYouTubeToNoCookie,
            let embedURL = YouTubeHelper.embedURL(for: initialURL) {
             self.currentURL = embedURL
@@ -249,13 +252,33 @@ final class ExternalShieldWebController: NSObject, ObservableObject {
     }
 
     var preferredStream: SniffedStream? {
-        if let mp4 = sniffedStreams.first(where: { $0.url.pathExtension.lowercased() == "mp4" }) {
-            return mp4
+        ExternalVideoStreamPolicy.preferredStream(in: sniffedStreams)
+    }
+
+    func pauseWebVideos() {
+        webView?.evaluateJavaScript("window.__nxPauseAllVideos && window.__nxPauseAllVideos();", completionHandler: nil)
+    }
+
+    private func recordSniffedStream(_ stream: SniffedStream) {
+        var updated = sniffedStreams
+        if ExternalVideoStreamPolicy.merge(stream, into: &updated) {
+            sniffedStreams = updated
         }
-        if let hls = sniffedStreams.first(where: { $0.url.pathExtension.lowercased() == "m3u8" }) {
-            return hls
+    }
+
+    private func resolvedStreamTitle(_ candidate: String?) -> String {
+        let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty && trimmed != "外链视频" {
+            return trimmed
         }
-        return sniffedStreams.first
+        let pageTitle = webView?.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !pageTitle.isEmpty {
+            return pageTitle
+        }
+        if !initialTitle.isEmpty {
+            return initialTitle
+        }
+        return currentURL.host ?? "外链视频"
     }
 
     func makeWebView() -> WKWebView {
@@ -277,6 +300,13 @@ final class ExternalShieldWebController: NSObject, ObservableObject {
         config.userContentController = ucc
 
         let webView = WKWebView(frame: .zero, configuration: config)
+        var uaProfile = XWebUserAgent(
+            systemVersion: UIDevice.current.systemVersion,
+            isPad: UIDevice.current.userInterfaceIdiom == .pad
+        )
+        let safariUA = uaProfile.value(for: currentURL)
+        webView.customUserAgent = safariUA
+        resolvedUserAgent = safariUA
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
@@ -354,6 +384,9 @@ final class ExternalShieldWebController: NSObject, ObservableObject {
 
     func buildPlaybackRequest(for stream: SniffedStream, completion: @escaping (VideoPlaybackRequest) -> Void) {
         let userAgent = resolvedUserAgent ?? webView?.customUserAgent
+        let qualityOptions: [VideoQualityOption] = stream.isHLS
+            ? [VideoQualityOption(label: "HLS 自动", url: stream.url, bitrate: 0, isHLS: true)]
+            : []
         // Sniffed URLs on one page can belong to completely different media.
         // Let the selected HLS playlist manage its own variants.
         let cookieStore = (webView?.configuration.websiteDataStore ?? settings.activeWebsiteDataStore()).httpCookieStore
@@ -363,9 +396,10 @@ final class ExternalShieldWebController: NSObject, ObservableObject {
                 guard let self, self.isCurrent else { return }
                 completion(VideoPlaybackRequest(
                     url: stream.url,
+                    qualityOptions: qualityOptions,
                     downloadURL: stream.url,
                     referer: stream.referer,
-                    title: stream.title,
+                    title: self.resolvedStreamTitle(stream.title),
                     userAgent: userAgent,
                     cookieHeader: nil,
                     mediaCredentials: credentials
@@ -376,6 +410,20 @@ final class ExternalShieldWebController: NSObject, ObservableObject {
 }
 
 extension ExternalShieldWebController: WKNavigationDelegate {
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard isCurrent, webView === self.webView, let committedURL = webView.url else { return }
+        guard let host = committedURL.host?.lowercased(), !ExternalVideoStreamPolicy.isRedirectorHost(host) else {
+            return
+        }
+        if let newKey = ExternalVideoStreamPolicy.pageNavigationKey(for: committedURL) {
+            if let previousKey = lastCommittedPageKey, previousKey != newKey {
+                sniffedStreams.removeAll()
+                navigationRevision += 1
+            }
+            lastCommittedPageKey = newKey
+        }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard isCurrent, webView === self.webView else { return }
         endPermit()
@@ -388,10 +436,10 @@ extension ExternalShieldWebController: WKNavigationDelegate {
             }
         }
         guard let finalURL = webView.url, let host = finalURL.host?.lowercased() else { return }
-        if !Self.redirectorHosts.contains(host) { lockedHost = host }
+        if !ExternalVideoStreamPolicy.isRedirectorHost(host) { lockedHost = host }
         let flag = hostLockEnabled ? "true" : "false"
         webView.evaluateJavaScript("window.__nxSetShieldEnabled && window.__nxSetShieldEnabled(\(flag));", completionHandler: nil)
-        if !Self.redirectorHosts.contains(host) {
+        if !ExternalVideoStreamPolicy.isRedirectorHost(host) {
             let pageTitle = (webView.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? host
             settings.recordVisit(url: finalURL, title: pageTitle, subtitle: host, kind: .external, accountID: owner)
         }
@@ -473,13 +521,40 @@ extension ExternalShieldWebController: WKNavigationDelegate {
         }
 
         let ext = url.pathExtension.lowercased()
-        if MediaRequestCredentials.acceptsMediaURL(url), ["mp4", "m3u8", "mov", "m4v"].contains(ext) {
-            let stream = SniffedStream(url: url, referer: currentURL.absoluteString, title: url.lastPathComponent)
-            if !sniffedStreams.contains(where: { $0.url == stream.url }) {
-                sniffedStreams.insert(stream, at: 0)
-            }
+        if MediaRequestCredentials.acceptsMediaURL(url), ["mp4", "m3u8", "m3u", "mov", "m4v"].contains(ext) {
+            let stream = SniffedStream(
+                url: url,
+                referer: currentURL.absoluteString,
+                title: resolvedStreamTitle(url.lastPathComponent),
+                source: .network
+            )
+            recordSniffedStream(stream)
         }
 
+        decisionHandler(.allow)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+    ) {
+        guard isCurrent, webView === self.webView else {
+            decisionHandler(.cancel)
+            return
+        }
+        if let responseURL = navigationResponse.response.url,
+           MediaRequestCredentials.acceptsMediaURL(responseURL),
+           ExternalVideoStreamPolicy.isPlayableMediaMIME(navigationResponse.response.mimeType) {
+            let stream = SniffedStream(
+                url: responseURL,
+                referer: currentURL.absoluteString,
+                title: resolvedStreamTitle(nil),
+                source: .network,
+                mimeType: navigationResponse.response.mimeType
+            )
+            recordSniffedStream(stream)
+        }
         decisionHandler(.allow)
     }
 }
@@ -520,11 +595,19 @@ extension ExternalShieldWebController: WKScriptMessageHandler {
                let url = URL(string: urlStr),
                MediaRequestCredentials.acceptsMediaURL(url) {
                 let referer = (body["referer"] as? String) ?? currentURL.absoluteString
-                let title = (body["title"] as? String) ?? "外链视频"
-                let stream = SniffedStream(url: url, referer: referer, title: title)
-                if !sniffedStreams.contains(where: { $0.url == stream.url }) {
-                    sniffedStreams.append(stream)
-                }
+                let title = resolvedStreamTitle(body["title"] as? String)
+                let source = SniffedStreamSource(rawOrDefault: body["source"] as? String)
+                let isHLS = body["isHLS"] as? Bool
+                let mimeType = body["mimeType"] as? String
+                let stream = SniffedStream(
+                    url: url,
+                    referer: referer,
+                    title: title,
+                    source: source,
+                    isHLS: isHLS,
+                    mimeType: mimeType
+                )
+                recordSniffedStream(stream)
             }
 
         case "blockedPopup":

@@ -1614,9 +1614,230 @@ const checks = [
     a.s.config.hideUpsell = false;
     a.nav();
     assert.ok(![...a.delayed.values()].some(e => [60,260,750,1600].includes(e.ms)));
+  }],
+  ['V18 • legacy card player_stream_url and quoted video card harvesting', () => {
+    const a = setup();
+    const payload = {
+      data: {
+        home: {
+          home_timeline_urt: {
+            instructions: [{
+              entries: [{
+                content: {
+                  itemContent: {
+                    tweet_results: {
+                      result: {
+                        rest_id: '123456789012',
+                        details: { full_text: 'Legacy player card' },
+                        card: {
+                          legacy: {
+                            name: 'player',
+                            binding_values: [
+                              { key: 'player_stream_url', value: { string_value: 'https://cdn.example.test/v/123456789012/clip.mp4' } },
+                              { key: 'player_stream_content_type', value: { string_value: 'video/mp4' } },
+                              { key: 'player_image_large', value: { image_value: { url: 'https://pbs.twimg.com/amplify_video_thumb/123456789012/img/cover.jpg' } } },
+                              { key: 'website_dest_url', value: { string_value: 'https://example.test/watch/123456789012' } },
+                              { key: 'content_duration_seconds', value: { string_value: '45' } }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }]
+            }]
+          }
+        }
+      }
+    };
+    a.handleGraphQLParsedObject('https://x.com/i/api/graphql/fixture/SearchByRawQuery', payload, false, true, { route: a.s.routeSeq });
+    const list = a.s.tweetVideos.get('123456789012') || [];
+    assert.equal(list.length, 1);
+    assert.equal(list[0].mp4, 'https://cdn.example.test/v/123456789012/clip.mp4');
+    assert.equal(list[0].duration, 45);
+    assert.equal(a.s.tweetExternalLinks.get('123456789012')?.url, 'https://example.test/watch/123456789012');
+  }],
+  ['VS1 • video_shield sniffs chunklist.m3u8, non-twimg /pl/ mp4, XHR/fetch #EXTM3U, PerformanceObserver, DOM/Shadow/meta/script and pauses videos', async () => {
+    const shieldRaw = fs.readFileSync(path.join(__dirname, '../Sources/Resources/Scripts/video_shield.js'), 'utf8');
+    const messages = [];
+    const mediaListeners = {};
+    const windowListeners = {};
+    let perfCb = null;
+
+    class MockElement {
+      constructor(tag, attrs = {}) {
+        this.tagName = tag.toUpperCase();
+        this.nodeType = 1;
+        this.attrs = { ...attrs };
+        this.dataset = {};
+        this.textContent = attrs.textContent || '';
+        this.paused = false;
+      }
+      getAttribute(k) { return this.attrs[k] ?? null; }
+      setAttribute(k, v) { this.attrs[k] = String(v); }
+      querySelectorAll() { return []; }
+      pause() { this.paused = true; }
+    }
+    class MockHTMLMediaElement extends MockElement {
+      constructor(attrs = {}) { super('VIDEO', attrs); this._src = attrs.src || ''; }
+      get src() { return this._src; }
+      set src(v) { this._src = v; }
+    }
+    class MockHTMLSourceElement extends MockElement {
+      constructor(attrs = {}) { super('SOURCE', attrs); this._src = attrs.src || ''; }
+      get src() { return this._src; }
+      set src(v) { this._src = v; }
+    }
+
+    const shadowVideo = new MockHTMLMediaElement({ src: 'https://cdn.example.test/shadow/movie.mp4' });
+    const shadowHost = new MockElement('DIV');
+    shadowHost.shadowRoot = {
+      querySelectorAll(sel) {
+        if (sel === 'video') return [shadowVideo];
+        if (sel === '*') return [shadowVideo];
+        return [];
+      }
+    };
+    const metaTag = new MockElement('META', { property: 'og:video:secure_url', content: 'https://cdn.example.test/og/clip.mp4?poster=thumb.jpg' });
+    const ldScript = new MockElement('SCRIPT', {
+      type: 'application/ld+json',
+      textContent: JSON.stringify({ '@type': 'VideoObject', contentUrl: 'https://cdn.example.test/ld/chunklist_w99.m3u8' })
+    });
+    const inlineScript = new MockElement('SCRIPT', {
+      textContent: 'window.__cfg = { hls: "https:\\/\\/cdn.example.test\\/pl\\/feature.mp4?token=1\\u0026a=2", bad: "https://cdn.example.test/seg_001.m4s" };'
+    });
+
+    class MockXHR {
+      open(m, u) { this._m = m; this._u = u; this._ls = []; }
+      addEventListener(type, fn) { if (type === 'readystatechange') this._ls.push(fn); }
+      send() {}
+      getResponseHeader(k) { return (this._headers || {})[k.toLowerCase()] || ''; }
+      _emit(state) { this.readyState = state; this._ls.forEach(fn => fn.call(this)); }
+    }
+
+    const fetchResponses = new Map();
+    const doc = {
+      readyState: 'complete',
+      hidden: false,
+      title: 'External Demo',
+      documentElement: {},
+      addEventListener(evt, fn) { mediaListeners[evt] = fn; },
+      querySelectorAll(sel) {
+        if (sel === 'video') return [];
+        if (sel === '*') return [shadowHost];
+        if (sel.includes('og:video')) return [metaTag];
+        if (sel === 'script') return [ldScript, inlineScript];
+        if (sel === 'iframe') return [];
+        return [];
+      }
+    };
+    const win = {
+      location: new URL('https://watch.example.test/e/123'),
+      addEventListener(type, fn) { windowListeners[type] = fn; },
+      open() { return null; },
+      fetch(url) {
+        const entry = fetchResponses.get(url);
+        return Promise.resolve({
+          ok: true,
+          url: entry?.finalUrl || url,
+          bodyUsed: false,
+          headers: { get: k => entry?.headers?.[k.toLowerCase()] || '' },
+          clone() { return { text: () => Promise.resolve(entry?.text || '') }; }
+        });
+      },
+      webkit: { messageHandlers: { videoShield: { postMessage(p) { messages.push(p); } } } }
+    };
+
+    const ctx = {
+      window: win,
+      document: doc,
+      URL,
+      Element: MockElement,
+      HTMLMediaElement: MockHTMLMediaElement,
+      HTMLSourceElement: MockHTMLSourceElement,
+      XMLHttpRequest: MockXHR,
+      PerformanceObserver: class {
+        constructor(cb) { perfCb = cb; }
+        observe() {}
+      },
+      performance: {
+        setResourceTimingBufferSize() {},
+        getEntriesByType() { return []; }
+      },
+      MutationObserver: class { observe() {} },
+      setTimeout() { return 1; },
+      clearTimeout() {},
+      setInterval() { return 1; }
+    };
+    vm.runInNewContext(shieldRaw, ctx, { timeout: 2000 });
+
+    const sniffed = () => messages.filter(m => m.type === 'sniffedVideo');
+    const urls = () => sniffed().map(m => m.url);
+
+    // Initial boot sniffed Shadow DOM video, og:video (despite ?poster=thumb.jpg), JSON-LD chunklist_w99.m3u8, and escaped inline script /pl/feature.mp4 (while rejecting seg_001.m4s)
+    assert.ok(urls().includes('https://cdn.example.test/shadow/movie.mp4'));
+    assert.ok(urls().includes('https://cdn.example.test/og/clip.mp4?poster=thumb.jpg'));
+    assert.ok(urls().includes('https://cdn.example.test/ld/chunklist_w99.m3u8'));
+    assert.ok(urls().includes('https://cdn.example.test/pl/feature.mp4?token=1&a=2'));
+    assert.ok(!urls().some(u => u.includes('seg_001.m4s')));
+
+    // Confidence upgrade: inline script URL confirmed later via HTMLMediaElement.src re-emits with source='video'
+    const dynamicVideo = new MockHTMLMediaElement();
+    dynamicVideo.src = 'https://cdn.example.test/pl/feature.mp4?token=1&a=2';
+    const upgraded = sniffed().filter(m => m.url === 'https://cdn.example.test/pl/feature.mp4?token=1&a=2');
+    assert.deepEqual(upgraded.map(m => m.source), ['script', 'video']);
+
+    // XHR extensionless redirected stream with MPEGURL Content-Type
+    const xhr1 = new ctx.XMLHttpRequest();
+    xhr1.open('GET', 'https://api.example.test/get_stream?id=1');
+    xhr1.send();
+    xhr1.responseURL = 'https://cdn.example.test/stream/opaque-id-1';
+    xhr1._headers = { 'content-type': 'application/vnd.apple.mpegurl' };
+    xhr1._emit(2);
+    const x1 = sniffed().find(m => m.url === 'https://cdn.example.test/stream/opaque-id-1');
+    assert.ok(x1 && x1.isHLS === true && x1.source === 'network');
+
+    // XHR text/plain response starting with #EXTM3U
+    const xhr2 = new ctx.XMLHttpRequest();
+    xhr2.open('GET', 'https://cdn.example.test/playlist/opaque-2');
+    xhr2.send();
+    xhr2.responseURL = 'https://cdn.example.test/playlist/opaque-2';
+    xhr2.responseType = '';
+    xhr2.responseText = '#EXTM3U\n#EXT-X-VERSION:3\n';
+    xhr2._headers = { 'content-type': 'text/plain' };
+    xhr2._emit(4);
+    const x2 = sniffed().find(m => m.url === 'https://cdn.example.test/playlist/opaque-2');
+    assert.ok(x2 && x2.isHLS === true);
+
+    // PerformanceObserver sniffs stream even without performance.getEntriesByType
+    perfCb({ getEntries: () => [
+      { name: 'https://cdn.example.test/live/chunklist.m3u8' },
+      { name: 'https://cdn.example.test/video/init.mp4' },
+      { name: 'https://cdn.example.test/stream?format=hls' }
+    ]});
+    assert.ok(urls().includes('https://cdn.example.test/live/chunklist.m3u8'));
+    assert.ok(urls().includes('https://cdn.example.test/stream?format=hls'));
+    assert.ok(!urls().some(u => u.includes('init.mp4')));
+
+    // fetch text/plain #EXTM3U sniff
+    fetchResponses.set('https://cdn.example.test/hls/manifest-blob', {
+      headers: { 'content-type': 'text/plain' },
+      text: '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n720.m3u8'
+    });
+    await win.fetch('https://cdn.example.test/hls/manifest-blob');
+    await new Promise(r => setTimeout(r, 0));
+    assert.ok(sniffed().some(m => m.url === 'https://cdn.example.test/hls/manifest-blob' && m.isHLS === true));
+
+    // __nxPauseAllVideos pauses videos inside Shadow DOM too
+    assert.equal(shadowVideo.paused, false);
+    win.__nxPauseAllVideos();
+    assert.equal(shadowVideo.paused, true);
   }]
 ];
-for (const [name, run] of checks) {
-  try { run(); } catch (error) { throw new Error(name, {cause:error}); }
-}
-console.log(Object.keys(results).length + checks.length, 'offline NX page regressions passed');
+(async () => {
+  for (const [name, run] of checks) {
+    try { await run(); } catch (error) { throw new Error(name, {cause:error}); }
+  }
+  console.log(Object.keys(results).length + checks.length, 'offline NX page regressions passed');
+})().catch(err => { console.error(err); process.exit(1); });

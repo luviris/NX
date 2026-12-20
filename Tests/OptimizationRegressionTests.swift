@@ -18,6 +18,7 @@ enum OptimizationRegressionTests {
         prewarmPolicy()
         try clipboardPreferences()
         videoChromeAutoHidePolicy()
+        externalVideoStreamPolicyAndRanking()
         settingsIndex()
         playerGestures()
         try diagnosticReports()
@@ -878,5 +879,79 @@ enum OptimizationRegressionTests {
         activeAttempt = MediaPersistentAttempt(id: UUID(), requiresFreshCookies: false)
         activeRec.status = .failed
         precondition(TransferPolicy.recoverableFailedDownloadRequest(activeRec, attempt: activeAttempt) == nil)
+    }
+
+    private static func externalVideoStreamPolicyAndRanking() {
+        let previewMP4 = SniffedStream(
+            url: URL(string: "https://cdn.example.org/assets/preview_thumb.mp4")!,
+            referer: "https://example.org/watch/1",
+            title: "外链视频",
+            source: .video
+        )
+        let mainHLS = SniffedStream(
+            url: URL(string: "https://cdn.example.org/hls/master.m3u8")!,
+            referer: "https://example.org/watch/1",
+            title: "Main Video",
+            source: .network
+        )
+        let scriptMP4 = SniffedStream(
+            url: URL(string: "https://cdn.example.org/v/720p.mp4")!,
+            referer: "https://example.org/watch/1",
+            title: "外链视频",
+            source: .script
+        )
+        let adPreroll = SniffedStream(
+            url: URL(string: "https://ads.doubleclick.net/preroll.mp4")!,
+            referer: "https://example.org/watch/1",
+            title: "Ad",
+            source: .video
+        )
+
+        precondition(previewMP4.isLowPriority && !ExternalVideoStreamPolicy.shouldAutoOpen(previewMP4))
+        precondition(adPreroll.isLowPriority && !ExternalVideoStreamPolicy.shouldAutoOpen(adPreroll))
+        precondition(!mainHLS.isLowPriority && ExternalVideoStreamPolicy.shouldAutoOpen(mainHLS))
+
+        // Main HLS must beat earlier preview MP4 and script hints
+        let preferred = ExternalVideoStreamPolicy.preferredStream(in: [adPreroll, previewMP4, scriptMP4, mainHLS])
+        precondition(preferred?.url == mainHLS.url)
+
+        // Live video/network source upgrades passive script hint in place without duplication
+        var list = [SniffedStream]()
+        precondition(ExternalVideoStreamPolicy.merge(scriptMP4, into: &list))
+        let upgraded = SniffedStream(
+            url: scriptMP4.url,
+            referer: scriptMP4.referer,
+            title: "Resolved Title",
+            source: .video
+        )
+        precondition(ExternalVideoStreamPolicy.merge(upgraded, into: &list))
+        precondition(list.count == 1 && list[0].source == .video && list[0].title == "Resolved Title")
+
+        // Extensionless MIME-based HLS detection
+        let mimeHLS = SniffedStream(
+            url: URL(string: "https://cdn.example.org/stream/abc123?token=1")!,
+            referer: "https://example.org/",
+            title: "Stream",
+            source: .network,
+            mimeType: "application/vnd.apple.mpegurl"
+        )
+        precondition(mimeHLS.isHLS)
+        precondition(ExternalVideoStreamPolicy.isPlayableMediaMIME("application/vnd.apple.mpegurl; charset=utf-8"))
+        precondition(ExternalVideoStreamPolicy.isPlayableMediaMIME("video/mp4"))
+        precondition(!ExternalVideoStreamPolicy.isPlayableMediaMIME("text/html"))
+
+        // Redirector shorteners & navigation keys
+        for shortener in ["t.co", "b23.tv", "youtu.be", "xhslink.com", "dlvr.it", "www.bit.ly"] {
+            precondition(ExternalVideoStreamPolicy.isRedirectorHost(shortener))
+        }
+        precondition(!ExternalVideoStreamPolicy.isRedirectorHost("example.org"))
+        precondition(
+            ExternalVideoStreamPolicy.pageNavigationKey(for: URL(string: "https://example.org/v/1?a=2#top")!)
+                == ExternalVideoStreamPolicy.pageNavigationKey(for: URL(string: "https://example.org/v/1?a=2#sec")!)
+        )
+        precondition(
+            ExternalVideoStreamPolicy.displayLabel(for: mainHLS, index: 0).contains("HLS")
+                && ExternalVideoStreamPolicy.displayLabel(for: mainHLS, index: 0).contains("master.m3u8")
+        )
     }
 }

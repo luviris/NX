@@ -170,6 +170,40 @@ struct ReaderPost: Codable, Equatable, Sendable, Identifiable {
         let domain: String
         let imageURL: URL?
         let largeImage: Bool
+        var isVideoCard: Bool = false
+
+        init(
+            url: URL,
+            title: String,
+            description: String?,
+            domain: String,
+            imageURL: URL?,
+            largeImage: Bool,
+            isVideoCard: Bool = false
+        ) {
+            self.url = url
+            self.title = title
+            self.description = description
+            self.domain = domain
+            self.imageURL = imageURL
+            self.largeImage = largeImage
+            self.isVideoCard = isVideoCard
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case url, title, description, domain, imageURL, largeImage, isVideoCard
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            url = try c.decode(URL.self, forKey: .url)
+            title = try c.decode(String.self, forKey: .title)
+            description = try c.decodeIfPresent(String.self, forKey: .description)
+            domain = try c.decodeIfPresent(String.self, forKey: .domain) ?? url.host ?? url.absoluteString
+            imageURL = try c.decodeIfPresent(URL.self, forKey: .imageURL)
+            largeImage = try c.decodeIfPresent(Bool.self, forKey: .largeImage) ?? false
+            isVideoCard = try c.decodeIfPresent(Bool.self, forKey: .isVideoCard) ?? false
+        }
     }
 
     struct Poll: Codable, Equatable, Sendable {

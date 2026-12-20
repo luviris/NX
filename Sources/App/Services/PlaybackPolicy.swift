@@ -158,3 +158,231 @@ struct PlaybackRecovery {
         return .stop
     }
 }
+
+enum SniffedStreamSource: String, Equatable, Sendable {
+    case video
+    case network
+    case meta
+    case script
+
+    var priority: Int {
+        switch self {
+        case .video: return 4
+        case .network: return 3
+        case .meta: return 2
+        case .script: return 1
+        }
+    }
+
+    init(rawOrDefault raw: String?) {
+        switch raw?.lowercased() {
+        case "video": self = .video
+        case "network": self = .network
+        case "meta": self = .meta
+        case "script": self = .script
+        default: self = .network
+        }
+    }
+}
+
+struct SniffedStream: Identifiable, Equatable, Sendable {
+    var id: String { url.absoluteString }
+    let url: URL
+    let referer: String
+    let title: String
+    let source: SniffedStreamSource
+    let isHLS: Bool
+
+    init(
+        url: URL,
+        referer: String,
+        title: String,
+        source: SniffedStreamSource = .network,
+        isHLS: Bool? = nil,
+        mimeType: String? = nil
+    ) {
+        self.url = url
+        self.referer = referer
+        self.title = title
+        self.source = source
+        self.isHLS = isHLS ?? ExternalVideoStreamPolicy.inferIsHLS(url: url, mimeType: mimeType)
+    }
+
+    var isLowPriority: Bool {
+        ExternalVideoStreamPolicy.isLowPriorityAdOrPreview(url)
+    }
+}
+
+enum ExternalVideoStreamPolicy {
+    private static let redirectorHosts: Set<String> = [
+        "t.co", "bit.ly", "tinyurl.com", "ow.ly", "buff.ly", "is.gd", "rebrand.ly",
+        "youtu.be", "b23.tv", "xhslink.com", "v.douyin.com", "trib.al", "dlvr.it",
+        "lnkd.in", "ift.tt", "rb.gy", "shorturl.at", "s.id", "goo.gl", "fb.me",
+        "instagr.am", "vt.tiktok.com", "vm.tiktok.com", "amzn.to", "spoti.fi",
+        "apple.co", "wp.me", "j.mp", "cutt.ly", "t.ly", "tinyurl.is", "ln.run",
+        "u.to", "l.instagram.com", "l.facebook.com", "lm.facebook.com"
+    ]
+
+    private static let adHostFragments: [String] = [
+        "doubleclick.net", "googlesyndication.com", "imasdk.googleapis.com",
+        "exoclick.com", "exosrv.com", "trafficjunky", "juicyads", "propellerads",
+        "adsterra", "criteo.", "taboola.", "outbrain.", "popads.", "tsyndicate."
+    ]
+
+    private static let lowPriorityPathFragments: [String] = [
+        "/preroll", "preroll", "/midroll", "/postroll", "/vast", "/vpaid",
+        "/ads/", "/ad_", "/advert", "/preview", "_preview", "-preview",
+        "preview.", "/teaser", "teaser.", "/trailer", "/thumb", "_thumb",
+        "/hover", "/sprite", "/banner", "/intro", "/bump", "loop_bg", "bg-video", "hero-bg"
+    ]
+
+    static func isRedirectorHost(_ host: String) -> Bool {
+        let normalized = host.lowercased()
+        if redirectorHosts.contains(normalized) { return true }
+        if normalized.hasPrefix("www.") {
+            return redirectorHosts.contains(String(normalized.dropFirst(4)))
+        }
+        return false
+    }
+
+    static func pageNavigationKey(for url: URL) -> String? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let host = components.host?.lowercased(), !host.isEmpty else {
+            return nil
+        }
+        components.scheme = scheme
+        components.host = host
+        components.fragment = nil
+        return components.string
+    }
+
+    static func isPlayableMediaMIME(_ mimeType: String?) -> Bool {
+        guard let mime = mimeType?.lowercased().split(separator: ";").first.map({
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        }), !mime.isEmpty else { return false }
+        return mime.contains("mpegurl")
+            || mime == "video/mp4"
+            || mime == "video/quicktime"
+            || mime == "video/x-m4v"
+    }
+
+    static func inferIsHLS(url: URL, mimeType: String? = nil) -> Bool {
+        if let mime = mimeType?.lowercased(), mime.contains("mpegurl") {
+            return true
+        }
+        let path = url.path.lowercased()
+        if path.hasSuffix(".m3u8") || path.hasSuffix(".m3u") || path.contains(".m3u8/") {
+            return true
+        }
+        if let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems {
+            for item in query {
+                let name = item.name.lowercased()
+                let value = (item.value ?? "").lowercased()
+                if ["format", "type", "ext", "mime"].contains(name),
+                   value == "m3u8" || value == "hls" || value.contains("mpegurl") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    static func isLowPriorityAdOrPreview(_ url: URL) -> Bool {
+        let host = url.host?.lowercased() ?? ""
+        if adHostFragments.contains(where: { host.contains($0) }) {
+            return true
+        }
+        let pathAndQuery = (url.path + "?" + (url.query ?? "")).lowercased()
+        return lowPriorityPathFragments.contains(where: { pathAndQuery.contains($0) })
+    }
+
+    private static func resolutionScoreHint(for url: URL) -> Int {
+        let lower = url.path.lowercased()
+        if lower.contains("2160") || lower.contains("4k") || lower.contains("1080") { return 60 }
+        if lower.contains("720") { return 40 }
+        if lower.contains("480") { return 20 }
+        return 0
+    }
+
+    static func score(for stream: SniffedStream) -> Int {
+        var total = stream.isLowPriority ? 0 : 10_000
+        switch stream.source {
+        case .video: total += 400
+        case .network: total += 300
+        case .meta: total += 150
+        case .script: total += 50
+        }
+        if stream.isHLS {
+            total += 120
+            let path = stream.url.path.lowercased()
+            if path.contains("master") || path.contains("playlist") || path.contains("manifest") || path.contains("index") {
+                total += 30
+            }
+        } else {
+            total += 80 + resolutionScoreHint(for: stream.url)
+        }
+        return total
+    }
+
+    static func preferredStream(in streams: [SniffedStream]) -> SniffedStream? {
+        guard !streams.isEmpty else { return nil }
+        var best = streams[0]
+        var bestScore = score(for: best)
+        for candidate in streams.dropFirst() {
+            let candidateScore = score(for: candidate)
+            if candidateScore > bestScore {
+                best = candidate
+                bestScore = candidateScore
+            }
+        }
+        return best
+    }
+
+    static func shouldAutoOpen(_ stream: SniffedStream) -> Bool {
+        !stream.isLowPriority
+    }
+
+    @discardableResult
+    static func merge(_ incoming: SniffedStream, into streams: inout [SniffedStream], limit: Int = 40) -> Bool {
+        if let idx = streams.firstIndex(where: { $0.url == incoming.url }) {
+            let existing = streams[idx]
+            let betterSource = incoming.source.priority > existing.source.priority ? incoming.source : existing.source
+            let betterHLS = existing.isHLS || incoming.isHLS
+            let isGenericExisting = existing.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || existing.title == "外链视频"
+            let isGenericIncoming = incoming.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || incoming.title == "外链视频"
+            let betterTitle = (isGenericExisting && !isGenericIncoming) ? incoming.title : existing.title
+            let betterReferer = existing.referer.isEmpty ? incoming.referer : existing.referer
+            let merged = SniffedStream(
+                url: existing.url,
+                referer: betterReferer,
+                title: betterTitle,
+                source: betterSource,
+                isHLS: betterHLS
+            )
+            guard merged != existing else { return false }
+            streams[idx] = merged
+            return true
+        }
+        if streams.count >= limit {
+            return false
+        }
+        streams.append(incoming)
+        return true
+    }
+
+    static func displayLabel(for stream: SniffedStream, index: Int) -> String {
+        let kind = stream.isHLS ? "HLS" : (stream.url.pathExtension.isEmpty ? "视频" : stream.url.pathExtension.uppercased())
+        let rawName = stream.url.lastPathComponent
+        let cleanName: String
+        if rawName.isEmpty || rawName == "/" {
+            cleanName = stream.url.host ?? "stream"
+        } else if rawName.count > 28 {
+            cleanName = String(rawName.prefix(25)) + "…"
+        } else {
+            cleanName = rawName
+        }
+        let host = stream.url.host.map { " (\($0))" } ?? ""
+        return "流 #\(index + 1) · \(kind) · \(cleanName)\(host)"
+    }
+}

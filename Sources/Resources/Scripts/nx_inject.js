@@ -339,7 +339,7 @@
           isPromoted = true;
         }
 
-        if (typeof obj.rest_id === "string" && /^\d{10,}$/.test(obj.rest_id) && (obj.legacy || obj.core || obj.tweet)) {
+        if (typeof obj.rest_id === "string" && /^\d{10,}$/.test(obj.rest_id) && (obj.legacy || obj.core || obj.tweet || obj.details)) {
           tid = obj.rest_id;
           if (isPromoted && !STATE.promotedTweetIds.has(tid)) {
             STATE.promotedTweetIds.add(tid);
@@ -368,6 +368,59 @@
           }
         }
 
+        // Harvest direct stream URLs from legacy player / promo_video_website / video_website cards
+        if (tid && obj.binding_values && (Array.isArray(obj.binding_values) || typeof obj.binding_values === "object")) {
+          let bmap = null;
+          if (Array.isArray(obj.binding_values)) {
+            bmap = {};
+            for (let bi = 0; bi < obj.binding_values.length; bi++) {
+              const b = obj.binding_values[bi];
+              if (b && typeof b.key === "string" && b.value && typeof b.value === "object") {
+                bmap[b.key] = b.value;
+              }
+            }
+          } else {
+            bmap = obj.binding_values;
+          }
+          const rawStream =
+            (bmap.player_stream_url && bmap.player_stream_url.string_value) ||
+            (bmap.stream_url && bmap.stream_url.string_value) ||
+            (bmap.hls_url && bmap.hls_url.string_value) ||
+            (bmap.video_url && bmap.video_url.string_value) ||
+            "";
+          const rawCT = ((bmap.player_stream_content_type && bmap.player_stream_content_type.string_value) || "").toLowerCase();
+          if (
+            typeof rawStream === "string" &&
+            /^https:\/\//i.test(rawStream) &&
+            !rawCT.includes("text/html") &&
+            (isPlayableFullMP4(rawStream) || isMasterHLSPlaylist(rawStream) || /mpegurl|video\/mp4|video\/quicktime/i.test(rawCT))
+          ) {
+            const isHLS = /mpegurl/i.test(rawCT) || /\.m3u8(\?|$|#)/i.test(rawStream);
+            const variant = { url: rawStream, content_type: isHLS ? "application/x-mpegURL" : "video/mp4", bitrate: 0 };
+            const entry = pickBestFromVariants([variant]);
+            if (entry) {
+              const poster =
+                (bmap.player_image_large && bmap.player_image_large.image_value && bmap.player_image_large.image_value.url) ||
+                (bmap.player_image_original && bmap.player_image_original.image_value && bmap.player_image_original.image_value.url) ||
+                (bmap.player_image && bmap.player_image.image_value && bmap.player_image.image_value.url) ||
+                (bmap.thumbnail_image_large && bmap.thumbnail_image_large.image_value && bmap.thumbnail_image_large.image_value.url) ||
+                "";
+              const durVal = Number(
+                (bmap.content_duration_seconds && (bmap.content_duration_seconds.integer_value || bmap.content_duration_seconds.string_value)) ||
+                (bmap.media_duration && (bmap.media_duration.integer_value || bmap.media_duration.string_value)) ||
+                0
+              );
+              const mediaId =
+                (bmap.amplify_content_id && bmap.amplify_content_id.string_value) ||
+                (bmap.content_id && bmap.content_id.string_value) ||
+                "";
+              entry.preview = poster;
+              entry.duration = Number.isFinite(durVal) && durVal > 0 ? (durVal > 86400 ? durVal / 1000 : durVal) : 0;
+              storeVideoEntry(tid, poster, mediaId, entry);
+            }
+          }
+        }
+
         // Parse stringified unified_card JSON (used by X video-website cards & ad video cards!)
         if (
           typeof obj.string_value === "string" &&
@@ -386,7 +439,7 @@
         }
         if (
           tid &&
-          (obj.key === "website_url" || obj.key === "card_url") &&
+          (obj.key === "website_dest_url" || obj.key === "website_url" || obj.key === "card_url") &&
           obj.value &&
           typeof obj.value.string_value === "string"
         ) {
@@ -899,10 +952,11 @@
   function handleGraphQLResponseText(reqUrl, txt, isTopReq, token, topicPath) {
     if (!txt || typeof txt !== "string") return;
     const isHome = isHomeTimelineGraphQLEndpoint(reqUrl) || (isHomeTimelineRoute() && txt.includes('"home_timeline_urt"'));
-    const isDetailOrFeed = /\/(?:TweetDetail|TweetResultByRestId|UserTweets|SearchTimeline|Bookmarks|Likes|ListLatestTweetsTimeline)\b/i.test(reqUrl);
+    const isDetailOrFeed = /\/(?:TweetDetail|TweetResultByRestId|UserTweets|SearchTimeline|SearchByRawQuery|Bookmarks|Likes|ListLatestTweetsTimeline)\b/i.test(reqUrl);
     const needsVideoWalk =
       txt.includes("video_info") ||
       txt.includes("unified_card") ||
+      txt.includes("player_stream_url") ||
       txt.includes("promotedMetadata") ||
       txt.includes("promoted-tweet");
     if (!topicPath && !isHome && !isDetailOrFeed && !needsVideoWalk) return;
@@ -1570,7 +1624,7 @@
     };
   }
 
-  function resolveExactVideoForTweet(article, videoEl, cover = "") {
+  function resolveExactVideoForTweet(article, videoEl, cover = "", container = null) {
     if (cover === null) return null; // Multiple distinct posters in this container.
     const token = extractPosterToken(videoEl?.getAttribute("poster") || cover);
     const directToken = extractPosterToken(videoEl?.currentSrc || videoEl?.src);
@@ -1595,7 +1649,7 @@
     }
 
     // Never assume that metadata arrived in visual order or that item zero was tapped.
-    const tweetId = extractNearestTweetID(article, videoEl);
+    const tweetId = extractNearestTweetID(article, videoEl || container);
     const list = STATE.tweetVideos.get(tweetId) || [];
     if (list.length === 1 && article && (videoEl || !cover)) {
       const videos = Array.from(article.querySelectorAll("video"));
@@ -2853,7 +2907,7 @@
       return true;
     }
     if (article) {
-      const tid = extractTweetID(article);
+      const tid = extractNearestTweetID(article, cardEl);
       if (tid && STATE.tweetVideos.has(tid)) return true;
     }
     return false;
@@ -3055,7 +3109,7 @@
   }
 
   function tryLaunchNativeVideo(ctx, videoEl, title, intentID, cover) {
-    const matched = resolveExactVideoForTweet(ctx.article, videoEl, cover);
+    const matched = resolveExactVideoForTweet(ctx.article, videoEl, cover, ctx.container);
     if (matched && matched.url) {
       let startTime = 0;
       if (videoEl && STATE.config.resumeTimelineVideoProgress) {
@@ -3114,7 +3168,7 @@
     if (canPrewarmFromViewport()) {
       const videoEl = videoAtTap(ctx.container, e);
       if (videoEl === undefined) return;
-      const matched = resolveExactVideoForTweet(ctx.article, videoEl, videoEl ? "" : videoTileCover(ctx.container));
+      const matched = resolveExactVideoForTweet(ctx.article, videoEl, videoEl ? "" : videoTileCover(ctx.container), ctx.container);
       if (matched && matched.url && !isGIFMedia(ctx.container, videoEl, matched)) {
         prewarmVideoURL(matched.url, "touch");
       }
@@ -3158,7 +3212,7 @@
 
     // Keep short looping GIF memes playing smoothly inline instead of popping up fullscreen player
     const cover = videoEl ? "" : videoTileCover(ctx.container);
-    const preMatched = resolveExactVideoForTweet(ctx.article, videoEl, cover);
+    const preMatched = resolveExactVideoForTweet(ctx.article, videoEl, cover, ctx.container);
     if (isGIFMedia(ctx.container, videoEl, preMatched)) {
       return;
     }

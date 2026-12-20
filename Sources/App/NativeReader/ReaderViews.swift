@@ -1223,12 +1223,26 @@ private struct ReaderLinkCardView: View {
                     VStack(alignment: .leading, spacing: 0) {
                         ReaderCardRemoteImage(url: imageURL)
                             .aspectRatio(1.91, contentMode: .fit)
+                            .overlay(alignment: .bottomLeading) {
+                                if card.isVideoCard {
+                                    externalVideoBadge
+                                }
+                            }
                         metadata.padding(11)
                     }
                 } else if let imageURL = card.imageURL {
                     HStack(spacing: 0) {
                         ReaderCardRemoteImage(url: imageURL, pixels: 288)
                             .frame(width: 96, height: 96)
+                            .overlay {
+                                if card.isVideoCard {
+                                    Image(systemName: "play.fill")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 30, height: 30)
+                                        .background(.black.opacity(0.62), in: Circle())
+                                }
+                            }
                         metadata.padding(10)
                     }
                 } else {
@@ -1243,13 +1257,23 @@ private struct ReaderLinkCardView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("链接卡片：\(card.title)，来源 \(card.domain)")
+        .accessibilityLabel(card.isVideoCard ? "外链视频卡片：\(card.title)，来源 \(card.domain)" : "链接卡片：\(card.title)，来源 \(card.domain)")
+    }
+
+    private var externalVideoBadge: some View {
+        Label("外链视频", systemImage: "play.tv.fill")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(.black.opacity(0.68), in: Capsule())
+            .padding(8)
     }
 
     private var metadata: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
-                Image(systemName: "globe").font(.caption2)
+                Image(systemName: card.isVideoCard && card.imageURL == nil ? "link" : "globe").font(.caption2)
                 Text(card.domain).lineLimit(1)
                 Spacer(minLength: 4)
                 Image(systemName: "arrow.up.right").font(.caption2)

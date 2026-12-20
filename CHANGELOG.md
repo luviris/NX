@@ -2,6 +2,15 @@
 
 本文档记录 NX 公开版本的重要变更。版本号遵循语义化版本规范。
 
+## [v1.0.1] - 2026-12-20
+
+外链视频卡片解析与防跳浏览器视频流嗅探修复版本（构建号 2）。
+
+### 修复与优化
+- **原生阅读外链视频卡片直播**：升级原生时间线与详情页卡片解析，完整提取 `unified_card`（`video_website`、`video_carousel_website`、`swipeable_media`、`browser_with_docked_media` 等）、传统 `player` / `promo_video_website` 卡片的 `player_stream_url`（兼容数组与字典形态 `binding_values`）及 `amplify_url_vmap` 变体清单，直接接入原生行内与全屏播放器播放；移除重复封面缩略图，仅保留底部紧凑外链入口，并在仅含第三方嵌入播放页的卡片上显示「外链视频」标识。
+- **防跳视频浏览器流嗅探加固**：接入 `PerformanceObserver` 与资源缓冲扩容，补齐 `XMLHttpRequest` / `fetch` 重定向 URL、响应 `Content-Type` 与 `#EXTM3U` 内容嗅探；修复 `chunklist*.m3u8` 与非 X 站点 `/pl/*.mp4` 误拦截；新增 `HTMLMediaElement.src` / `setAttribute` Hook、Shadow DOM 穿透、`og:video` / JSON-LD / `data-*` / 内联脚本配置提取与响应 MIME 嗅探；引入移动 Safari `User-Agent`、主视频优先于广告/预览片段的智能排序、常见短链放行、切页重置及拉起原生播放器前自动暂停网页视频。
+- **网页兜底模式补强**：补充传统卡片 `player_stream_url` 与 Relay 推文节点视频采集，并修复引用推文内视频卡片的归属推文识别。
+
 ## [v1.0.0] - 2026-12-19
 
 首个公开发布版本（构建号 1），支持 iOS / iPadOS 17.0 及以上，包含主应用、Safari 网页扩展与系统分享扩展。
