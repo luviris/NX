@@ -166,6 +166,10 @@ bash Tests/run_core.sh
 - [参与贡献（CONTRIBUTING）](CONTRIBUTING.md)
 - [安全策略（SECURITY）](SECURITY.md)
 
+## 友情链接
+
+- [LINUX DO](https://linux.do/) — 新的理想型社区，开源与技术交流社区。
+
 ## 免责声明
 
 本项目为独立开发的第三方开源客户端，与 X Corp. 无任何隶属、赞助或官方合作关系，仅供个人学习与研究使用。请遵守目标平台的服务条款与当地法律法规。

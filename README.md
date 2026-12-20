@@ -166,6 +166,10 @@ bash Tests/run_core.sh
 - [Contributing Guide (CONTRIBUTING.md)](CONTRIBUTING.md)
 - [Security Policy (SECURITY.md)](SECURITY.md)
 
+## Links
+
+- [LINUX DO](https://linux.do/) — An open, friendly tech and developer community.
+
 ## Disclaimer
 
 NX is an independent open-source third-party client and is not affiliated with, endorsed by, or sponsored by X Corp. It is provided for personal learning and research use. Please comply with the target platform's Terms of Service and applicable local laws.
