@@ -171,19 +171,25 @@ struct ExternalVideoBrowserView: View {
             .onChange(of: shieldController.navigationRevision) { _, _ in
                 didAutoLaunchNativePlayer = false
                 pendingNativeLaunch = nil
+                tryAutoLaunchPreferredStreamIfNeeded(in: shieldController.sniffedStreams)
             }
             .onChange(of: shieldController.sniffedStreams) { _, newStreams in
-                if settings.enhancements.autoOpenSniffedExternalVideo,
-                   !didAutoLaunchNativePlayer,
-                   activeNativeVideo == nil,
-                   let preferred = shieldController.preferredStream,
-                   ExternalVideoStreamPolicy.shouldAutoOpen(preferred),
-                   !newStreams.isEmpty {
-                    didAutoLaunchNativePlayer = true
-                    launchNative(preferred)
-                }
+                tryAutoLaunchPreferredStreamIfNeeded(in: newStreams)
             }
         }
+    }
+
+    private func tryAutoLaunchPreferredStreamIfNeeded(in streams: [SniffedStream]) {
+        guard settings.enhancements.autoOpenSniffedExternalVideo,
+              !didAutoLaunchNativePlayer,
+              activeNativeVideo == nil,
+              !streams.isEmpty,
+              let preferred = shieldController.preferredStream,
+              ExternalVideoStreamPolicy.shouldAutoOpen(preferred) else {
+            return
+        }
+        didAutoLaunchNativePlayer = true
+        launchNative(preferred)
     }
 
     private func launchNative(_ stream: SniffedStream) {
@@ -417,7 +423,10 @@ extension ExternalShieldWebController: WKNavigationDelegate {
         }
         if let newKey = ExternalVideoStreamPolicy.pageNavigationKey(for: committedURL) {
             if let previousKey = lastCommittedPageKey, previousKey != newKey {
-                sniffedStreams.removeAll()
+                sniffedStreams = ExternalVideoStreamPolicy.streamsRetainedAcrossCommit(
+                    previous: sniffedStreams,
+                    committedURL: committedURL
+                )
                 navigationRevision += 1
             }
             lastCommittedPageKey = newKey

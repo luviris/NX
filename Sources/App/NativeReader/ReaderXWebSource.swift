@@ -3725,7 +3725,6 @@ enum ReaderXWebParsing {
               let range = ReaderShortLink.ranges(in: text).last,
               text[range.upperBound...].allSatisfy(\.isWhitespace) else { return nil }
         let prefix = text[..<range.lowerBound]
-        guard prefix.isEmpty || prefix.last?.isWhitespace == true else { return nil }
         let last = prefix.lastIndex(where: { !$0.isWhitespace })
         let body = prefix[..<(last.map { text.index(after: $0) } ?? text.startIndex)]
         guard end == body.unicodeScalars.count || end == body.utf16.count else { return nil }
@@ -3757,7 +3756,6 @@ enum ReaderXWebParsing {
         guard let range = ReaderShortLink.ranges(in: text).last,
               text[range.upperBound...].allSatisfy(\.isWhitespace) else { return nil }
         let prefix = text[..<range.lowerBound]
-        guard prefix.isEmpty || prefix.last?.isWhitespace == true else { return nil }
         let token = String(text[range])
         let urls = entities["urls"] as? [Object] ?? []
         guard !urls.contains(where: { $0["url"] as? String == token }) else { return nil }

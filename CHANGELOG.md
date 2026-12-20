@@ -8,7 +8,8 @@
 
 ### 修复与优化
 - **原生阅读外链视频卡片直播**：升级原生时间线与详情页卡片解析，完整提取 `unified_card`（`video_website`、`video_carousel_website`、`swipeable_media`、`browser_with_docked_media` 等）、传统 `player` / `promo_video_website` 卡片的 `player_stream_url`（兼容数组与字典形态 `binding_values`）及 `amplify_url_vmap` 变体清单，直接接入原生行内与全屏播放器播放；移除重复封面缩略图，仅保留底部紧凑外链入口，并在仅含第三方嵌入播放页的卡片上显示「外链视频」标识。
-- **防跳视频浏览器流嗅探加固**：接入 `PerformanceObserver` 与资源缓冲扩容，补齐 `XMLHttpRequest` / `fetch` 重定向 URL、响应 `Content-Type` 与 `#EXTM3U` 内容嗅探；修复 `chunklist*.m3u8` 与非 X 站点 `/pl/*.mp4` 误拦截；新增 `HTMLMediaElement.src` / `setAttribute` Hook、Shadow DOM 穿透、`og:video` / JSON-LD / `data-*` / 内联脚本配置提取与响应 MIME 嗅探；引入移动 Safari `User-Agent`、主视频优先于广告/预览片段的智能排序、常见短链放行、切页重置及拉起原生播放器前自动暂停网页视频。
+- **防跳视频浏览器流嗅探加固**：接入 `PerformanceObserver` 与资源缓冲扩容，补齐 `XMLHttpRequest` / `fetch` 重定向 URL、响应 `Content-Type` 与 `#EXTM3U` 内容嗅探；修复 `chunklist*.m3u8` 与非 X 站点 `/pl/*.mp4` 误拦截；新增 `HTMLMediaElement.src` / `setAttribute` Hook、Shadow DOM 穿透、`og:video` / JSON-LD / `data-*` / 内联脚本配置提取与响应 MIME 嗅探（并在 `didCommit` 切页时保留当前页直链/MIME 嗅探流）；引入移动 Safari `User-Agent`、主视频优先于广告/预览片段的智能排序、常见短链放行、切页重置及拉起原生播放器前自动暂停网页视频。
+- **搜索媒体短链与播放器音频会话细节优化**：修复原生搜索结果尾部媒体 `t.co` 短链紧贴 Emoji 或文字无空格时未被剥离的问题；将 `NativeVideoPlayerView` 音频会话销毁归入同一串行队列并在切源时跳过重复反激活，消除与原生画廊播放器的音频会话竞态。
 - **网页兜底模式补强**：补充传统卡片 `player_stream_url` 与 Relay 推文节点视频采集，并修复引用推文内视频卡片的归属推文识别。
 
 ## [v1.0.0] - 2026-12-19

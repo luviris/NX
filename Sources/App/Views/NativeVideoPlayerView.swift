@@ -1031,7 +1031,7 @@ struct NativeVideoPlayerView: View {
         scrubTime = nil
         gestureValue = nil
         previewFrame = nil
-        tearDownPlayer()
+        tearDownPlayer(deactivateAudioSession: false)
         playerStarted = ProcessInfo.processInfo.systemUptime
         readyForDisplay = false
         showSlowHint = false
@@ -1173,7 +1173,7 @@ struct NativeVideoPlayerView: View {
         }
     }
 
-    private func tearDownPlayer() {
+    private func tearDownPlayer(deactivateAudioSession: Bool = true) {
         frameTask?.cancel()
         frameTask = nil
         seekingSince = nil
@@ -1198,8 +1198,8 @@ struct NativeVideoPlayerView: View {
         player?.currentItem?.asset.cancelLoading()
         player?.replaceCurrentItem(with: nil)
         player = nil
-        DispatchQueue.global(qos: .userInitiated).async {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if deactivateAudioSession {
+            VideoPrewarmManager.shared.deactivateAudioSessionAsync()
         }
     }
 

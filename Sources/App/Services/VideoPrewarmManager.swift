@@ -80,25 +80,22 @@ final class VideoPrewarmManager {
 
     private final class AudioSessionCoordinator: @unchecked Sendable {
         private let queue = DispatchQueue(label: "org.nx.prewarm.audio", qos: .userInitiated)
-        private let lock = NSLock()
-        private var configured: Bool = false
 
         func activateAsync() {
-            queue.async { [weak self] in
-                guard let self else { return }
+            queue.async {
                 do {
                     let session = AVAudioSession.sharedInstance()
-                    self.lock.lock()
-                    let already = self.configured
-                    self.lock.unlock()
-                    if !already {
+                    if session.category != .playback || session.mode != .moviePlayback {
                         try session.setCategory(.playback, mode: .moviePlayback)
-                        self.lock.lock()
-                        self.configured = true
-                        self.lock.unlock()
                     }
                     try session.setActive(true)
                 } catch {}
+            }
+        }
+
+        func deactivateAsync() {
+            queue.async {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }
         }
     }
@@ -145,6 +142,11 @@ final class VideoPrewarmManager {
     /// Configures `.playback` audio session asynchronously off the main thread with thread-safe state.
     func activateAudioSessionAsync() {
         audioCoordinator.activateAsync()
+    }
+
+    /// Deactivates audio session on the same serial queue as activation to avoid teardown/startup races.
+    func deactivateAudioSessionAsync() {
+        audioCoordinator.deactivateAsync()
     }
 
     /// Performs a one-time lightweight connection warm-up to `video.twimg.com` to warm DNS + TLS session cache.

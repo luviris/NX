@@ -257,6 +257,19 @@ enum ExternalVideoStreamPolicy {
         return components.string
     }
 
+    /// Clears stale streams from the previous page on main-frame commit while retaining any
+    /// direct media stream already sniffed for `committedURL` during `navigationAction` or
+    /// `navigationResponse` (both of which fire before `didCommit`).
+    static func streamsRetainedAcrossCommit(
+        previous: [SniffedStream],
+        committedURL: URL
+    ) -> [SniffedStream] {
+        guard let committedKey = pageNavigationKey(for: committedURL) else {
+            return []
+        }
+        return previous.filter { pageNavigationKey(for: $0.url) == committedKey }
+    }
+
     static func isPlayableMediaMIME(_ mimeType: String?) -> Bool {
         guard let mime = mimeType?.lowercased().split(separator: ";").first.map({
             $0.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -953,5 +953,26 @@ enum OptimizationRegressionTests {
             ExternalVideoStreamPolicy.displayLabel(for: mainHLS, index: 0).contains("HLS")
                 && ExternalVideoStreamPolicy.displayLabel(for: mainHLS, index: 0).contains("master.m3u8")
         )
+
+        // Commit retention keeps direct navigationAction/navigationResponse media streams for the
+        // newly committed URL while clearing stale streams from the previous page.
+        let directMimeStream = SniffedStream(
+            url: URL(string: "https://cdn.example.org/watch/direct_mime")!,
+            referer: "https://cdn.example.org/page1",
+            title: "Direct MIME",
+            source: .network,
+            mimeType: "video/mp4"
+        )
+        let retainedOnDirectMedia = ExternalVideoStreamPolicy.streamsRetainedAcrossCommit(
+            previous: [mainHLS, directMimeStream],
+            committedURL: URL(string: "https://CDN.example.org/watch/direct_mime#play")!
+        )
+        precondition(retainedOnDirectMedia == [directMimeStream])
+
+        let retainedOnNewHTMLPage = ExternalVideoStreamPolicy.streamsRetainedAcrossCommit(
+            previous: [mainHLS, directMimeStream],
+            committedURL: URL(string: "https://cdn.example.org/page2")!
+        )
+        precondition(retainedOnNewHTMLPage.isEmpty)
     }
 }

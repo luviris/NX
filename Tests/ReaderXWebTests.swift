@@ -2694,12 +2694,29 @@ enum ReaderXWebTests {
         {"rest_id":"905","core":\#(user),
          "legacy":{"retweeted_status_results":{"result":\#(innerPlaylistTweet)}}}
         """#
+        // Emoji-adjacent trailing media t.co shortlink without intervening whitespace
+        let gluedCaption = "看完这个直接破防💔"
+        let gluedToken = "https://t.co/gluedvid99"
+        let gluedText = gluedCaption + gluedToken
+        let gluedUTF16End = gluedCaption.utf16.count
+        let gluedTokenEnd = gluedText.utf16.count
+        let gluedEmojiTweet = #"""
+        {"rest_id":"906","core":\#(user),
+         "legacy":{"entities":{"media":[{"expanded_url":"https://x.com/alice/status/906/video/1"}]}},
+         "details":{"full_text":"\#(gluedText)","created_at_ms":"1735689800000","display_text_range":[0,\#(gluedUTF16End)]},
+         "media_entities2":[
+           {"id_str":"m906","type":"video","media_url_https":"https://pbs.twimg.com/ext_tw_video_thumb/g.jpg",
+            "indices":[\#(gluedUTF16End),\#(gluedTokenEnd)],
+            "video_info":{"variants":[{"content_type":"application/x-mpegURL","url":"https://video.twimg.com/ext_tw_video/g.m3u8"}]}}
+         ]}
+        """#
 
         let searchTimeline = #"""
         {"data":{"search_by_raw_query":{"search_timeline":{"timeline":{"instructions":[{"entries":[
           {"content":{"itemContent":{"tweet_results":{"result":\#(photoTweet)}}}},
           {"content":{"itemContent":{"tweet_results":{"result":\#(videoTweet)}}}},
-          {"content":{"itemContent":{"tweet_results":{"result":\#(repostTweet)}}}}
+          {"content":{"itemContent":{"tweet_results":{"result":\#(repostTweet)}}}},
+          {"content":{"itemContent":{"tweet_results":{"result":\#(gluedEmojiTweet)}}}}
         ]}]}}}}}
         """#
         let transport = ReaderXWebFixtureTransport(["SearchByRawQuery": (200, searchTimeline)])
@@ -2741,6 +2758,13 @@ enum ReaderXWebTests {
         precondition(!playlistPost.hasUnloadedMedia)
         precondition(playlistPost.media.first?.movie == "https://video.twimg.com/amplify_video/h.m3u8")
         precondition(playlistPost.media.first?.variants.first?.adaptive == true)
+
+        let gluedPost = try require(store.post("906"), "emoji-adjacent glued media t.co post")
+        precondition(!gluedPost.hasUnloadedMedia)
+        precondition(gluedPost.media.count == 1)
+        precondition(gluedPost.media[0].movie == "https://video.twimg.com/ext_tw_video/g.m3u8")
+        precondition(gluedPost.readingText == gluedCaption, "Emoji-adjacent trailing media t.co link should be stripped")
+        precondition(gluedPost.text == gluedText)
 
         // 2. SearchByRawQuery 404 self-heal jumps straight to `/search` route chunks in startup-dynamic.js
         //    even when 60 unrelated route chunks appear earlier in the bundle.
@@ -2795,7 +2819,7 @@ enum ReaderXWebTests {
             policy: .testing
         )
         let healedPage = try await healSource.browse(.search("自愈测试"), cursor: nil)
-        precondition(healedPage.posts.map(\.id) == ["901", "902", "904"])
+        precondition(healedPage.posts.map(\.id) == ["901", "902", "904", "906"])
         let fetchedURLs = await healTransport.urls()
         precondition(fetchedURLs.contains { $0.path.contains("/NEW_SEARCH_QID_987654/SearchByRawQuery") })
         precondition(fetchedURLs.filter { $0.lastPathComponent.hasPrefix("c_dummy_") }.isEmpty,
