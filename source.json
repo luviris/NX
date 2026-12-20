@@ -21,12 +21,22 @@
       "tintColor": "#1D9BF0",
       "category": "social",
       "screenshotURLs": [],
-      "version": "1.0.0",
-      "versionDate": "2026-12-19T16:14:50Z",
-      "versionDescription": "Release v1.0.0\n\n适用于 iOS / iPadOS 17.0 及以上，安装前需要自签。\n\n- `NX-v1.0.0-b1-unsigned.ipa` 包含主应用、Safari 扩展与系统分享扩展。\n- `SHA256SUMS` 用于校验安装包。\n\n对应提交 `f3dc7b1f4551`",
-      "downloadURL": "https://github.com/luviris/NX/releases/download/v1.0.0/NX-v1.0.0-b1-unsigned.ipa",
-      "size": 4792702,
+      "version": "1.0.1",
+      "versionDate": "2026-12-20T02:01:37Z",
+      "versionDescription": "Release v1.0.1\n\n适用于 iOS / iPadOS 17.0 及以上，安装前需要自签。\n\n- `NX-v1.0.1-b2-unsigned.ipa` 包含主应用、Safari 扩展与系统分享扩展。\n- `SHA256SUMS` 用于校验安装包。\n\n对应提交 `953772df9540`",
+      "downloadURL": "https://github.com/luviris/NX/releases/download/v1.0.1/NX-v1.0.1-b2-unsigned.ipa",
+      "size": 4847231,
       "versions": [
+        {
+          "version": "1.0.1",
+          "buildVersion": "2",
+          "date": "2026-12-20T02:01:37Z",
+          "localizedDescription": "Release v1.0.1\n\n适用于 iOS / iPadOS 17.0 及以上，安装前需要自签。\n\n- `NX-v1.0.1-b2-unsigned.ipa` 包含主应用、Safari 扩展与系统分享扩展。\n- `SHA256SUMS` 用于校验安装包。\n\n对应提交 `953772df9540`",
+          "downloadURL": "https://github.com/luviris/NX/releases/download/v1.0.1/NX-v1.0.1-b2-unsigned.ipa",
+          "size": 4847231,
+          "minOSVersion": "17.0",
+          "sha256": "be75fd47a68b8d3c0403e4cdcb5e2e0aa22f05a1d3b1ce3d2ba17853cff0341e"
+        },
         {
           "version": "1.0.0",
           "buildVersion": "1",
@@ -50,6 +60,16 @@
     }
   ],
   "news": [
+    {
+      "title": "NX v1.0.1 发布",
+      "identifier": "release-v1.0.1-b2",
+      "caption": "Release v1.0.1",
+      "date": "2026-12-20T02:01:37Z",
+      "tintColor": "#1D9BF0",
+      "appID": "org.nx.app",
+      "notify": true,
+      "url": "https://github.com/luviris/NX/releases/tag/v1.0.1"
+    },
     {
       "title": "NX v1.0.0 发布",
       "identifier": "release-v1.0.0-b1",
