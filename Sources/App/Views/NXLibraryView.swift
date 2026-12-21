@@ -304,10 +304,10 @@ struct NXLibraryView: View {
     }
 
     @ViewBuilder private var preferences: some View {
-        NavigationLink(NXSetting.reading.rawValue) { NXReadingSettings(settings: settings) }
-        NavigationLink(NXSetting.playback.rawValue) { MediaPlaybackSettingsView(settings: settings, readerMode: readerMode) }
-        NavigationLink(NXSetting.translation.rawValue) { AITranslationSettingsView(settings: settings, readerMode: readerMode) }
-        NavigationLink(NXSetting.appearance.rawValue) { AppearanceSettingsView(settings: settings) }
+        NavigationLink(nxL(NXSetting.reading.rawValue)) { NXReadingSettings(settings: settings) }
+        NavigationLink(nxL(NXSetting.playback.rawValue)) { MediaPlaybackSettingsView(settings: settings, readerMode: readerMode) }
+        NavigationLink(nxL(NXSetting.translation.rawValue)) { AITranslationSettingsView(settings: settings, readerMode: readerMode) }
+        NavigationLink(nxL(NXSetting.appearance.rawValue)) { AppearanceSettingsView(settings: settings) }
     }
 
     private func open(_ address:String) {

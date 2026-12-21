@@ -85,7 +85,7 @@ struct NXReadingSettings: View {
                 }
             }
         }
-        .navigationTitle(NXSetting.reading.rawValue)
+        .navigationTitle(nxL(NXSetting.reading.rawValue))
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -200,7 +200,7 @@ struct NXAppearanceTransferView: View {
                 Text("仅包含显示、间距、主题和导航布局。基础外观与底栏由全部账号共用。不会导出登录信息、密钥、历史、备注、代理或自动翻译授权。")
             }
         }
-        .navigationTitle(NXSetting.files.rawValue)
+        .navigationTitle(nxL(NXSetting.files.rawValue))
         .navigationBarTitleDisplayMode(.inline)
         .fileExporter(isPresented: $exporting, document: document, contentType: .json, defaultFilename: "NX-appearance") { result in
             switch result {

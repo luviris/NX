@@ -7,16 +7,12 @@ app="$out/PreviewLifetime.app"
 bundle=org.nx.app.beta.previewlife.test
 mkdir -p "$app" "$PWD/DerivedData/ModuleCache.noindex"
 
-# Include only the wrapper and its conformance. No app services or app delegate.
-{
-    cat Tests/ReaderPreviewLifetime.swift
-    echo
-    sed -n '/^extension ReaderXWebLiveModel: ObservableObject/p; /^@MainActor$/,/^}$/p' Sources/App/NXApp.swift
-} > "$out/PreviewLifetime.swift"
+# Compile the production wrapper directly against the isolated test harness.
 xcrun --sdk iphonesimulator swiftc -parse-as-library -swift-version 5 \
     -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" -target "$(uname -m)-apple-ios16.0-simulator" \
     -module-cache-path "$PWD/DerivedData/ModuleCache.noindex" \
-    Sources/App/NativeReader/NXCompatibility.swift "$out/PreviewLifetime.swift" -o "$app/PreviewLifetime"
+    Sources/App/NativeReader/NXCompatibility.swift Sources/App/LiveReaderPreview.swift \
+    Tests/ReaderPreviewLifetime.swift -o "$app/PreviewLifetime"
 python3 -B - "$app/Info.plist" "$bundle" <<'PY'
 import plistlib, sys
 with open(sys.argv[1], "wb") as f:

@@ -89,7 +89,7 @@ struct NXDiagnosticsView: View {
                 }
             }
         }
-        .navigationTitle(NXSetting.diagnostics.rawValue)
+        .navigationTitle(nxL(NXSetting.diagnostics.rawValue))
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showBundleShare) {
             if let text = preparedBundleJSON {

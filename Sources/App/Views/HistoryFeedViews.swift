@@ -195,7 +195,7 @@ struct TweetHistoryCardView: View {
                                     in: Capsule()
                                 )
                         } else if showKindBadge {
-                            Text(item.kind.rawValue)
+                            Text(nxL(item.kind.rawValue))
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(badgeTint)
                                 .padding(.horizontal, 6)
@@ -207,7 +207,7 @@ struct TweetHistoryCardView: View {
                     // Tweet body prose (or bio / domain subtitle)
                     if !item.subtitle.isEmpty {
                         Text(item.subtitle)
-                            .font(.system(size: 15))
+                            .font(.subheadline)
                             .foregroundStyle(Color.primary)
                             .lineSpacing(2.5)
                             .lineLimit(6)

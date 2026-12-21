@@ -186,20 +186,20 @@ struct ReaderLivePage: View {
 
     private var emptyTitle: String {
         switch activeSection {
-        case .media: return "这页关注动态暂无媒体"
-        case .bookmarks: return local ? "暂无本地稍后看" : "暂无 X 书签"
-        case .bookmarkSearch: return "书签中没有匹配的内容"
-        case .search: return "没有找到相关帖子"
-        case .accounts: return "没有找到相关账号"
-        case .followers: return "暂无粉丝列表"
-        case .following: return "暂无关注列表"
-        case .notifications: return "暂无此类通知"
-        case .list(_, let name): return "列表「\(name)」暂无新帖"
-        case .explore: return "暂无热门趋势"
-        case .profile(_, tab: .media): return "暂无媒体帖子"
-        case .profile(_, tab: .replies): return "暂无回复帖子"
-        case .profile(_, tab: .likes): return "暂无喜欢的帖子"
-        case .profile: return "暂无帖子"
+        case .media: return nxL("这页关注动态暂无媒体")
+        case .bookmarks: return local ? nxL("暂无本地稍后看") : nxL("暂无 X 书签")
+        case .bookmarkSearch: return nxL("书签中没有匹配的内容")
+        case .search: return nxL("没有找到相关帖子")
+        case .accounts: return nxL("没有找到相关账号")
+        case .followers: return nxL("暂无粉丝列表")
+        case .following: return nxL("暂无关注列表")
+        case .notifications: return nxL("暂无此类通知")
+        case .list(_, let name): return nxLF("列表「%@」暂无新帖", name)
+        case .explore: return nxL("暂无热门趋势")
+        case .profile(_, tab: .media): return nxL("暂无媒体帖子")
+        case .profile(_, tab: .replies): return nxL("暂无回复帖子")
+        case .profile(_, tab: .likes): return nxL("暂无喜欢的帖子")
+        case .profile: return nxL("暂无帖子")
         }
     }
 
@@ -704,7 +704,7 @@ struct ReaderAppearance: View {
                                 }
                             }.frame(maxWidth: .infinity, minHeight: 44)
                         }
-                        .buttonStyle(.plain).accessibilityLabel(color.rawValue)
+                        .buttonStyle(.plain).accessibilityLabel(nxL(color.rawValue))
                         .accessibilityAddTraits(color == accent ? .isSelected : [])
                     }
                 }

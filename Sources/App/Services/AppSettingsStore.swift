@@ -221,13 +221,19 @@ final class AppSettingsStore: ObservableObject {
     @Published var hasWebDraft = false
 
     static var supportsMultiAccountContainers: Bool {
-        if #available(iOS 17.0, *) { return true }
+        if #available(iOS 17.0, *) {
+            return NXPlatformCapabilityPolicy.supportsMultiAccountContainers()
+        }
         return false
     }
 
     func switchAccount(to id: UUID) {
         guard Self.supportsMultiAccountContainers,
-              id != activeAccountID, accounts.contains(where: { $0.id == id }) else { return }
+              NXPlatformCapabilityPolicy.canSwitchAccount(
+                  from: activeAccountID,
+                  to: id,
+                  availableIDs: accounts.map(\.id)
+              ) else { return }
         // shelf.didSet still points to the outgoing account here.
         flushPendingHistorySave()
         activeAccountID = id

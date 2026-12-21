@@ -64,44 +64,12 @@ struct ReaderPlayerItemHandle {
 
 typealias ReaderPlayerItemFactory = @MainActor (URL) -> ReaderPlayerItemHandle
 
-/// Manages AVAudioSession cleanly so muted inline/GIF playback never interrupts background music,
-/// audible playback overrides the mute switch, and teardown restores other apps' audio.
-@MainActor
-private final class ReaderAudioSessionController {
-    enum Mode: Equatable {
-        case inactive
-        case mutedMix
-        case audiblePlayback
-    }
-
-    private var mode: Mode = .inactive
-    private let queue = DispatchQueue(label: "org.nx.reader.audioSession", qos: .userInitiated)
-
-    func update(to next: Mode) {
-        guard mode != next else { return }
-        mode = next
-        queue.async {
-            let session = AVAudioSession.sharedInstance()
-            switch next {
-            case .inactive:
-                try? session.setActive(false, options: .notifyOthersOnDeactivation)
-            case .mutedMix:
-                try? session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
-                try? session.setActive(true)
-            case .audiblePlayback:
-                try? session.setCategory(.playback, mode: .moviePlayback, options: [])
-                try? session.setActive(true)
-            }
-        }
-    }
-}
-
 /// Inline cards and the gallery share one player. A disappearing card can only stop its own session.
 @MainActor
 final class ReaderPlayback: ObservableObject {
     enum Phase { case loading, ready, waiting, failed }
 
-    static let speeds: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
+    static let speeds: [Float] = NXMediaFormatting.standardSpeeds
 
     @Published private(set) var player: AVPlayer?
     @Published private(set) var phase = Phase.loading
@@ -131,7 +99,7 @@ final class ReaderPlayback: ObservableObject {
     private let prewarmHandler: (@MainActor (URL) -> Void)?
     private let externalResumeLookup: (@MainActor (URL, ReaderPost.Media?) -> Double?)?
     private let onProgressSaved: (@MainActor (URL, ReaderPost.Media?, Double, Double, Bool) -> Void)?
-    private let audioSession = ReaderAudioSessionController()
+    private let audioSessionOwner = UUID()
     private var activeItemCancel: (@MainActor () -> Void)?
     private var observations = Set<AnyCancellable>()
     private var sessionObservers = Set<AnyCancellable>()
@@ -171,6 +139,10 @@ final class ReaderPlayback: ObservableObject {
         observeAudioSystemEvents()
     }
 
+    deinit {
+        NXSharedAudioSession.shared.release(owner: audioSessionOwner)
+    }
+
     func prewarm(_ item: ReaderPost.Media) {
         guard let url = item.preferredPlaybackURL(preferMP4: qualityPreference.prefersMP4) else { return }
         prewarmHandler?(url)
@@ -192,25 +164,19 @@ final class ReaderPlayback: ObservableObject {
         NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] note in
-                guard let self else { return }
-                guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                      let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
-                switch type {
+                guard let self, let event = NXAudioSessionEvent.interruption(from: note) else { return }
+                switch event {
                 case .began:
                     self.wasPlayingBeforeInterruption = self.playing
                     if self.playing {
                         self.player?.pause()
                         self.checkpoint()
                     }
-                case .ended:
-                    let optsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-                    let opts = AVAudioSession.InterruptionOptions(rawValue: optsRaw)
-                    if opts.contains(.shouldResume), self.wasPlayingBeforeInterruption, self.active {
+                case .ended(let shouldResume):
+                    if shouldResume, self.wasPlayingBeforeInterruption, self.active {
                         self.player?.play()
                     }
                     self.wasPlayingBeforeInterruption = false
-                @unknown default:
-                    break
                 }
             }
             .store(in: &sessionObservers)
@@ -218,10 +184,7 @@ final class ReaderPlayback: ObservableObject {
         NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] note in
-                guard let self else { return }
-                guard let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
-                      let reason = AVAudioSession.RouteChangeReason(rawValue: raw),
-                      reason == .oldDeviceUnavailable else { return }
+                guard let self, NXAudioSessionEvent.isOldDeviceUnavailableRouteChange(note) else { return }
                 if self.playing && !self.muted {
                     self.player?.pause()
                     self.checkpoint()
@@ -232,13 +195,13 @@ final class ReaderPlayback: ObservableObject {
 
     private func syncAudioSession() {
         guard player != nil else {
-            audioSession.update(to: .inactive)
+            NXSharedAudioSession.shared.release(owner: audioSessionOwner)
             return
         }
         if muted || media?.isAnimatedGIF == true {
-            audioSession.update(to: .mutedMix)
+            NXSharedAudioSession.shared.setMode(.mutedMix, owner: audioSessionOwner)
         } else {
-            audioSession.update(to: .audiblePlayback)
+            NXSharedAudioSession.shared.setMode(.audiblePlayback, owner: audioSessionOwner)
         }
     }
 
@@ -638,14 +601,14 @@ final class ReaderPlayback: ObservableObject {
         pendingTime = nil
         attemptedVariants.removeAll()
         isPictureInPictureActive = false
-        audioSession.update(to: .inactive)
+        NXSharedAudioSession.shared.release(owner: audioSessionOwner)
     }
 
     private func fail() {
         captureState()
         releasePlayer()
         phase = .failed
-        audioSession.update(to: .inactive)
+        NXSharedAudioSession.shared.release(owner: audioSessionOwner)
     }
 
     private func updateLiveResolution(from item: AVPlayerItem) {
@@ -877,8 +840,7 @@ struct ReaderInlineMovie: View {
     }
 
     private func clock(_ seconds: Double) -> String {
-        let clamped = seconds.isFinite ? Int(max(0, seconds)) : 0
-        return String(format: "%d:%02d", clamped / 60, clamped % 60)
+        NXMediaFormatting.clock(seconds)
     }
 
     var body: some View {
@@ -891,13 +853,13 @@ struct ReaderInlineMovie: View {
                 VStack(spacing: 0) {
                     HStack(spacing: 0) {
                         Spacer()
-                        control("arrow.up.left.and.arrow.down.right", "全屏播放", action: expand)
+                        control("arrow.up.left.and.arrow.down.right", nxL("全屏播放"), action: expand)
                     }
                     Spacer(minLength: 0)
                     if let player = playback.player, playback.phase != .loading {
                         HStack(spacing: 0) {
                             control(playback.playing ? "pause.fill" : "play.fill",
-                                    playback.playing ? "暂停" : "播放", action: playback.togglePlay)
+                                    playback.playing ? nxL("暂停") : nxL("播放"), action: playback.togglePlay)
                             if playback.playing {
                                 TimelineView(.periodic(from: .now, by: 1)) { _ in
                                     Text(clock(player.currentTime().seconds))
@@ -914,7 +876,7 @@ struct ReaderInlineMovie: View {
                             Spacer()
                             #if !(targetEnvironment(simulator) && NX_READER_SILENT)
                             control(playback.muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                                    playback.muted ? "取消静音" : "静音", action: playback.toggleMute)
+                                    playback.muted ? nxL("取消静音") : nxL("静音"), action: playback.toggleMute)
                             #endif
                         }
                     }
@@ -974,8 +936,7 @@ struct ReaderMovie: View {
     }
 
     private func clock(_ seconds: Double) -> String {
-        let clamped = seconds.isFinite ? Int(max(0, seconds)) : 0
-        return String(format: "%d:%02d", clamped / 60, clamped % 60)
+        NXMediaFormatting.clock(seconds)
     }
 
     var body: some View {
@@ -1019,19 +980,19 @@ struct ReaderMovie: View {
                         let nextDim = min(0.75, max(0.0, brightnessDim - delta))
                         brightnessDim = nextDim
                         let percent = Int(((1.0 - nextDim / 0.75) * 100).rounded())
-                        showHUD("画面亮度 \(percent)%", persistent: !finished)
+                        showHUD(nxLF("画面亮度 %lld%%", percent), persistent: !finished)
                     },
                     onPinchFill: { fill in
                         let target: AVLayerVideoGravity = fill ? .resizeAspectFill : .resizeAspect
                         if playback.videoGravity != target {
                             playback.videoGravity = target
-                            showHUD(fill ? "铺满画面" : "原始比例")
+                            showHUD(fill ? nxL("铺满画面") : nxL("原始比例"))
                         }
                     },
                     onLongPressBoost: { active in
                         playback.setBoosted(active)
                         if active && playback.isBoosted {
-                            showHUD("2× 倍速播放中", persistent: true)
+                            showHUD(nxL("2× 倍速播放中"), persistent: true)
                         } else {
                             hudText = nil
                         }
@@ -1383,7 +1344,7 @@ private struct ReaderMovieStatus: View {
         switch playback.phase {
         case .loading, .waiting:
             VStack(spacing: 5) {
-                ProgressView(playback.phase == .loading ? "正在加载视频" : "正在缓冲").tint(.white)
+                ProgressView(playback.phase == .loading ? nxL("正在加载视频") : nxL("正在缓冲")).tint(.white)
                 if allowsQualitySwitch && playback.slow && (playback.media?.variants.count ?? 0) > 1 {
                     Text("加载较慢，可切换画质").font(.caption)
                 }

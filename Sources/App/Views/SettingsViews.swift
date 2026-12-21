@@ -11,7 +11,7 @@ struct AppearanceSettingsView: View {
             Section("外观模式 · 所有账号共用") {
                 Picker("色彩模式", selection: $settings.enhancements.colorSchemePreference) {
                     ForEach(AppColorSchemePreference.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
+                        Text(nxL(mode.rawValue)).tag(mode)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -35,7 +35,7 @@ struct AppearanceSettingsView: View {
                             }
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(accent.rawValue)
+                        .accessibilityLabel(nxL(accent.rawValue))
                         .accessibilityAddTraits(settings.enhancements.themeAccent == accent ? .isSelected : [])
                     }
                 }
@@ -100,10 +100,10 @@ struct AppearanceSettingsView: View {
 
             NXReadingAppearanceSection(settings: settings)
             Section {
-                NavigationLink(NXSetting.files.rawValue) { NXAppearanceTransferView(settings: settings) }
+                NavigationLink(nxL(NXSetting.files.rawValue)) { NXAppearanceTransferView(settings: settings) }
             }
         }
-        .navigationTitle(NXSetting.appearance.rawValue)
+        .navigationTitle(nxL(NXSetting.appearance.rawValue))
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -130,7 +130,7 @@ struct TabBarCustomizationView: View {
                 Section {
                     Picker("导航控制风格", selection: $settings.enhancements.navigationStyle) {
                         ForEach(NavigationChromeStyle.allCases) { style in
-                            Text(style.rawValue).tag(style)
+                            Text(nxL(style.rawValue)).tag(style)
                         }
                     }
                     Toggle("滚动时自动收起底栏 / 淡隐按钮", isOn: $settings.enhancements.autoHideBottomBar)
@@ -346,14 +346,14 @@ struct MediaPlaybackSettingsView: View {
             Section {
                 Picker("默认超分模式", selection: $settings.enhancements.videoSuperResolution) {
                     ForEach(VideoSuperResolutionMode.allCases) { sr in
-                        Text(sr.rawValue).tag(sr)
+                        Text(nxL(sr.rawValue)).tag(sr)
                     }
                 }
                 .id(NXSetting.superResolution)
                 if settings.enhancements.videoSuperResolution != .off {
                     Picker("超分锐化强度", selection: $settings.enhancements.videoSuperResolutionStrength) {
                         ForEach(VideoSuperResolutionStrength.allCases) { strength in
-                            Text(strength.rawValue).tag(strength)
+                            Text(nxL(strength.rawValue)).tag(strength)
                         }
                     }
                     Toggle("≥1080p 原画自动旁路省电", isOn: $settings.enhancements.videoSuperResolutionAutoBypassHD)
@@ -364,7 +364,7 @@ struct MediaPlaybackSettingsView: View {
                 Text("仅增强本机显示，保存文件不受影响。设备过热时会暂时停用，冷却后恢复。")
             }
         }
-        .navigationTitle(NXSetting.playback.rawValue)
+        .navigationTitle(nxL(NXSetting.playback.rawValue))
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -407,7 +407,7 @@ struct ExternalShieldSettingsView: View {
                 Text("开启后，仅在启动 NX 时提示一次“剪贴板有网页链接”。点“粘贴”才会读取链接。关闭后不再检测。")
             }
         }
-        .navigationTitle(NXSetting.links.rawValue)
+        .navigationTitle(nxL(NXSetting.links.rawValue))
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -471,7 +471,7 @@ struct ContentFilterSettingsView: View {
 
                 Picker("命中动作", selection: $mode) {
                     ForEach(BlockMode.allCases) { m in
-                        Text(m.rawValue).tag(m)
+                        Text(nxL(m.rawValue)).tag(m)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -504,7 +504,7 @@ struct ContentFilterSettingsView: View {
                                 HStack(spacing: 6) {
                                     Text(rule.isRegex ? "正则" : "关键词")
                                     Text("·")
-                                    Text(rule.mode.rawValue)
+                                    Text(nxL(rule.mode.rawValue))
                                 }
                                 .font(.caption)
                                 .foregroundStyle(Color.secondary)
@@ -520,7 +520,7 @@ struct ContentFilterSettingsView: View {
                 }
             }
         }
-        .navigationTitle(NXSetting.filters.rawValue)
+        .navigationTitle(nxL(NXSetting.filters.rawValue))
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -665,7 +665,7 @@ struct AITranslationSettingsView: View {
                 }
             }
         }
-        .navigationTitle(NXSetting.translation.rawValue)
+        .navigationTitle(nxL(NXSetting.translation.rawValue))
         .navigationBarTitleDisplayMode(.inline)
         .nxOnChange(of: endpoint) { _, _ in
             keyDraft = ""
@@ -870,7 +870,7 @@ struct ProxySettingsView: View {
                 }
             }
         }
-        .navigationTitle(NXSetting.proxy.rawValue)
+        .navigationTitle(nxL(NXSetting.proxy.rawValue))
         .navigationBarTitleDisplayMode(.inline)
         .nxOnChange(of: draft.type) { _, _ in resetPasswordDraft() }
         .nxOnChange(of: draft.host) { _, _ in resetPasswordDraft() }
@@ -1005,7 +1005,7 @@ struct AccountsSettingsView: View {
                 }
             }
         }
-        .navigationTitle(NXSetting.accounts.rawValue)
+        .navigationTitle(nxL(NXSetting.accounts.rawValue))
         .nxOnChange(of: settings.activeAccountID) { _, _ in pendingSwitch = nil }
         .alert(item: $pendingSwitch) { pending in
             Alert(title: Text("切换账号？"), message: Text("当前网页有未完成的输入，切换账号后可能丢失。"),

@@ -4,7 +4,9 @@ import WebKit
 
 enum ProxyManager {
     static var isSupported: Bool {
-        if #available(iOS 17.0, *) { return true }
+        if #available(iOS 17.0, *) {
+            return NXPlatformCapabilityPolicy.supportsBuiltInProxy()
+        }
         return false
     }
 

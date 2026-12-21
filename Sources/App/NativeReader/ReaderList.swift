@@ -622,9 +622,9 @@ struct ReaderList: UIViewControllerRepresentable {
 
         private func updateFooter(_ state: ReaderTimeline, live: Bool) {
             let label: String
-            if state.pending != nil { label = "正在加载…" }
-            else if let failure = state.failure { label = failure.message + " · 重试" }
-            else { label = state.next == nil ? (live ? "已经读完" : "已读完本组样本") : "加载更多" }
+            if state.pending != nil { label = nxL("正在加载…") }
+            else if let failure = state.failure { label = failure.message + nxL(" · 重试") }
+            else { label = state.next == nil ? (live ? nxL("已经读完") : nxL("已读完本组样本")) : nxL("加载更多") }
             footer.setTitle(label, for: .normal)
             footer.isEnabled = state.pending == nil && (state.next != nil || state.failure != nil)
         }

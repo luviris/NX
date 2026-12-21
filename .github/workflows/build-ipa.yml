@@ -44,11 +44,13 @@ jobs:
           done
           node Tests/nx_web.test.cjs
 
-      - name: Run build option, privacy audit, and core regression tests
+      - name: Run build option, privacy audit, and offline regression tests
         run: |
           python3 -B .github/scripts/public_privacy_audit.py --strict-public
           python3 -B -m unittest discover -s Tests -p 'test_*.py'
           bash Tests/run_core.sh
+          bash Tests/run_engine_tests.sh
+          bash Tests/run_production_tests.sh
 
       - name: Install XcodeGen
         env:

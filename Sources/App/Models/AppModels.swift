@@ -1,55 +1,6 @@
 import Foundation
 import SwiftUI
 
-enum AppThemeAccent: String, CaseIterable, Codable, Identifiable {
-    case blue = "经典蓝"
-    case emerald = "翡翠绿"
-    case amber = "琥珀橙"
-    case rose = "绯红"
-    case indigo = "靛紫"
-    case monochrome = "极简黑白"
-
-    var id: String { rawValue }
-
-    var color: Color {
-        switch self {
-        case .blue: return Color(red: 0.11, green: 0.61, blue: 0.94)
-        case .emerald: return Color(red: 0.06, green: 0.72, blue: 0.51)
-        case .amber: return Color(red: 0.96, green: 0.62, blue: 0.04)
-        case .rose: return Color(red: 0.96, green: 0.25, blue: 0.37)
-        case .indigo: return Color(red: 0.49, green: 0.36, blue: 0.96)
-        case .monochrome: return Color.primary
-        }
-    }
-
-    var hexString: String {
-        switch self {
-        case .blue: return "#1d9bf0"
-        case .emerald: return "#10b981"
-        case .amber: return "#f59e0b"
-        case .rose: return "#f43f5e"
-        case .indigo: return "#7c5cf6"
-        case .monochrome: return "#71767b"
-        }
-    }
-}
-
-enum AppColorSchemePreference: String, CaseIterable, Codable, Identifiable {
-    case system = "跟随系统"
-    case light = "浅色"
-    case dark = "深色"
-
-    var id: String { rawValue }
-
-    var colorScheme: ColorScheme? {
-        switch self {
-        case .system: return nil
-        case .light: return .light
-        case .dark: return .dark
-        }
-    }
-}
-
 enum NavigationChromeStyle: String, CaseIterable, Codable, Identifiable {
     case nativeTabBar = "原生底栏"
     case floatingCapsule = "悬浮胶囊（全屏）"
@@ -91,10 +42,10 @@ enum VideoQualityPreference: String, CaseIterable, Codable, Identifiable {
     // Display strings are independent of the persisted enum raw values.
     var shortLabel: String {
         switch self {
-        case .high: return "极致原画"
-        case .autoFast: return "自动均衡"
-        case .dataSaver: return "省流"
-        case .mp4Direct: return "MP4 优先"
+        case .high: return nxL("极致原画")
+        case .autoFast: return nxL("自动均衡")
+        case .dataSaver: return nxL("省流")
+        case .mp4Direct: return nxL("MP4 优先")
         }
     }
 
@@ -118,9 +69,9 @@ enum VideoSuperResolutionMode: String, CaseIterable, Codable, Identifiable {
 
     var shortLabel: String {
         switch self {
-        case .off: return "超分"
-        case .realistic: return "SR 写实"
-        case .anime: return "SR 动漫"
+        case .off: return nxL("超分")
+        case .realistic: return nxL("SR 写实")
+        case .anime: return nxL("SR 动漫")
         }
     }
 
@@ -199,17 +150,17 @@ enum XTabRoute: String, CaseIterable, Codable, Identifiable {
 
     var title: String {
         switch self {
-        case .home: return "首页"
-        case .explore: return "发现"
-        case .notifications: return "通知"
-        case .messages: return "私信"
-        case .bookmarks: return "书签"
-        case .lists: return "列表"
-        case .profile: return "我的"
-        case .compose: return "发帖"
-        case .history: return "历史"
-        case .library: return "媒体中心"
-        case .settings: return "设置"
+        case .home: return nxL("首页")
+        case .explore: return nxL("发现")
+        case .notifications: return nxL("通知")
+        case .messages: return nxL("私信")
+        case .bookmarks: return nxL("书签")
+        case .lists: return nxL("列表")
+        case .profile: return nxL("我的")
+        case .compose: return nxL("发帖")
+        case .history: return nxL("历史")
+        case .library: return nxL("媒体中心")
+        case .settings: return nxL("设置")
         }
     }
 
@@ -299,16 +250,16 @@ enum AIProvider: String, CaseIterable, Codable, Hashable, Identifiable, Sendable
 
     var displayName: String {
         switch self {
-        case .bingTranslate: return "微软必应翻译"
-        case .googleTranslate: return "谷歌翻译"
+        case .bingTranslate: return nxL("微软必应翻译")
+        case .googleTranslate: return nxL("谷歌翻译")
         case .googleCloudTranslation: return "Google Cloud Translation"
         case .openai: return "OpenAI"
         case .claude: return "Claude (Anthropic)"
         case .gemini: return "Gemini"
         case .deepseek: return "DeepSeek"
-        case .qwen: return "通义千问 (Qwen)"
-        case .siliconflow: return "硅基流动 (SiliconFlow)"
-        case .custom: return "自定义 OpenAI 兼容接口"
+        case .qwen: return nxL("通义千问 (Qwen)")
+        case .siliconflow: return nxL("硅基流动 (SiliconFlow)")
+        case .custom: return nxL("自定义 OpenAI 兼容接口")
         }
     }
 
@@ -424,9 +375,9 @@ struct HomeFeedSnapshot: Identifiable, Codable, Equatable {
 
     var laneTitle: String {
         switch lane {
-        case "following": return "正在关注"
-        case "forYou": return "为你推荐"
-        default: return "分栏未知"
+        case "following": return nxL("正在关注")
+        case "forYou": return nxL("为你推荐")
+        default: return nxL("分栏未知")
         }
     }
 }
@@ -1033,8 +984,8 @@ enum TransferDestination: String, CaseIterable, Codable, Identifiable {
 
     var actionTitle: String {
         switch self {
-        case .photoLibrary: return "下载到系统相册"
-        case .googleDrive: return "上传到 Google Drive"
+        case .photoLibrary: return nxL("下载到系统相册")
+        case .googleDrive: return nxL("上传到 Google Drive")
         }
     }
 
@@ -1056,9 +1007,9 @@ enum VideoSaveQuality: Codable, Hashable {
     var label: String {
         switch self {
         case .fixed(let edge): return "\(edge)p"
-        case .hls: return "HLS 自动"
-        case .original: return "原始文件"
-        case .automatic: return "自动选择"
+        case .hls: return nxL("HLS 自动")
+        case .original: return nxL("原始文件")
+        case .automatic: return nxL("自动选择")
         }
     }
 }
@@ -1119,17 +1070,17 @@ struct TransferRecord: Identifiable, Codable, Equatable {
     var updatedAt: Date = Date()
 
     var transferSummary: String {
-        "\(destination.actionTitle) · \(selectedQuality?.label ?? "画质未记录")"
+        "\(destination.actionTitle) · \(selectedQuality?.label ?? nxL("画质未记录"))"
     }
 
     var progressLabel: String {
-        if waiting != nil { return "排队中" }
-        if status == .saving { return "写入中" }
-        if stageLabel == "核对云盘文件" { return "核对中" }
-        if bytesTransferred > 0 && totalBytes <= 0 { return "总量未知" }
+        if waiting != nil { return nxL("排队中") }
+        if status == .saving { return nxL("写入中") }
+        if stageLabel == "核对云盘文件" { return nxL("核对中") }
+        if bytesTransferred > 0 && totalBytes <= 0 { return nxL("总量未知") }
         if progress > 0 && progress < 0.995 { return "\(Int(progress * 100))%" }
-        if progress >= 0.995 { return "确认中" }
-        return "等待数据"
+        if progress >= 0.995 { return nxL("确认中") }
+        return nxL("等待数据")
     }
 
     var formattedBytesProgress: String? {

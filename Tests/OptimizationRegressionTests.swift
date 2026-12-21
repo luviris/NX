@@ -19,6 +19,7 @@ enum OptimizationRegressionTests {
         try clipboardPreferences()
         videoChromeAutoHidePolicy()
         externalVideoStreamPolicyAndRanking()
+        sharedMediaCoreAndPlatformCapabilityPolicy()
         try await crashHardeningRegressions()
         settingsIndex()
         playerGestures()
@@ -1031,5 +1032,55 @@ enum OptimizationRegressionTests {
             storage.load(owner) { items, _ in continuation.resume(returning: items) }
         }
         precondition(reloaded.isEmpty, "Cleared browsing history must not be resurrected by queued saves")
+    }
+
+    private static func sharedMediaCoreAndPlatformCapabilityPolicy() {
+        // 1. Shared owner-keyed AVAudioSession arbiter eliminates teardown/startup races between players.
+        var arbiter = NXAudioSessionArbiter()
+        let readerOwner = UUID()
+        let externalOwner = UUID()
+        precondition(arbiter.effectiveMode == .inactive)
+        precondition(arbiter.setMode(.mutedMix, owner: readerOwner) == .mutedMix)
+        precondition(arbiter.setMode(.mutedMix, owner: readerOwner) == nil, "Idempotent mode must be a no-op")
+        // External fullscreen player starts audible playback while timeline inline player is muted.
+        precondition(arbiter.setMode(.audiblePlayback, owner: externalOwner) == .audiblePlayback)
+        // Reader upgrades to audible before external player finishes tearing down.
+        precondition(arbiter.setMode(.audiblePlayback, owner: readerOwner) == nil)
+        precondition(arbiter.release(owner: externalOwner) == nil, "Releasing outgoing player must not deactivate audio while reader is active")
+        // Reader drops back to muted mix, then releases completely.
+        precondition(arbiter.setMode(.mutedMix, owner: readerOwner) == .mutedMix)
+        precondition(arbiter.release(owner: readerOwner) == .inactive)
+        precondition(arbiter.release(owner: readerOwner) == nil)
+
+        // 2. Shared media clock formatting and speed presets.
+        precondition(NXMediaFormatting.standardSpeeds == [0.75, 1.0, 1.25, 1.5, 2.0])
+        precondition(NXMediaFormatting.clock(.nan) == "0:00")
+        precondition(NXMediaFormatting.clock(-5) == "0:00")
+        precondition(NXMediaFormatting.clock(65.9) == "1:05")
+        precondition(NXMediaFormatting.clock(3661) == "61:01")
+
+        // 3. iOS 16.0+ capability fallbacks vs iOS 17+ features.
+        let a = UUID()
+        let b = UUID()
+        precondition(!NXPlatformCapabilityPolicy.supportsMultiAccountContainers(majorOSVersion: 16))
+        precondition(!NXPlatformCapabilityPolicy.supportsBuiltInProxy(majorOSVersion: 16))
+        precondition(!NXPlatformCapabilityPolicy.effectiveProxyEnabled(requested: true, majorOSVersion: 16))
+        precondition(!NXPlatformCapabilityPolicy.canSwitchAccount(from: a, to: b, availableIDs: [a, b], majorOSVersion: 16))
+        precondition(NXPlatformCapabilityPolicy.visibleAccountIDs(all: [a, b], active: a, majorOSVersion: 16) == [a])
+
+        precondition(NXPlatformCapabilityPolicy.supportsMultiAccountContainers(majorOSVersion: 17))
+        precondition(NXPlatformCapabilityPolicy.supportsBuiltInProxy(majorOSVersion: 17))
+        precondition(NXPlatformCapabilityPolicy.effectiveProxyEnabled(requested: true, majorOSVersion: 17))
+        precondition(!NXPlatformCapabilityPolicy.effectiveProxyEnabled(requested: false, majorOSVersion: 17))
+        precondition(NXPlatformCapabilityPolicy.canSwitchAccount(from: a, to: b, availableIDs: [a, b], majorOSVersion: 17))
+        precondition(!NXPlatformCapabilityPolicy.canSwitchAccount(from: a, to: a, availableIDs: [a, b], majorOSVersion: 17))
+        precondition(NXPlatformCapabilityPolicy.visibleAccountIDs(all: [a, b], active: a, majorOSVersion: 17) == [a, b])
+
+        // 4. Settings search supports both Chinese and English queries.
+        precondition(NXSetting.search("proxy").contains(.proxy))
+        precondition(NXSetting.search("cache").contains(.cache))
+        precondition(NXSetting.search("super resolution").contains(.superResolution))
+        precondition(NXSetting.search("translation").contains(.translation))
+        precondition(NXSetting.search("theme").contains(.appearance))
     }
 }

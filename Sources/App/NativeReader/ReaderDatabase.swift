@@ -7,6 +7,10 @@ func nxL(_ key: String) -> String {
     Bundle.main.localizedString(forKey: key, value: key, table: nil)
 }
 
+func nxLF(_ key: String, _ args: CVarArg...) -> String {
+    String(format: nxL(key), locale: Locale.current, arguments: args)
+}
+
 enum ReaderLane: String, Codable, CaseIterable, Sendable {
     case recommended, following, media, saved, imported
 

@@ -73,7 +73,7 @@ struct TransferHistoryView: View {
                             selectedFilter = filter
                         } label: {
                             HStack(spacing: 4) {
-                                Text(filter.rawValue)
+                                Text(nxL(filter.rawValue))
                                 if activeCount > 0 {
                                     Text("\(activeCount)")
                                         .font(.caption2.bold().monospacedDigit())
@@ -89,7 +89,7 @@ struct TransferHistoryView: View {
                             .background(selected ? accentColor : Color(.secondarySystemFill), in: Capsule())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(activeCount > 0 ? "\(filter.rawValue)，\(activeCount) 项进行中" : filter.rawValue)
+                        .accessibilityLabel(activeCount > 0 ? nxLF("%@，%lld 项进行中", nxL(filter.rawValue), activeCount) : nxL(filter.rawValue))
                         .accessibilityAddTraits(selected ? [.isSelected] : [])
                         .accessibilityHint("筛选传输记录分类")
                     }
@@ -265,13 +265,13 @@ private struct TransferRecordRow: View {
 
                 Spacer(minLength: 4)
 
-                Text(record.waiting == nil ? record.status.rawValue : "排队中")
+                Text(record.waiting == nil ? nxL(record.status.rawValue) : nxL("排队中"))
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(statusTint)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(statusTint.opacity(0.13), in: Capsule())
-                    .accessibilityLabel("状态：\(record.waiting == nil ? record.status.rawValue : "排队中")")
+                    .accessibilityLabel(nxLF("状态：%@", record.waiting == nil ? nxL(record.status.rawValue) : nxL("排队中")))
             }
 
             if !record.status.isActive && (record.status == .failed || record.status == .cancelled) && requiresFreshCookies {

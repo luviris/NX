@@ -27,7 +27,7 @@ struct SettingsView: View {
                             .listRowBackground(Color.clear)
                     } else {
                         ForEach(results) { item in
-                            link(item, detail: item.parent?.rawValue ?? "设置")
+                            link(item, detail: item.parent.map { nxL($0.rawValue) } ?? nxL("设置"))
                         }
                     }
                 } else {
@@ -47,7 +47,7 @@ struct SettingsView: View {
                         }
                     }
                     ForEach(NXSetting.groups) { group in
-                        Section(group.id) {
+                        Section(nxL(group.id)) {
                             ForEach(group.items) { item in
                                 link(item, detail: summary(item))
                             }
@@ -190,34 +190,34 @@ struct SettingsView: View {
     private func summary(_ item: NXSetting) -> String {
         let options = settings.enhancements
         switch item {
-        case .reading: return settings.reader.feed == .all ? "全部推文" : settings.reader.feed.label
-        case .playback: return options.useNativeVideoPlayer ? options.videoQuality.shortLabel : "网页播放"
-        case .translation: return settings.translationReady ? settings.translation.provider.displayName : "待配置"
+        case .reading: return settings.reader.feed == .all ? nxL("全部推文") : nxL(settings.reader.feed.label)
+        case .playback: return options.useNativeVideoPlayer ? options.videoQuality.shortLabel : nxL("网页播放")
+        case .translation: return settings.translationReady ? settings.translation.provider.displayName : nxL("待配置")
         case .filters:
             let count = settings.blockRules.filter(\.isEnabled).count
-            if count > 0 { return "\(count) 条规则" }
-            if options.hidePromotedTweets { return "屏蔽推广" }
-            return options.hideUpsellBanners || options.hideGrokButtons || options.hideViewCounts ? "已开启" : "关闭"
-        case .drive: return settings.isGoogleDriveConnected ? "已绑定" : "未绑定"
+            if count > 0 { return nxLF("%lld 条规则", count) }
+            if options.hidePromotedTweets { return nxL("屏蔽推广") }
+            return options.hideUpsellBanners || options.hideGrokButtons || options.hideViewCounts ? nxL("已开启") : nxL("关闭")
+        case .drive: return settings.isGoogleDriveConnected ? nxL("已绑定") : nxL("未绑定")
         case .records:
             switch (options.recordBrowsingHistory, options.recordHomeSnapshots) {
-            case (true, true): return "记录中"
-            case (true, false): return "仅历史"
-            case (false, true): return "仅快照"
-            case (false, false): return "已暂停"
+            case (true, true): return nxL("记录中")
+            case (true, false): return nxL("仅历史")
+            case (false, true): return nxL("仅快照")
+            case (false, false): return nxL("已暂停")
             }
-        case .appearance: return options.colorSchemePreference.rawValue
+        case .appearance: return nxL(options.colorSchemePreference.rawValue)
         case .navigation:
-            if readerMode { return "\(settings.enhancements.customTabBarItems.count) 项" }
+            if readerMode { return nxLF("%lld 项", settings.enhancements.customTabBarItems.count) }
             switch options.navigationStyle {
-            case .nativeTabBar: return "原生底栏"
-            case .floatingCapsule: return "悬浮胶囊"
-            case .bottomBar: return "精简栏"
+            case .nativeTabBar: return nxL("原生底栏")
+            case .floatingCapsule: return nxL("悬浮胶囊")
+            case .bottomBar: return nxL("精简栏")
             }
-        case .links: return options.openExternalLinksInShieldBrowser ? "防跳浏览器" : "系统浏览器"
+        case .links: return options.openExternalLinksInShieldBrowser ? nxL("防跳浏览器") : nxL("系统浏览器")
         case .proxy:
-            guard ProxyManager.isSupported else { return String(localized: "仅 iOS 17+") }
-            return settings.proxy.isEnabled ? settings.proxy.type.rawValue : "直连"
+            guard ProxyManager.isSupported else { return nxL("仅 iOS 17+") }
+            return settings.proxy.isEnabled ? settings.proxy.type.rawValue : nxL("直连")
         case .maintenance: return "v" + NXBuildInfo.version
         default: return ""
         }
@@ -231,7 +231,7 @@ private struct TransferSettingsLabel: View {
 
     var body: some View {
         let count = manager.activeRecords(for: owner).count
-        NXSettingLabel(item: .transfers, detail: count > 0 ? "\(count) 项进行中" : "\(manager.visibleRecords(for: owner).count) 条记录")
+        NXSettingLabel(item: .transfers, detail: count > 0 ? nxLF("%lld 项进行中", count) : nxLF("%lld 条记录", manager.visibleRecords(for: owner).count))
     }
 }
 
@@ -267,12 +267,12 @@ private struct NXSettingLabel: View {
                 .accessibilityHidden(true)
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
-                    Text(item.rawValue).fixedSize()
+                    Text(nxL(item.rawValue)).fixedSize()
                     Spacer(minLength: 0)
                     Text(detail).font(.subheadline).foregroundStyle(.secondary).fixedSize()
                 }
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(item.rawValue)
+                    Text(nxL(item.rawValue))
                     Text(detail).font(.subheadline).foregroundStyle(.secondary)
                 }
             }
@@ -280,7 +280,7 @@ private struct NXSettingLabel: View {
         .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(item.rawValue)
+        .accessibilityLabel(nxL(item.rawValue))
         .accessibilityValue(detail)
     }
 }
@@ -295,10 +295,10 @@ private struct RecordingSettings: View {
         Form {
             Section("当前账号 · \(settings.activeAccount.name)") {
                 NavigationLink(value: NXSetting.history) {
-                    LabeledContent("浏览历史", value: settings.loadingRecords ? "正在读取" : "\(settings.history.count) 条")
+                    LabeledContent("浏览历史", value: settings.loadingRecords ? nxL("正在读取") : nxLF("%lld 条", settings.history.count))
                 }
                 Button(action: openSnapshots) {
-                    LabeledContent("首页快照", value: settings.loadingRecords ? "正在读取" : "\(settings.homeSnapshots.count) 批")
+                    LabeledContent("首页快照", value: settings.loadingRecords ? nxL("正在读取") : nxLF("%lld 批", settings.homeSnapshots.count))
                 }
             }
             Section {
@@ -316,7 +316,7 @@ private struct RecordingSettings: View {
                 }
             }
         }
-        .navigationTitle(NXSetting.records.rawValue)
+        .navigationTitle(nxL(NXSetting.records.rawValue))
         .navigationBarTitleDisplayMode(.inline)
         .confirmationDialog("删除升级前未归属的浏览记录？", isPresented: $deletingLegacy, titleVisibility: .visible) {
             Button("删除旧历史和旧快照", role: .destructive) { settings.clearUnassignedBrowsingRecords() }
@@ -366,7 +366,7 @@ private struct MaintenanceSettings: View {
                     Task {
                         await ImageMemoryCache.shared.clearDiskCacheAsync()
                         await refreshStats()
-                        statusNote = "已清理图片与缩略图缓存"
+                        statusNote = nxL("已清理图片与缩略图缓存")
                     }
                 }
                 .disabled(imageStats.files == 0 && imageStats.bytes == 0)
@@ -375,7 +375,7 @@ private struct MaintenanceSettings: View {
                     Task {
                         await ReaderDatabase.clearAllTimelineCachesAsync()
                         await refreshStats()
-                        statusNote = "已清理离线首屏缓存并压缩数据库（阅读位置已保留）"
+                        statusNote = nxL("已清理离线首屏缓存并压缩数据库（阅读位置已保留）")
                     }
                 }
                 .disabled(databaseBytes == 0)
@@ -384,14 +384,14 @@ private struct MaintenanceSettings: View {
                     Task {
                         let removed = BackgroundTransferManager.shared.cleanupOrphanedStagedFiles(includeRecentUnreferenced: true)
                         await refreshStats()
-                        statusNote = removed > 0 ? "已清理 \(removed) 个未关联传输暂存文件" : "当前没有可清理的孤立暂存文件"
+                        statusNote = removed > 0 ? nxLF("已清理 %lld 个未关联传输暂存文件", removed) : nxL("当前没有可清理的孤立暂存文件")
                     }
                 }
                 .disabled(stagedTransferBytes == 0)
 
                 Button("清理翻译内存缓存") {
                     AITranslationService.clearCachedTranslations()
-                    statusNote = "已清理本次翻译缓存"
+                    statusNote = nxL("已清理本次翻译缓存")
                 }
 
                 Button { confirmClearAll = true } label: {
@@ -426,15 +426,15 @@ private struct MaintenanceSettings: View {
                                 trace.record(.cache, success ? .success : .failure)
                                 clearing = false
                                 succeeded = success
-                                statusNote = success ? "全部缓存已清理，登录状态与历史已保留" : nil
+                                statusNote = success ? nxL("全部缓存已清理，登录状态与历史已保留") : nil
                             }
                         }
                     }
                     Button("取消", role: .cancel) {}
                 } message: {
                     Text(readerMode
-                         ? "将清理图片磁盘缓存、离线时间线缓存、孤立传输暂存、X 接口注册表缓存、翻译缓存与网页兜底缓存。登录状态、历史与稍后看会保留。"
-                         : "网页会重新加载，请先保存输入内容。登录状态、历史与快照会保留。")
+                         ? nxL("将清理图片磁盘缓存、离线时间线缓存、孤立传输暂存、X 接口注册表缓存、翻译缓存与网页兜底缓存。登录状态、历史与稍后看会保留。")
+                         : nxL("网页会重新加载，请先保存输入内容。登录状态、历史与快照会保留。"))
                 }
                 if let statusNote {
                     Text(statusNote).font(.caption).foregroundStyle(.secondary)
@@ -443,17 +443,17 @@ private struct MaintenanceSettings: View {
                 Text("存储空间治理")
             } footer: {
                 Text(readerMode
-                     ? "支持按项独立清理。登录会话、浏览历史、稍后看和已保存文件均不受影响。"
-                     : "清理网页缓存、Service Worker 和图片缓存，保留登录状态。")
+                     ? nxL("支持按项独立清理。登录会话、浏览历史、稍后看和已保存文件均不受影响。")
+                     : nxL("清理网页缓存、Service Worker 和图片缓存，保留登录状态。"))
             }
             Section("诊断") {
-                NavigationLink(NXSetting.diagnostics.rawValue) { NXDiagnosticsView(settings: settings) }
-                NavigationLink(NXSetting.performance.rawValue) { NXTimingView() }
+                NavigationLink(nxL(NXSetting.diagnostics.rawValue)) { NXDiagnosticsView(settings: settings) }
+                NavigationLink(nxL(NXSetting.performance.rawValue)) { NXTimingView() }
             }
             Section("关于 NX") {
                 LabeledContent("版本", value: "v\(NXBuildInfo.version) (\(NXBuildInfo.build))")
                 LabeledContent("开源协议", value: "MIT License")
-                LabeledContent("第三方追踪 SDK", value: "无")
+                LabeledContent("第三方追踪 SDK", value: nxL("无"))
                 if let repoURL = URL(string: "https://github.com/luviris/NX") {
                     Link(destination: repoURL) {
                         LabeledContent("开源仓库", value: "luviris/NX")
@@ -461,7 +461,7 @@ private struct MaintenanceSettings: View {
                 }
             }
         }
-        .navigationTitle(NXSetting.maintenance.rawValue)
+        .navigationTitle(nxL(NXSetting.maintenance.rawValue))
         .navigationBarTitleDisplayMode(.inline)
         .task { await refreshStats() }
     }

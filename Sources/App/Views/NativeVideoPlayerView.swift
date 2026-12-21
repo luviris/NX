@@ -65,8 +65,9 @@ struct NativeVideoPlayerView: View {
     @State private var savePrompt: SavePrompt?
     @State private var showGoogleDriveSettings: Bool = false
     @State private var showTransferHistory: Bool = false
+    @State private var audioSessionOwner = UUID()
 
-    private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
+    private let rates: [Float] = NXMediaFormatting.standardSpeeds
 
     private let candidateURLs: [URL]
     private let qualityOptions: [VideoQualityOption]
@@ -320,9 +321,9 @@ struct NativeVideoPlayerView: View {
                                 applySuperResolution(srMode)
                             } label: {
                                 if srMode == superResolutionMode {
-                                    Label(srMode.rawValue, systemImage: "checkmark")
+                                    Label(nxL(srMode.rawValue), systemImage: "checkmark")
                                 } else {
-                                    Text(srMode.rawValue)
+                                    Text(nxL(srMode.rawValue))
                                 }
                             }
                         }
@@ -334,21 +335,21 @@ struct NativeVideoPlayerView: View {
                                         applySuperResolutionStrength(st)
                                     } label: {
                                         if st == superResolutionStrength {
-                                            Label(st.rawValue, systemImage: "checkmark")
+                                            Label(nxL(st.rawValue), systemImage: "checkmark")
                                         } else {
-                                            Text(st.rawValue)
+                                            Text(nxL(st.rawValue))
                                         }
                                     }
                                 }
                             } label: {
-                                Label("锐化强度：\(superResolutionStrength.rawValue)", systemImage: "slider.horizontal.3")
+                                Label(nxLF("锐化强度：%@", nxL(superResolutionStrength.rawValue)), systemImage: "slider.horizontal.3")
                             }
 
                             Button {
                                 toggleAutoBypassHD()
                             } label: {
                                 Label(
-                                    autoBypassHD ? "≥1080p 原画自动旁路：开" : "≥1080p 原画自动旁路：关",
+                                    autoBypassHD ? nxL("≥1080p 原画自动旁路：开") : nxL("≥1080p 原画自动旁路：关"),
                                     systemImage: autoBypassHD ? "bolt.fill" : "bolt.slash"
                                 )
                             }
@@ -661,30 +662,23 @@ struct NativeVideoPlayerView: View {
             if initialSeek != nil { showBanner("从 " + clockText(request.startTime) + " 继续播放") }
         }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
-            guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
-            switch type {
+            guard let event = NXAudioSessionEvent.interruption(from: note) else { return }
+            switch event {
             case .began:
                 wasPlayingBeforeInterruption = player?.timeControlStatus == .playing
                 if wasPlayingBeforeInterruption {
                     player?.pause()
                     savePosition()
                 }
-            case .ended:
-                let optsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-                let opts = AVAudioSession.InterruptionOptions(rawValue: optsRaw)
-                if opts.contains(.shouldResume), wasPlayingBeforeInterruption {
+            case .ended(let shouldResume):
+                if shouldResume, wasPlayingBeforeInterruption {
                     player?.playImmediately(atRate: playbackRate)
                 }
                 wasPlayingBeforeInterruption = false
-            @unknown default:
-                break
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { note in
-            guard let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
-                  let reason = AVAudioSession.RouteChangeReason(rawValue: raw),
-                  reason == .oldDeviceUnavailable else { return }
+            guard NXAudioSessionEvent.isOldDeviceUnavailableRouteChange(note) else { return }
             if player?.timeControlStatus == .playing {
                 player?.pause()
                 savePosition()
@@ -841,8 +835,7 @@ struct NativeVideoPlayerView: View {
     }
 
     private func clockText(_ value: Double) -> String {
-        let t = Int(max(0, min(604800, value)))
-        return String(format: "%d:%02d", t / 60, t % 60)
+        NXMediaFormatting.clock(value)
     }
 
     private func seekToSeconds(_ value: Double) {
@@ -1048,8 +1041,8 @@ struct NativeVideoPlayerView: View {
         liveResolution = nil
         showTopControls = true
 
-        // Activate audio session asynchronously off the main thread so presentation never hitches
-        VideoPrewarmManager.shared.activateAudioSessionAsync()
+        // Claim audible playback on the shared app-wide audio session coordinator.
+        NXSharedAudioSession.shared.setMode(.audiblePlayback, owner: audioSessionOwner)
 
         let targetURL = activeURL
         if playbackTrace?.isCurrent != true { playbackTrace = NXDiagnostics.shared.start(.video) }
@@ -1203,7 +1196,7 @@ struct NativeVideoPlayerView: View {
         hlsRewriteLoader?.cancelAll()
         hlsRewriteLoader = nil
         if deactivateAudioSession {
-            VideoPrewarmManager.shared.deactivateAudioSessionAsync()
+            NXSharedAudioSession.shared.release(owner: audioSessionOwner)
         }
     }
 

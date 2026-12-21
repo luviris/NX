@@ -22,32 +22,40 @@ final class ShareViewController: UIViewController {
         return raw.isEmpty ? "nx" : raw
     }
 
+    private static var prefersChinese: Bool {
+        Bundle.preferredLocalizations(from: ["zh-Hans", "en"]).first?.hasPrefix("zh") == true
+    }
+
+    private func tr(_ zh: String, _ en: String) -> String {
+        Self.prefersChinese ? zh : en
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
 
-        statusLabel.text = "正在读取分享的网页链接…"
+        statusLabel.text = tr("正在读取分享的网页链接…", "Reading shared web link…")
         statusLabel.textAlignment = .center
         statusLabel.font = .preferredFont(forTextStyle: .headline)
         statusLabel.adjustsFontForContentSizeCategory = true
         statusLabel.numberOfLines = 0
 
         var openConfig = UIButton.Configuration.filled()
-        openConfig.title = "尝试打开 \(appDisplayName)"
+        openConfig.title = tr("尝试打开 \(appDisplayName)", "Open in \(appDisplayName)")
         openConfig.cornerStyle = .capsule
         openButton.configuration = openConfig
         openButton.isHidden = true
         openButton.addTarget(self, action: #selector(openInMainApp), for: .touchUpInside)
 
         var copyConfig = UIButton.Configuration.bordered()
-        copyConfig.title = "复制链接并关闭"
+        copyConfig.title = tr("复制链接并关闭", "Copy Link & Close")
         copyConfig.cornerStyle = .capsule
         copyButton.configuration = copyConfig
         copyButton.isHidden = true
         copyButton.addTarget(self, action: #selector(copyAndClose), for: .touchUpInside)
 
         let cancelButton = UIButton(type: .system)
-        cancelButton.setTitle("关闭", for: .normal)
+        cancelButton.setTitle(tr("关闭", "Close"), for: .normal)
         cancelButton.addTarget(self, action: #selector(close), for: .touchUpInside)
 
         let stack = UIStackView(arrangedSubviews: [statusLabel, openButton, copyButton, cancelButton])
@@ -80,7 +88,7 @@ final class ShareViewController: UIViewController {
     private func readLink(in candidates: ArraySlice<(NSItemProvider, String)>) {
         guard !isFinishing else { return }
         guard let (provider, type) = candidates.first else {
-            statusLabel.text = "分享内容没有可打开的网页链接。"
+            statusLabel.text = tr("分享内容没有可打开的网页链接。", "No openable web link found in shared content.")
             return
         }
         provider.loadItem(forTypeIdentifier: type, options: nil) { [weak self] item, _ in
@@ -91,7 +99,10 @@ final class ShareViewController: UIViewController {
                     return
                 }
                 self.extractedURL = url
-                self.statusLabel.text = "可尝试打开 \(self.appDisplayName)，也可以复制链接，切回 \(self.appDisplayName) 后再粘贴。"
+                self.statusLabel.text = self.tr(
+                    "可尝试打开 \(self.appDisplayName)，也可以复制链接，切回 \(self.appDisplayName) 后再粘贴。",
+                    "Open in \(self.appDisplayName), or copy the link and paste it after switching to \(self.appDisplayName)."
+                )
                 self.openButton.isHidden = false
                 self.copyButton.isHidden = false
             }
@@ -140,7 +151,10 @@ final class ShareViewController: UIViewController {
                 if opened {
                     self.close()
                 } else {
-                    self.statusLabel.text = "未能直接打开 \(self.appDisplayName)。可复制链接，切回 \(self.appDisplayName) 后再粘贴。"
+                    self.statusLabel.text = self.tr(
+                        "未能直接打开 \(self.appDisplayName)。可复制链接，切回 \(self.appDisplayName) 后再粘贴。",
+                        "Couldn't open \(self.appDisplayName) directly. Copy the link and paste it after switching to \(self.appDisplayName)."
+                    )
                     self.openButton.isHidden = true
                 }
             }

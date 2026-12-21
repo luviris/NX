@@ -79,33 +79,11 @@ final class VideoPrewarmManager {
         }
     }
 
-    private final class AudioSessionCoordinator: @unchecked Sendable {
-        private let queue = DispatchQueue(label: "org.nx.prewarm.audio", qos: .userInitiated)
-
-        func activateAsync() {
-            queue.async {
-                do {
-                    let session = AVAudioSession.sharedInstance()
-                    if session.category != .playback || session.mode != .moviePlayback {
-                        try session.setCategory(.playback, mode: .moviePlayback)
-                    }
-                    try session.setActive(true)
-                } catch {}
-            }
-        }
-
-        func deactivateAsync() {
-            queue.async {
-                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            }
-        }
-    }
-
     private var entries: [PrewarmedEntry] = []
     private let maxEntries = 2
     private let maxEntryAge: TimeInterval = 90
     private let loaderQueue = DispatchQueue(label: "org.nx.prewarm.loader")
-    private let audioCoordinator = AudioSessionCoordinator()
+    private let defaultAudioOwner = UUID()
     private var didWarmCDNConnection: Bool = false
     private let monitor = NWPathMonitor()
     private var network = VideoNetworkPolicy()
@@ -140,14 +118,14 @@ final class VideoPrewarmManager {
         monitor.start(queue: loaderQueue)
     }
 
-    /// Configures `.playback` audio session asynchronously off the main thread with thread-safe state.
-    func activateAudioSessionAsync() {
-        audioCoordinator.activateAsync()
+    /// Configures `.playback` audio session via the shared app-wide coordinator.
+    func activateAudioSessionAsync(owner: UUID? = nil) {
+        NXSharedAudioSession.shared.setMode(.audiblePlayback, owner: owner ?? defaultAudioOwner)
     }
 
-    /// Deactivates audio session on the same serial queue as activation to avoid teardown/startup races.
-    func deactivateAudioSessionAsync() {
-        audioCoordinator.deactivateAsync()
+    /// Releases this owner's audio session claim on the shared serial queue.
+    func deactivateAudioSessionAsync(owner: UUID? = nil) {
+        NXSharedAudioSession.shared.release(owner: owner ?? defaultAudioOwner)
     }
 
     /// Performs a one-time lightweight connection warm-up to `video.twimg.com` to warm DNS + TLS session cache.
