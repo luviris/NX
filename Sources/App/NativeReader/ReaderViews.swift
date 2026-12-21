@@ -111,7 +111,7 @@ struct ReaderDetail: View {
             opened = true
             Task { await store.loadThread(id, sort: activeReplySort, freshWithin: 45) }
         }
-        .onChange(of: store.threads[id]?.post.id) { _, _ in
+        .nxOnChange(of: store.threads[id]?.post.id) { _, _ in
             if let post = store.post(id) { actions.onVisitPost?(post) }
         }
     }
@@ -170,14 +170,14 @@ struct ReaderDetail: View {
                 if let post = store.post(id) {
                     card(post, focus: true)
                 } else if imported {
-                    ContentUnavailableView("本地帖子已移除", systemImage: "doc")
+                    NXUnavailableView("本地帖子已移除", systemImage: "doc")
                 }
                 if !imported { discussion }
             }
             .frame(maxWidth: 720).frame(maxWidth: .infinity)
         }
         .background(actions.style.surface.canvasBackground)
-        .scrollBounceBehavior(.always)
+        .nxScrollBounceBehaviorAlways()
     }
 
     @ViewBuilder private func context(_ posts: [ReaderPost], parent: ReaderPost) -> some View {
@@ -331,7 +331,7 @@ struct ReaderDetail: View {
                         card(reply, replyingTo: row.parentHandle, isOriginalAuthor: isOPSelfChain)
                         if item.hiddenCount > 0 {
                             Button {
-                                withAnimation(reduceMotion ? nil : .spring(duration: 0.25)) {
+                                withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.85)) {
                                     _ = collapsedBranches.remove(row.id)
                                 }
                             } label: {
@@ -347,7 +347,7 @@ struct ReaderDetail: View {
                             .accessibilityIdentifier("reader.expandBranch.\(row.id)")
                         } else if item.hasChildren {
                             Button {
-                                withAnimation(reduceMotion ? nil : .spring(duration: 0.25)) {
+                                withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.85)) {
                                     _ = collapsedBranches.insert(row.id)
                                 }
                             } label: {
@@ -376,7 +376,7 @@ struct ReaderDetail: View {
                                 .contentShape(Rectangle().inset(by: -12))
                                 .onTapGesture {
                                     if item.hasChildren {
-                                        withAnimation(reduceMotion ? nil : .spring(duration: 0.25)) {
+                                        withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.85)) {
                                             if collapsedBranches.contains(row.id) {
                                                 _ = collapsedBranches.remove(row.id)
                                             } else {
@@ -1043,7 +1043,7 @@ struct ReaderCard: View {
             let layout = spacious ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 4))
             layout {
                 Image(systemName: symbol)
-                    .symbolEffect(.bounce, value: active)
+                    .nxSymbolBounce(value: active)
                 if showCount, let count, count > 0 {
                     Text(ReaderPost.shortCount(count)).font(.caption).monospacedDigit()
                         .lineLimit(1).minimumScaleFactor(0.7).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
@@ -1368,7 +1368,7 @@ private struct ReaderPollView: View {
                             RoundedRectangle(cornerRadius: 9, style: .continuous)
                                 .fill(highlight ? accent.opacity(0.24) : Color(uiColor: .tertiarySystemFill))
                                 .frame(width: max(4, proxy.size.width * CGFloat(fraction)))
-                                .animation(.spring(duration: 0.45), value: fraction)
+                                .animation(.spring(response: 0.45, dampingFraction: 0.85), value: fraction)
                         }
                     }
                     HStack(spacing: 8) {
@@ -1718,7 +1718,7 @@ private struct ReaderMediaGrid: View {
                         .accessibilityHidden(sensitiveLabel != nil && !revealedSensitive)
                 }
             }
-            .onChange(of: items.first?.artwork) { _, _ in
+            .nxOnChange(of: items.first?.artwork) { _, _ in
                 revealedSensitive = false
             }
             .overlay {
@@ -2078,7 +2078,7 @@ struct ReaderGallery: View {
                                 ReaderArtwork(item: item, fitVideo: true)
                             }
                         } else if item.movie != nil {
-                            ContentUnavailableView("视频不可用", systemImage: "film")
+                            NXUnavailableView("视频不可用", systemImage: "film")
                         } else if let url = item.remoteArtworkURL {
                             ReaderRemoteGalleryImage(
                                 url: url, description: item.description,
@@ -2092,7 +2092,7 @@ struct ReaderGallery: View {
                                                     onSingleTap: { chrome.toggle() }, onPullDown: pullDown)
                                 .accessibilityLabel(item.description)
                         } else {
-                            ContentUnavailableView("媒体不可用", systemImage: "photo")
+                            NXUnavailableView("媒体不可用", systemImage: "photo")
                         }
                     }.tag(index)
                 }
@@ -2101,7 +2101,7 @@ struct ReaderGallery: View {
             .scaleEffect(1.0 - min(0.14, CGFloat(dismissProgress) * 0.14))
             .offset(y: pull)
         }
-        .presentationBackground(.clear)
+        .nxPresentationBackgroundClear()
         .overlay(alignment: .top) {
             HStack {
                 Button { dismiss() } label: {
@@ -2189,7 +2189,7 @@ struct ReaderGallery: View {
         .sheet(isPresented: $showTransfers) {
             if let transfersSheet {
                 transfersSheet()
-                    .presentationCornerRadius(24)
+                    .nxPresentationCornerRadius(24)
             }
         }
         .alert(
@@ -2277,14 +2277,14 @@ struct ReaderGallery: View {
             }
             .presentationDetents([.medium, .large])
         }
-        .onChange(of: page, initial: true) { _, _ in
+        .nxOnChange(of: page, initial: true) { _, _ in
             chrome = true
             pull = 0
             pendingVideoSave = nil
             loadedPhotos = loadedPhotos.filter { abs($0.key - page) <= 1 }
             if playback.media != current { playback.present(current, active: scenePhase == .active) }
         }
-        .onChange(of: chrome, initial: true) { _, visible in
+        .nxOnChange(of: chrome, initial: true) { _, visible in
             onChromeChanged?(visible)
         }
         .task(id: ChromeAutoHideID(eligible: canAutoHideChrome, page: page, nonce: chromeAutoHideNonce)) {
@@ -2299,7 +2299,7 @@ struct ReaderGallery: View {
                 chrome = false
             }
         }
-        .onChange(of: playback.playing) { wasPlaying, isPlaying in
+        .nxOnChange(of: playback.playing) { wasPlaying, isPlaying in
             if VideoChromeAutoHidePolicy.shouldRevealChromeOnPlaybackStop(
                 isVideoActive: isCurrentVideoActive,
                 isChromeVisible: chrome,
@@ -2312,7 +2312,7 @@ struct ReaderGallery: View {
                 }
             }
         }
-        .onChange(of: playback.phase) { _, phase in
+        .nxOnChange(of: playback.phase) { _, phase in
             if VideoChromeAutoHidePolicy.shouldRevealChromeOnPlaybackStop(
                 isVideoActive: isCurrentVideoActive,
                 isChromeVisible: chrome,
@@ -2325,10 +2325,10 @@ struct ReaderGallery: View {
                 }
             }
         }
-        .onChange(of: playback.rate) { _, _ in resetChromeAutoHideTimer() }
-        .onChange(of: playback.superResolutionMode) { _, _ in resetChromeAutoHideTimer() }
-        .onChange(of: playback.sleepTimerMinutes) { _, _ in resetChromeAutoHideTimer() }
-        .onChange(of: scenePhase) { _, phase in playback.setActive(phase == .active) }
+        .nxOnChange(of: playback.rate) { _, _ in resetChromeAutoHideTimer() }
+        .nxOnChange(of: playback.superResolutionMode) { _, _ in resetChromeAutoHideTimer() }
+        .nxOnChange(of: playback.sleepTimerMinutes) { _, _ in resetChromeAutoHideTimer() }
+        .nxOnChange(of: scenePhase) { _, phase in playback.setActive(phase == .active) }
         .onDisappear {
             pendingVideoSave = nil
             if !playback.isPictureInPictureActive {
@@ -2408,7 +2408,7 @@ private struct ReaderRemoteGalleryImage: View {
                 failed = fallback == nil
             }
         }
-        .onChange(of: selected) { _, isCurrent in
+        .nxOnChange(of: selected) { _, isCurrent in
             if isCurrent, let image { onImageLoaded?(image) }
         }
         .id(url)

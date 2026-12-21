@@ -96,7 +96,7 @@ struct ReaderSearch: View {
             if store.canBrowse {
                 if showingResults {
                     ReaderFilterBar(items: ReaderSearchTab.allCases.map { ($0, nxL($0.rawValue)) }, selection: $tab)
-                        .onChange(of: tab) { _, new in
+                        .nxOnChange(of: tab) { _, new in
                             if showingResults { run(new.section(for: submitted), initial: true) }
                         }
                     let section = tab.section(for: submitted)
@@ -140,7 +140,7 @@ struct ReaderSearch: View {
                 TextField(store.canBrowse ? "搜索账号、话题或帖子" : "搜索离线内容", text: $query)
                     .focused($focused).autocorrectionDisabled().textInputAutocapitalization(.never)
                     .submitLabel(.search).onSubmit { submit(term) }
-                    .onChange(of: query) { _, next in
+                    .nxOnChange(of: query) { _, next in
                         if next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             submitted = ""
                         }
@@ -208,7 +208,7 @@ struct ReaderSearch: View {
                             Divider().padding(.leading, ReaderStyle.margin + 44 + ReaderStyle.gutter)
                         }
                     } else if recent.isEmpty && (exploreState?.trends.isEmpty ?? true) && term.isEmpty {
-                        ContentUnavailableView("搜索 X", systemImage: "magnifyingglass",
+                        NXUnavailableView("搜索 X", systemImage: "magnifyingglass",
                             description: Text("输入用户名或关键词，查看账号、最新帖子和热门帖子。"))
                     }
                 } else {
@@ -332,7 +332,7 @@ struct ReaderSearch: View {
         let results = store.search(term)
         return ScrollView {
             if results.isEmpty {
-                ContentUnavailableView.search(text: term)
+                NXSearchUnavailableView(text: term)
             } else {
                 Text("本地找到 \(results.count) 条帖子").font(.footnote).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal).padding(.top, 10)

@@ -541,7 +541,7 @@ struct ReaderXWebRequestPolicy: Sendable {
 actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProviding, ReaderMediaUploading, ReaderRateLimitReporting {
     private static let userAgent: String = {
         let os = ProcessInfo.processInfo.operatingSystemVersion
-        let major = max(17, os.majorVersion)
+        let major = max(16, os.majorVersion)
         let minor = max(0, os.minorVersion)
         return "Mozilla/5.0 (iPhone; CPU iPhone OS \(major)_\(minor) like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(major).\(minor) Mobile/15E148 Safari/604.1"
     }()

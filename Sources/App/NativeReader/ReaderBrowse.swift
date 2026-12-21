@@ -81,7 +81,7 @@ struct ReaderFilterBar<Value: Hashable>: View {
             }
         }
         .background(alignment: .bottom) { Divider() }
-        .sensoryFeedback(.selection, trigger: selection)
+        .nxSelectionFeedback(trigger: selection)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: selection)
     }
 }
@@ -226,7 +226,7 @@ struct ReaderLivePage: View {
             }
             .coordinateSpace(name: "readerProfileScroll")
             .background(actions.style.surface.canvasBackground)
-            .scrollBounceBehavior(.always)
+            .nxScrollBounceBehaviorAlways()
             .safeAreaInset(edge: .top, spacing: 0) {
                 if section == .notifications {
                     ReaderNotificationTabs(filter: $notificationFilter)
@@ -246,7 +246,7 @@ struct ReaderLivePage: View {
                                     Task { await store.browse(.bookmarkSearch(trimmed)) }
                                 }
                             }
-                            .onChange(of: bookmarkQuery) { _, next in
+                            .nxOnChange(of: bookmarkQuery) { _, next in
                                 if next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                     submittedBookmarkQuery = ""
                                 }
@@ -269,11 +269,11 @@ struct ReaderLivePage: View {
                     .overlay(alignment: .bottom) { Divider() }
                 }
             }
-            .onChange(of: scrollRequest) { _,_ in
+            .nxOnChange(of: scrollRequest) { _,_ in
                 withAnimation(reduceMotion ? nil : .default) { proxy.scrollTo("begin", anchor: .top) }
             }
-            .onChange(of: notificationFilter) { _, _ in proxy.scrollTo("begin", anchor: .top) }
-            .onChange(of: local) { _, _ in proxy.scrollTo("begin", anchor: .top) }
+            .nxOnChange(of: notificationFilter) { _, _ in proxy.scrollTo("begin", anchor: .top) }
+            .nxOnChange(of: local) { _, _ in proxy.scrollTo("begin", anchor: .top) }
             .refreshable {
                 if localBookmarks {
                     await Task { await store.refreshSaved() }.value
@@ -292,20 +292,20 @@ struct ReaderLivePage: View {
     @ViewBuilder private var empty: some View {
         switch activeSection {
         case .bookmarks:
-            ContentUnavailableView(emptyTitle, systemImage: local ? "star" : "bookmark",
+            NXUnavailableView(emptyTitle, systemImage: local ? "star" : "bookmark",
                                    description: Text(local ? "在帖子菜单中选择「添加到本地收藏」。" :
                                                         "用帖子下方的书签按钮保存到 X 账号。"))
                 .padding(.top, 22)
         case .profile(_, let tab):
             let icon = tab == .media ? "photo.on.rectangle" : (tab == .likes ? "heart" : "text.bubble")
-            ContentUnavailableView(emptyTitle, systemImage: icon)
+            NXUnavailableView(emptyTitle, systemImage: icon)
                 .padding(.top, 22)
         case .accounts, .search:
-            ContentUnavailableView(emptyTitle, systemImage: "magnifyingglass",
+            NXUnavailableView(emptyTitle, systemImage: "magnifyingglass",
                                    description: Text("试试其他关键词，或切换搜索范围。"))
                 .padding(.top, 22)
         default:
-            ContentUnavailableView(emptyTitle, systemImage: "tray").padding(.top, 22)
+            NXUnavailableView(emptyTitle, systemImage: "tray").padding(.top, 22)
         }
     }
 
@@ -515,7 +515,7 @@ struct ReaderProfile: View {
                                     localSource: "\(imported ? "本地导入" : "离线样本") · \(all.count) 条帖子")
                 ReaderFilterBar(items: [(false, "帖子"), (true, "媒体")], selection: $mediaOnly)
                 if posts.isEmpty {
-                    ContentUnavailableView("暂无内容", systemImage: "photo.on.rectangle")
+                    NXUnavailableView("暂无内容", systemImage: "photo.on.rectangle")
                 } else if mediaOnly {
                     ReaderProfileMedia(posts: posts, actions: actions)
                 } else {
@@ -811,7 +811,7 @@ struct ReaderAppearance: View {
                 statusBanner = "已恢复默认外观（可点击上方撤销）"
             }
         }
-        .sensoryFeedback(.selection, trigger: accent)
+        .nxSelectionFeedback(trigger: accent)
         .navigationTitle("阅读外观")
     }
 }

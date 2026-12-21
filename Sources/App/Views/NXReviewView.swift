@@ -78,7 +78,7 @@ struct NXReviewView: View {
             if result.isEmpty { error = "未识别到文字，可手动输入。" }
         }
         .onDisappear { stop() }
-        .onChange(of:settings.activeAccountID) { _,_ in stop(); dismiss() }
+        .nxOnChange(of:settings.activeAccountID) { _,_ in stop(); dismiss() }
     }
     private func stop() {
         revision = UUID()

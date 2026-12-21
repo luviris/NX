@@ -168,12 +168,12 @@ struct ExternalVideoBrowserView: View {
             .fullScreenCover(item: $activeNativeVideo) { videoReq in
                 NativeVideoPlayerView(request: videoReq, settings: settings)
             }
-            .onChange(of: shieldController.navigationRevision) { _, _ in
+            .nxOnChange(of: shieldController.navigationRevision) { _, _ in
                 didAutoLaunchNativePlayer = false
                 pendingNativeLaunch = nil
                 tryAutoLaunchPreferredStreamIfNeeded(in: shieldController.sniffedStreams)
             }
-            .onChange(of: shieldController.sniffedStreams) { _, newStreams in
+            .nxOnChange(of: shieldController.sniffedStreams) { _, newStreams in
                 tryAutoLaunchPreferredStreamIfNeeded(in: newStreams)
             }
         }

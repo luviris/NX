@@ -205,6 +205,32 @@ struct ReaderList: UIViewControllerRepresentable {
             return true
         }
 
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            if parent != nil, let style = appliedStyle {
+                applyLegacyTraitOverrides(for: style, previous: nil)
+            }
+        }
+
+        private func applyLegacyTraitOverrides(for style: ReaderStyle, previous: ReaderStyle?) {
+            if #available(iOS 17.0, *) { return }
+            if previous?.scheme != style.scheme {
+                overrideUserInterfaceStyle = UIUserInterfaceStyle(style.scheme)
+            }
+            if let parent,
+               previous == nil
+                || previous?.scheme != style.scheme
+                || previous?.contrast != style.contrast
+                || previous?.typeSize != style.typeSize {
+                let traits = UITraitCollection(traitsFrom: [
+                    UITraitCollection(userInterfaceStyle: UIUserInterfaceStyle(style.scheme)),
+                    UITraitCollection(accessibilityContrast: UIAccessibilityContrast(style.contrast)),
+                    UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(style.typeSize))
+                ])
+                parent.setOverrideTraitCollection(traits, forChild: self)
+            }
+        }
+
         override func viewWillAppear(_ animated: Bool) {
             super.viewWillAppear(animated)
             isAppearing = true
@@ -519,14 +545,18 @@ struct ReaderList: UIViewControllerRepresentable {
                         tableView.reloadData()
                         // Page-style tabs can retain the traits from when this table was first hosted.
                         // Never read traitOverrides getters directly (UIKit throws if no override is set yet).
-                        if previousStyle?.scheme != style.scheme {
-                            traitOverrides.userInterfaceStyle = UIUserInterfaceStyle(style.scheme)
-                        }
-                        if previousStyle?.contrast != style.contrast {
-                            traitOverrides.accessibilityContrast = UIAccessibilityContrast(style.contrast)
-                        }
-                        if previousStyle?.typeSize != style.typeSize {
-                            traitOverrides.preferredContentSizeCategory = UIContentSizeCategory(style.typeSize)
+                        if #available(iOS 17.0, *) {
+                            if previousStyle?.scheme != style.scheme {
+                                traitOverrides.userInterfaceStyle = UIUserInterfaceStyle(style.scheme)
+                            }
+                            if previousStyle?.contrast != style.contrast {
+                                traitOverrides.accessibilityContrast = UIAccessibilityContrast(style.contrast)
+                            }
+                            if previousStyle?.typeSize != style.typeSize {
+                                traitOverrides.preferredContentSizeCategory = UIContentSizeCategory(style.typeSize)
+                            }
+                        } else {
+                            applyLegacyTraitOverrides(for: style, previous: previousStyle)
                         }
                     } else if canApplyIncrementalDiff {
                         switch diff {

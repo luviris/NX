@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/luviris/NX/releases"><img src="https://img.shields.io/github/v/release/luviris/NX?style=flat-square&label=Release" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/iOS%20%2F%20iPadOS-17.0%2B-0A84FF?style=flat-square" alt="iOS 17.0+" />
+  <img src="https://img.shields.io/badge/iOS%20%2F%20iPadOS-16.0%2B-0A84FF?style=flat-square" alt="iOS 16.0+" />
   <img src="https://img.shields.io/badge/Swift-5.9-F05138?style=flat-square" alt="Swift 5.9" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-34C759?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -25,7 +25,7 @@
 
 ---
 
-NX 以原生 UIKit / SwiftUI 驱动核心时间线、帖子详情、媒体播放、富媒体创作与离线缓存，并保留增强网页模式作为按需兜底入口。内置 **Safari 网页扩展**与**系统分享扩展**，支持 **iOS / iPadOS 17.0 及以上**，内置简体中文与 English 双语界面。
+NX 以原生 UIKit / SwiftUI 驱动核心时间线、帖子详情、媒体播放、富媒体创作与离线缓存，并保留增强网页模式作为按需兜底入口。内置 **Safari 网页扩展**与**系统分享扩展**，支持 **iOS / iPadOS 16.0 及以上**，内置简体中文与 English 双语界面。
 
 ## 核心特性
 
@@ -68,7 +68,7 @@ NX 以原生 UIKit / SwiftUI 驱动核心时间线、帖子详情、媒体播放
 
 - **智能翻译与 Vision OCR**：基于 `NaturalLanguage` 自动识别语种（仅对外语帖展示译文入口），默认接入免 Key 微软必应翻译（更少触发共享网络限流），同时保留谷歌翻译网页服务（带备用节点回退与分服务商独立冷却）、Google Cloud Translation、OpenAI、Claude、Gemini、DeepSeek、通义千问（Qwen）、硅基流动（SiliconFlow）及自定义 OpenAI 兼容接口进行翻译与 AI 摘要；画廊内置端侧 Vision OCR 识字与分享图片卡片生成。所有 API Key 均仅存于本机 iOS Keychain。
 - **四档外观与 iPadOS 多栏**：内置日光白 / 暖纸白（Paper）/ 深灰夜览（Dim）/ 纯黑省电（OLED）四档校准表面、6 款主题色、3 档排版密度、3 种字体风格、Zen 隐藏互动数模式、单手左右滑手势及 JSON 外观导入导出；适配 iPadOS `NavigationSplitView` 多栏布局与硬件键盘快捷键（`J/K/L/R/T/B/N/⌘R/⌘F/Space/Esc`），提供 iOS 18+ 浅色/暗色/着色三态图标。
-- **多账号容器与内置代理**：基于 iOS 17+ `WKWebsiteDataStore(forIdentifier:)` 实现多账号独立隔离容器一键切换；内置原生 HTTP / SOCKS5 代理（`Network.ProxyConfiguration`），覆盖协议、图片、视频、翻译与外链全链路。
+- **多账号容器与内置代理（iOS 17+）**：基于 iOS 17+ `WKWebsiteDataStore(forIdentifier:)` 实现多账号独立隔离容器一键切换；内置原生 HTTP / SOCKS5 代理（`Network.ProxyConfiguration`），覆盖协议、图片、视频、翻译与外链全链路（iOS 16 自动降级为默认容器与系统网络/VPN，并在设置页提示需 iOS 17+）。
 - **Safari 网页扩展与系统分享扩展**：支持在 Safari 中自动或一键将 X / Twitter 链接跳转到 NX 打开（自动跳过登录/OAuth/设置流程），并支持通过系统分享菜单将网页链接发送至 NX 打开或复制。
 
 ---
@@ -93,7 +93,7 @@ https://raw.githubusercontent.com/luviris/NX/altstore/source.json
    ```sh
    shasum -a 256 -c SHA256SUMS
    ```
-3. 使用 **Sideloadly / AltStore / SideStore / TrollStore** 等工具签名并安装到 iOS / iPadOS 17.0+ 设备。
+3. 使用 **Sideloadly / AltStore / SideStore / TrollStore** 等工具签名并安装到 iOS / iPadOS 16.0+ 设备。
 
 > **自签扩展配额提示**：正式包内置主应用、Safari 扩展与系统分享扩展（共 3 个 App ID）。使用付费开发者证书或 TrollStore 可完整保留全部扩展；若使用免费 Apple ID 在 AltStore / SideStore 中受 3 个 App ID 上限影响，可在安装提示中选择移除扩展仅安装主应用。
 
@@ -101,7 +101,7 @@ https://raw.githubusercontent.com/luviris/NX/altstore/source.json
 
 首次安装包含扩展的完整包后，需在系统中手动开启 Safari 扩展：
 
-1. 前往系统 **设置 → App → Safari 浏览器 → 扩展**（iOS 17 为 **设置 → Safari 浏览器 → 扩展**）。
+1. 前往系统 **设置 → App → Safari 浏览器 → 扩展**（iOS 16–17 为 **设置 → Safari 浏览器 → 扩展**）。
 2. 开启 **NX Safari**，并在下方网站权限中允许访问 `x.com` 与 `twitter.com`。
 3. 在 Safari 中打开 X 链接时，即可自动跳转至 NX，或点击地址栏扩展图标手动切换「访问 X 链接时自动跳转」/ 一键打开。
 
@@ -148,7 +148,7 @@ python3 -B -m unittest discover -s Tests -p 'test_*.py'
 bash Tests/run_core.sh
 ```
 
-> **iOS 18.5 模拟器调试提示**：若在 iOS 18.5 模拟器运行时遇到 `Library not loaded: /usr/lib/swift/libswiftWebKit.dylib`，可仅在该次模拟器构建命令中附加 `IPHONEOS_DEPLOYMENT_TARGET=18.4`，无需修改 `project.yml`（正式包最低系统保持 iOS 17.0）。
+> **iOS 18.5 模拟器调试提示**：若在 iOS 18.5 模拟器运行时遇到 `Library not loaded: /usr/lib/swift/libswiftWebKit.dylib`，可仅在该次模拟器构建命令中附加 `IPHONEOS_DEPLOYMENT_TARGET=18.4`，无需修改 `project.yml`（正式包最低系统保持 iOS 16.0）。
 
 ---
 

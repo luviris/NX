@@ -605,7 +605,7 @@ struct NativeImageViewerView: View {
                         }
                     }
             )
-            .onChange(of: currentIndex) { _, _ in
+            .nxOnChange(of: currentIndex) { _, _ in
                 loadedImages = loadedImages.filter { abs($0.key - currentIndex) <= 1 }
                 isZoomed = false
                 dragDismissOffset = 0

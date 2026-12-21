@@ -99,7 +99,7 @@ struct TransferHistoryView: View {
             }
 
             if filteredRecords.isEmpty {
-                ContentUnavailableView(
+                NXUnavailableView(
                     selectedFilter == .all ? "暂无下载与上传记录" : "该分类下暂无记录",
                     systemImage: "arrow.down.circle",
                     description: Text("保存视频时会记录进度。系统后台任务可在下次打开 NX 时核对；登录媒体与 HLS 导出中断后可能需要重试。")
@@ -132,7 +132,7 @@ struct TransferHistoryView: View {
                 .listStyle(.insetGrouped)
             }
         }
-        .onChange(of: settings.activeAccountID) { _, _ in
+        .nxOnChange(of: settings.activeAccountID) { _, _ in
             selectedFilter = .all
             showClearConfirm = false
             showRetryConfirm = false

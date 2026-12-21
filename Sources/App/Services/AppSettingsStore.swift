@@ -220,8 +220,14 @@ final class AppSettingsStore: ObservableObject {
     // Transient, never serialized. Native settings can also replace the web view.
     @Published var hasWebDraft = false
 
+    static var supportsMultiAccountContainers: Bool {
+        if #available(iOS 17.0, *) { return true }
+        return false
+    }
+
     func switchAccount(to id: UUID) {
-        guard id != activeAccountID, accounts.contains(where: { $0.id == id }) else { return }
+        guard Self.supportsMultiAccountContainers,
+              id != activeAccountID, accounts.contains(where: { $0.id == id }) else { return }
         // shelf.didSet still points to the outgoing account here.
         flushPendingHistorySave()
         activeAccountID = id
@@ -304,7 +310,9 @@ final class AppSettingsStore: ObservableObject {
         let savedProxy = Self.loadCodable(key: Keys.proxy, defaultValue: ProxySettings())
         let proxyPassword = KeychainStore.load(forKey: Keys.proxyPassword)
         var initialProxy = savedProxy
-        if let normalized = Self.normalizedProxy(savedProxy) {
+        if !ProxyManager.isSupported {
+            initialProxy.isEnabled = false
+        } else if let normalized = Self.normalizedProxy(savedProxy) {
             initialProxy = normalized
         } else {
             initialProxy.isEnabled = false
@@ -327,12 +335,13 @@ final class AppSettingsStore: ObservableObject {
         let loadedAccounts = Self.loadCodable(key: Keys.accounts, defaultValue: [defaultAccount])
         let finalAccounts = loadedAccounts.isEmpty ? [defaultAccount] : loadedAccounts
         self.accounts = finalAccounts
-        if let savedStr = UserDefaults.standard.string(forKey: Keys.activeAccountID),
+        if Self.supportsMultiAccountContainers,
+           let savedStr = UserDefaults.standard.string(forKey: Keys.activeAccountID),
            let savedUUID = UUID(uuidString: savedStr),
            finalAccounts.contains(where: { $0.id == savedUUID }) {
             self.activeAccountID = savedUUID
         } else {
-            self.activeAccountID = finalAccounts[0].id
+            self.activeAccountID = finalAccounts.first(where: { $0.isDefault })?.id ?? finalAccounts[0].id
         }
 
         self.reader = Self.loadCodable(key: "nx.reader." + activeAccountID.uuidString, defaultValue: NXReader())
@@ -391,10 +400,10 @@ final class AppSettingsStore: ObservableObject {
         let account = activeAccount
         let store: WKWebsiteDataStore
         let storeKey: String
-        if account.isDefault {
+        if account.isDefault || !Self.supportsMultiAccountContainers {
             store = WKWebsiteDataStore.default()
             storeKey = "default"
-        } else {
+        } else if #available(iOS 17.0, *) {
             if let existing = cachedAccountDataStores[account.id] {
                 store = existing
             } else {
@@ -403,6 +412,9 @@ final class AppSettingsStore: ObservableObject {
                 store = created
             }
             storeKey = account.id.uuidString
+        } else {
+            store = WKWebsiteDataStore.default()
+            storeKey = "default"
         }
         if appliedProxyByStoreKey[storeKey] != appliedProxy {
             ProxyManager.apply(to: store, settings: proxy, password: proxyPassword)
@@ -412,6 +424,7 @@ final class AppSettingsStore: ObservableObject {
     }
 
     func addAccount(name: String) {
+        guard Self.supportsMultiAccountContainers else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalName = trimmed.isEmpty ? "账号 \(accounts.count + 1)" : trimmed
         let newAccount = AccountProfile(name: finalName, isDefault: false)
@@ -420,7 +433,8 @@ final class AppSettingsStore: ObservableObject {
     }
 
     func removeAccount(_ account: AccountProfile) {
-        guard !account.isDefault, accounts.count > 1,
+        guard Self.supportsMultiAccountContainers,
+              !account.isDefault, accounts.count > 1,
               TransferManager.shared.activeRecords(for: account.id).isEmpty else { return }
         TransferManager.shared.clearFinished(for: account.id)
         accounts.removeAll(where: { $0.id == account.id })
@@ -439,8 +453,10 @@ final class AppSettingsStore: ObservableObject {
         if activeAccountID == account.id, let fallback = accounts.first {
             activeAccountID = fallback.id
         }
-        Task {
-            try? await WKWebsiteDataStore.remove(forIdentifier: account.id)
+        if #available(iOS 17.0, *) {
+            Task {
+                try? await WKWebsiteDataStore.remove(forIdentifier: account.id)
+            }
         }
     }
 
@@ -477,6 +493,9 @@ final class AppSettingsStore: ObservableObject {
         var normalized = draft
         var secret = password.trimmingCharacters(in: .whitespacesAndNewlines)
         if draft.isEnabled {
+            guard ProxyManager.isSupported else {
+                return String(localized: "应用内内置代理仅支持 iOS 17 及以上系统；当前系统请直接使用系统代理或 VPN。")
+            }
             guard let valid = Self.normalizedProxy(draft) else {
                 return "请填写有效的主机地址与 1–65535 的端口。主机不需要协议或路径。"
             }
@@ -507,6 +526,7 @@ final class AppSettingsStore: ObservableObject {
         let defaultStore = WKWebsiteDataStore.default()
         ProxyManager.apply(to: defaultStore, settings: proxy, password: proxyPassword)
         appliedProxyByStoreKey["default"] = appliedProxy
+        guard #available(iOS 17.0, *) else { return }
         for account in accounts where !account.isDefault {
             let store = cachedAccountDataStores[account.id] ?? {
                 let created = WKWebsiteDataStore(forIdentifier: account.id)

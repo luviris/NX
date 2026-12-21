@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/luviris/NX/releases"><img src="https://img.shields.io/github/v/release/luviris/NX?style=flat-square&label=Release" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/iOS%20%2F%20iPadOS-17.0%2B-0A84FF?style=flat-square" alt="iOS 17.0+" />
+  <img src="https://img.shields.io/badge/iOS%20%2F%20iPadOS-16.0%2B-0A84FF?style=flat-square" alt="iOS 16.0+" />
   <img src="https://img.shields.io/badge/Swift-5.9-F05138?style=flat-square" alt="Swift 5.9" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-34C759?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -25,7 +25,7 @@
 
 ---
 
-Built natively with UIKit and SwiftUI, NX powers timelines, thread views, pro media playback, rich composition, and offline caching while retaining an enhanced web mode as an on-demand fallback. It bundles both a **Safari Web Extension** and a **System Share Extension**, supports **iOS / iPadOS 17.0+**, and ships with bilingual **English & Simplified Chinese** localization.
+Built natively with UIKit and SwiftUI, NX powers timelines, thread views, pro media playback, rich composition, and offline caching while retaining an enhanced web mode as an on-demand fallback. It bundles both a **Safari Web Extension** and a **System Share Extension**, supports **iOS / iPadOS 16.0+**, and ships with bilingual **English & Simplified Chinese** localization.
 
 ## Key Features
 
@@ -68,7 +68,7 @@ Built natively with UIKit and SwiftUI, NX powers timelines, thread views, pro me
 
 - **Smart Translation & Vision OCR**: Uses on-device `NaturalLanguage` language detection (offering translation only for foreign-language posts). Defaults to keyless Microsoft Bing Translate (with far lower shared-IP throttling), and also supports Google Translate web service (with automatic backup endpoint fallback and isolated per-provider cooldowns), Google Cloud Translation, OpenAI, Claude, Gemini, DeepSeek, Qwen, SiliconFlow, and custom OpenAI-compatible endpoints for translation and AI summaries. Built-in gallery Vision OCR and shareable post image card generation. All API keys stay strictly in local iOS Keychain.
 - **4 Calibrated Surfaces & iPadOS Split View**: Choose from Daylight, Paper, Dim, and OLED surfaces, 6 accent colors, 3 reading densities, 3 font designs, Zen mode (hide engagement counts), customizable card swipe actions, and JSON theme import/export. Supports iPadOS `NavigationSplitView`, hardware keyboard shortcuts (`J/K/L/R/T/B/N/⌘R/⌘F/Space/Esc`), and iOS 18+ Light/Dark/Tinted app icons.
-- **Multi-Account Containers & Built-in Proxy**: One-tap multi-account switching via isolated iOS 17+ `WKWebsiteDataStore(forIdentifier:)` containers, plus native HTTP / SOCKS5 proxy support (`Network.ProxyConfiguration`) across API requests, images, video, translation, and external web views.
+- **Multi-Account Containers & Built-in Proxy (iOS 17+)**: One-tap multi-account switching via isolated iOS 17+ `WKWebsiteDataStore(forIdentifier:)` containers, plus native HTTP / SOCKS5 proxy support (`Network.ProxyConfiguration`) across API requests, images, video, translation, and external web views (on iOS 16, these show an iOS 17+ notice and fall back to the default container and system network / VPN).
 - **Safari Web Extension & Share Extension**: Automatically or manually redirect X / Twitter links in Safari straight into NX (skipping login/OAuth/settings flows), or send web links from the iOS Share Sheet to open in NX or copy.
 
 ---
@@ -93,7 +93,7 @@ https://raw.githubusercontent.com/luviris/NX/altstore/source.json
    ```sh
    shasum -a 256 -c SHA256SUMS
    ```
-3. Sign and install on an iOS / iPadOS 17.0+ device using **Sideloadly**, **AltStore**, **SideStore**, or **TrollStore**.
+3. Sign and install on an iOS / iPadOS 16.0+ device using **Sideloadly**, **AltStore**, **SideStore**, or **TrollStore**.
 
 > **Free Apple ID App ID Limit**: Release IPAs bundle the main app, Safari Web Extension, and Share Extension (3 App IDs total). Paid developer certificates and TrollStore keep all extensions intact. If you hit the 3-App-ID cap with a free Apple ID in AltStore / SideStore, choose to remove extensions during installation to install the main app only.
 
@@ -101,7 +101,7 @@ https://raw.githubusercontent.com/luviris/NX/altstore/source.json
 
 After installing the full package with extensions for the first time, enable the Safari extension in iOS Settings:
 
-1. Open **Settings → Apps → Safari → Extensions** (on iOS 17: **Settings → Safari → Extensions**).
+1. Open **Settings → Apps → Safari → Extensions** (on iOS 16–17: **Settings → Safari → Extensions**).
 2. Turn on **NX Safari** and grant website access for `x.com` and `twitter.com`.
 3. X links opened in Safari can then redirect automatically into NX, or be toggled/opened on demand from Safari's toolbar extension menu.
 
@@ -148,7 +148,7 @@ python3 -B -m unittest discover -s Tests -p 'test_*.py'
 bash Tests/run_core.sh
 ```
 
-> **iOS 18.5 Simulator Tip**: If launching on an iOS 18.5 simulator fails with `Library not loaded: /usr/lib/swift/libswiftWebKit.dylib`, pass `IPHONEOS_DEPLOYMENT_TARGET=18.4` to that simulator build command only—do not modify `project.yml` (release builds remain iOS 17.0+).
+> **iOS 18.5 Simulator Tip**: If launching on an iOS 18.5 simulator fails with `Library not loaded: /usr/lib/swift/libswiftWebKit.dylib`, pass `IPHONEOS_DEPLOYMENT_TARGET=18.4` to that simulator build command only—do not modify `project.yml` (release builds remain iOS 16.0+).
 
 ---
 

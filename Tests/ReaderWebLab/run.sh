@@ -15,7 +15,7 @@ with open(sys.argv[1], 'wb') as f:
     plistlib.dump(dict(CFBundleIdentifier=sys.argv[2], CFBundleName="NX 阅读验证",
                        CFBundleExecutable="ReaderLab", CFBundlePackageType="APPL",
                        CFBundleVersion="1", CFBundleShortVersionString="1.0",
-                       MinimumOSVersion="17.0", UILaunchScreen={}, UIDeviceFamily=[1, 2]), f)
+                       MinimumOSVersion="16.0", UILaunchScreen={}, UIDeviceFamily=[1, 2]), f)
 PY
     # These two UI components share files with the web client's dependencies.
     # Take only their top-level declarations. Fail compilation if either moves.
@@ -31,7 +31,7 @@ PY
             Sources/App/Views/NativeImageViewerView.swift
     } > "$out/SharedUI.swift"
     xcrun --sdk iphonesimulator swiftc -parse-as-library -swift-version 5 -whole-module-optimization -Onone -D NX_READER_SILENT \
-        -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" -target "$(uname -m)-apple-ios17.0-simulator" \
+        -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" -target "$(uname -m)-apple-ios16.0-simulator" \
         -module-cache-path "$PWD/DerivedData/ModuleCache.noindex" Sources/App/NativeReader/*.swift \
         "$out/SharedUI.swift" Tests/ReaderWebLab/*.swift \
         -o "$app/ReaderLab"

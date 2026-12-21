@@ -110,9 +110,9 @@ struct NXLibraryView: View {
             }
             .searchable(text: $query, prompt:"搜索作者、正文或收藏")
             .onReceive(transfers.$savedRevision) { savedRevision = $0 }
-            .onChange(of: settings.activeAccountID) { _,_ in resetSelection(); queue = []; dismiss() }
-            .onChange(of: query) { _,_ in selection.removeAll() }
-            .onChange(of: minimum) { _,_ in selection.removeAll() }
+            .nxOnChange(of: settings.activeAccountID) { _,_ in resetSelection(); queue = []; dismiss() }
+            .nxOnChange(of: query) { _,_ in selection.removeAll() }
+            .nxOnChange(of: minimum) { _,_ in selection.removeAll() }
             .videoSaveConfirmation($batchPrompt, confirm: submit)
             .alert("本地备注 · @" + handle, isPresented: $editingNote) {
                 TextField("仅本账号可见，清空可删除", text:$note)
@@ -151,7 +151,7 @@ struct NXLibraryView: View {
         return ScrollView {
             if !selecting && query.isEmpty && tab == "全部" { positions }
             if data.isEmpty {
-                ContentUnavailableView("没有匹配的媒体",systemImage:"photo.on.rectangle",
+                NXUnavailableView("没有匹配的媒体",systemImage:"photo.on.rectangle",
                     description:Text("媒体来自本账号的浏览历史。点开视频后可分段续播。已保存只统计可与已完成传输匹配的视频。"))
             }
             LazyVGrid(columns:[GridItem(.adaptive(minimum:143),spacing:12)],alignment:.leading,spacing:16) {
@@ -260,7 +260,7 @@ struct NXLibraryView: View {
             }
         }.overlay {
             if settings.shelf.later.isEmpty {
-                ContentUnavailableView("稍后看",systemImage:"bookmark",
+                NXUnavailableView("稍后看",systemImage:"bookmark",
                     description:Text("长按历史或媒体卡片即可加入。普通历史清理不会删除这里的链接。"))
             }
         }

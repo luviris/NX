@@ -667,13 +667,13 @@ struct AITranslationSettingsView: View {
         }
         .navigationTitle(NXSetting.translation.rawValue)
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: endpoint) { _, _ in
+        .nxOnChange(of: endpoint) { _, _ in
             keyDraft = ""
             keyDraftEndpoint = nil
             keyStatusMessage = nil
         }
-        .onChange(of: settings.translation) { _, _ in resetConnectionTest() }
-        .onChange(of: settings.aiCredentialRevision) { _, _ in resetConnectionTest() }
+        .nxOnChange(of: settings.translation) { _, _ in resetConnectionTest() }
+        .nxOnChange(of: settings.aiCredentialRevision) { _, _ in resetConnectionTest() }
         .onDisappear { resetConnectionTest() }
         .confirmationDialog("删除此地址的 API Key？", isPresented: $showRemoveKeyConfirmation,
                             titleVisibility: .visible, presenting: endpointPendingRemoval) { target in
@@ -808,63 +808,75 @@ struct ProxySettingsView: View {
 
     var body: some View {
         Form {
-            Section {
-                Toggle("启用内置代理", isOn: $draft.isEnabled)
-                LabeledContent("当前应用的配置", value: settings.proxy.isEnabled ? settings.proxy.type.rawValue : "直连")
-            } footer: {
-                Text("填写并应用后，新的网络请求使用已应用的设置。编辑过程中不会修改当前连接。")
-            }
-
-            if draft.isEnabled {
-                Section("代理服务器") {
-                    Picker("协议类型", selection: $draft.type) {
-                        ForEach(ProxyType.allCases) { type in
-                            Text(type.rawValue).tag(type)
-                        }
+            if !ProxyManager.isSupported {
+                Section {
+                    Label("应用内内置代理仅支持 iOS 17 及以上系统", systemImage: "info.circle")
+                        .font(.subheadline.weight(.medium))
+                    LabeledContent("当前网络模式") {
+                        Text("跟随系统")
                     }
-                    .pickerStyle(.segmented)
-
-                    TextField("主机地址（如 127.0.0.1）", text: $draft.host)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    TextField("端口（如 7890）", text: $portText)
-                        .keyboardType(.numberPad)
+                } footer: {
+                    Text("iOS 16 系统未提供应用内代理接口，请直接在系统设置中配置代理或使用 VPN。")
+                }
+            } else {
+                Section {
+                    Toggle("启用内置代理", isOn: $draft.isEnabled)
+                    LabeledContent("当前应用的配置", value: settings.proxy.isEnabled ? settings.proxy.type.rawValue : "直连")
+                } footer: {
+                    Text("填写并应用后，新的网络请求使用已应用的设置。编辑过程中不会修改当前连接。")
                 }
 
-                Section("认证（可选）") {
-                    TextField("用户名", text: $draft.username)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                if draft.isEnabled {
+                    Section("代理服务器") {
+                        Picker("协议类型", selection: $draft.type) {
+                            ForEach(ProxyType.allCases) { type in
+                                Text(type.rawValue).tag(type)
+                            }
+                        }
+                        .pickerStyle(.segmented)
 
-                    SecureField(savedPasswordMatchesDraft && !removeSavedPassword
-                                ? "已保存 · 输入以替换" : "密码（存储于 Keychain）", text: $passwordDraft)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                        TextField("主机地址（如 127.0.0.1）", text: $draft.host)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
 
-                    if savedPasswordMatchesDraft && !removeSavedPassword {
-                        Button("清除已保存密码", role: .destructive) {
-                            passwordDraft = ""
-                            removeSavedPassword = true
+                        TextField("端口（如 7890）", text: $portText)
+                            .keyboardType(.numberPad)
+                    }
+
+                    Section("认证（可选）") {
+                        TextField("用户名", text: $draft.username)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                        SecureField(savedPasswordMatchesDraft && !removeSavedPassword
+                                    ? "已保存 · 输入以替换" : "密码（存储于 Keychain）", text: $passwordDraft)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                        if savedPasswordMatchesDraft && !removeSavedPassword {
+                            Button("清除已保存密码", role: .destructive) {
+                                passwordDraft = ""
+                                removeSavedPassword = true
+                            }
                         }
                     }
                 }
-            }
 
-            Section {
-                Button("应用代理设置", action: applyDraft)
-                if let statusMessage {
-                    Text(statusMessage).font(.caption).foregroundStyle(hasError ? Color.red : Color.secondary)
+                Section {
+                    Button("应用代理设置", action: applyDraft)
+                    if let statusMessage {
+                        Text(statusMessage).font(.caption).foregroundStyle(hasError ? Color.red : Color.secondary)
+                    }
                 }
             }
         }
         .navigationTitle(NXSetting.proxy.rawValue)
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: draft.type) { _, _ in resetPasswordDraft() }
-        .onChange(of: draft.host) { _, _ in resetPasswordDraft() }
-        .onChange(of: draft.username) { _, _ in resetPasswordDraft() }
-        .onChange(of: portText) { _, _ in resetPasswordDraft() }
-        .onChange(of: draft.isEnabled) { _, _ in statusMessage = nil }
+        .nxOnChange(of: draft.type) { _, _ in resetPasswordDraft() }
+        .nxOnChange(of: draft.host) { _, _ in resetPasswordDraft() }
+        .nxOnChange(of: draft.username) { _, _ in resetPasswordDraft() }
+        .nxOnChange(of: portText) { _, _ in resetPasswordDraft() }
+        .nxOnChange(of: draft.isEnabled) { _, _ in statusMessage = nil }
     }
 
     private func resetPasswordDraft() {
@@ -926,46 +938,67 @@ struct AccountsSettingsView: View {
 
     var body: some View {
         Form {
-            Section {
-                TextField("新账号名称（如：小号 / 工作）", text: $newAccountName)
-                Button("添加独立账号容器") {
-                    replaceAccount {
-                        settings.addAccount(name: newAccountName)
-                        newAccountName = ""
+            if !AppSettingsStore.supportsMultiAccountContainers {
+                Section {
+                    Label("多账号独立容器仅支持 iOS 17 及以上系统", systemImage: "info.circle")
+                        .font(.subheadline.weight(.medium))
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(settings.activeAccount.name)
+                                .foregroundStyle(Color.primary)
+                            Text("默认容器")
+                                .font(.caption2)
+                                .foregroundStyle(Color.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(settings.enhancements.themeAccent.color)
                     }
+                } footer: {
+                    Text("iOS 16 系统不支持按账号隔离 WebKit 数据容器，当前将使用默认容器，登录与阅读功能不受影响。")
                 }
-            } footer: {
-                Text("登录状态、浏览记录、阅读偏好和下载记录按账号分开。翻译服务、云盘绑定、基础外观与底栏由所有账号共用。")
-            }
-
-            Section("已有账号（点击切换）") {
-                ForEach(settings.accounts) { account in
-                    Button {
-                        guard account.id != settings.activeAccountID else { return }
-                        replaceAccount { settings.switchAccount(to: account.id) }
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(account.name)
-                                    .foregroundStyle(Color.primary)
-                                if account.isDefault {
-                                    Text("默认容器")
-                                        .font(.caption2)
-                                        .foregroundStyle(Color.secondary)
-                                }
-                            }
-                            Spacer()
-                            if account.id == settings.activeAccountID {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(settings.enhancements.themeAccent.color)
-                            }
+            } else {
+                Section {
+                    TextField("新账号名称（如：小号 / 工作）", text: $newAccountName)
+                    Button("添加独立账号容器") {
+                        replaceAccount {
+                            settings.addAccount(name: newAccountName)
+                            newAccountName = ""
                         }
                     }
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        if !account.isDefault {
-                            Button("删除", role: .destructive) {
-                                accountPendingRemoval = account
-                                showRemoveAccountConfirmation = true
+                } footer: {
+                    Text("登录状态、浏览记录、阅读偏好和下载记录按账号分开。翻译服务、云盘绑定、基础外观与底栏由所有账号共用。")
+                }
+
+                Section("已有账号（点击切换）") {
+                    ForEach(settings.accounts) { account in
+                        Button {
+                            guard account.id != settings.activeAccountID else { return }
+                            replaceAccount { settings.switchAccount(to: account.id) }
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(account.name)
+                                        .foregroundStyle(Color.primary)
+                                    if account.isDefault {
+                                        Text("默认容器")
+                                            .font(.caption2)
+                                            .foregroundStyle(Color.secondary)
+                                    }
+                                }
+                                Spacer()
+                                if account.id == settings.activeAccountID {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(settings.enhancements.themeAccent.color)
+                                }
+                            }
+                        }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            if !account.isDefault {
+                                Button("删除", role: .destructive) {
+                                    accountPendingRemoval = account
+                                    showRemoveAccountConfirmation = true
+                                }
                             }
                         }
                     }
@@ -973,7 +1006,7 @@ struct AccountsSettingsView: View {
             }
         }
         .navigationTitle(NXSetting.accounts.rawValue)
-        .onChange(of: settings.activeAccountID) { _, _ in pendingSwitch = nil }
+        .nxOnChange(of: settings.activeAccountID) { _, _ in pendingSwitch = nil }
         .alert(item: $pendingSwitch) { pending in
             Alert(title: Text("切换账号？"), message: Text("当前网页有未完成的输入，切换账号后可能丢失。"),
                   primaryButton: .destructive(Text("继续切换"), action: pending.perform),
@@ -1077,7 +1110,7 @@ struct GoogleDriveSettingsView: View {
                     .autocorrectionDisabled()
                     .focused($secretFocused)
                     .onSubmit { commitClientSecret() }
-                    .onChange(of: secretFocused) { _, focused in
+                    .nxOnChange(of: secretFocused) { _, focused in
                         if !focused { commitClientSecret() }
                     }
 

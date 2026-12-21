@@ -60,7 +60,7 @@ struct NXReadingSettings: View {
             Section {
                 Toggle("保留分栏阅读位置", isOn: $settings.reader.rememberPosition)
                     .disabled(!settings.enhancements.recordHomeSnapshots)
-                    .onChange(of: settings.reader.rememberPosition) { _, on in if !on { settings.forgetSpots() } }
+                    .nxOnChange(of: settings.reader.rememberPosition) { _, on in if !on { settings.forgetSpots() } }
                     .id(NXSetting.position)
                 Picker("正文快捷键", selection: $settings.reader.quickAction) {
                     Text("关闭").tag("off")
@@ -240,7 +240,7 @@ struct NXAppearanceTransferView: View {
                 }
             }
         }
-        .onChange(of: settings.activeAccountID) { _,_ in proposed = nil; restore = nil; asking = false }
+        .nxOnChange(of: settings.activeAccountID) { _,_ in proposed = nil; restore = nil; asking = false }
     }
 
     private func apply(_ f: NXAppearanceFile) {

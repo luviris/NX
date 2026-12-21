@@ -3,6 +3,12 @@ import Network
 import WebKit
 
 enum ProxyManager {
+    static var isSupported: Bool {
+        if #available(iOS 17.0, *) { return true }
+        return false
+    }
+
+    @available(iOS 17.0, *)
     static func buildConfiguration(from settings: ProxySettings, password: String) -> ProxyConfiguration? {
         guard settings.isEnabled else { return nil }
         let host = settings.host.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -32,6 +38,7 @@ enum ProxyManager {
 
     @MainActor
     static func apply(to dataStore: WKWebsiteDataStore, settings: ProxySettings, password: String) {
+        guard #available(iOS 17.0, *) else { return }
         if let proxy = buildConfiguration(from: settings, password: password) {
             dataStore.proxyConfigurations = [proxy]
         } else {
@@ -44,13 +51,18 @@ enum ProxyManager {
         apply(to: WKWebsiteDataStore.default(), settings: settings, password: password)
     }
 
+    static func apply(to config: URLSessionConfiguration, settings: ProxySettings, password: String) {
+        guard #available(iOS 17.0, *) else { return }
+        if let proxy = buildConfiguration(from: settings, password: password) {
+            config.proxyConfigurations = [proxy]
+        }
+    }
+
     static func makeURLSession(settings: ProxySettings, password: String, timeout: TimeInterval = 45) -> URLSession {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = timeout
         config.timeoutIntervalForResource = max(timeout * 2, 120)
-        if let proxy = buildConfiguration(from: settings, password: password) {
-            config.proxyConfigurations = [proxy]
-        }
+        apply(to: config, settings: settings, password: password)
         return URLSession(configuration: config)
     }
 }

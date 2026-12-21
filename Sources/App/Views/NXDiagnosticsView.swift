@@ -184,7 +184,7 @@ private struct DiagnosticPreview: View {
                 Text("JSON").tag(true)
             }
             .pickerStyle(.segmented)
-            .onChange(of: useJSON) { _, _ in notice = "" }
+            .nxOnChange(of: useJSON) { _, _ in notice = "" }
             let actions = typeSize.isAccessibilitySize
                 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
                 : AnyLayout(HStackLayout(spacing: 10))
@@ -230,7 +230,7 @@ private struct DiagnosticPreview: View {
                     }
                 }
             } else {
-                ContentUnavailableView("无法生成 JSON", systemImage: "doc.badge.ellipsis")
+                NXUnavailableView("无法生成 JSON", systemImage: "doc.badge.ellipsis")
             }
         }
         .padding()

@@ -523,7 +523,7 @@ struct HistoryView: View {
                 Spacer()
             } else if groupedSections.isEmpty {
                 Spacer()
-                ContentUnavailableView(
+                NXUnavailableView(
                     searchText.isEmpty && selectedKind == nil ? "暂无浏览历史" : "未找到匹配记录",
                     systemImage: searchText.isEmpty ? "clock.arrow.circlepath" : "magnifyingglass",
                     description: Text(settings.enhancements.recordBrowsingHistory
@@ -629,7 +629,7 @@ struct HistoryView: View {
         } message: {
             Text("本账号的观看进度和历史媒体也将移除。稍后看、固定页面、作者备注和传输记录会保留。")
         }
-        .onChange(of: settings.activeAccountID) { _, _ in
+        .nxOnChange(of: settings.activeAccountID) { _, _ in
             showClearConfirm = false
             shareItem = nil
             previewImageRequest = nil
@@ -812,7 +812,7 @@ struct RefreshSnapshotSheetView: View {
                     Spacer()
                 } else if displayedItems.isEmpty {
                     Spacer()
-                    ContentUnavailableView(
+                    NXUnavailableView(
                         "暂无首页快照",
                         systemImage: "sparkles.rectangle.stack",
                         description: Text(settings.enhancements.recordHomeSnapshots
@@ -897,7 +897,7 @@ struct RefreshSnapshotSheetView: View {
             } message: {
                 Text("同时清除本账号的首页和固定列表阅读位置。")
             }
-            .onChange(of: settings.activeAccountID) { _, _ in
+            .nxOnChange(of: settings.activeAccountID) { _, _ in
                 selection = .batch(nil)
                 showClearConfirm = false
                 shareItem = nil

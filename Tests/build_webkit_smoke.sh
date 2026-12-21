@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")/.."
 app="$PWD/build/NXSmoke.app"
 # A local runtime may require a newer WebKit overlay. Keep the app target unchanged.
-minimum="${NX_SMOKE_IOS:-17.0}"
+minimum="${NX_SMOKE_IOS:-16.0}"
 mkdir -p "$app" "$PWD/DerivedData/SmokeModules"
 sources=()
 while IFS= read -r -d '' path; do

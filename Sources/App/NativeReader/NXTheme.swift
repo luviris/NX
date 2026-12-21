@@ -182,6 +182,157 @@ struct NXAppearanceExport: Codable, Equatable {
     var tabOrder: [String]? = nil
 }
 
+// MARK: - App Icon Infinity Mark
+
+/// Vector infinity ribbon matching the app icon mark for crisp rendering across surfaces and scales.
+struct NXBrandMarkView: View {
+    static let intrinsicSize = CGSize(width: 1080, height: 502)
+
+    private static let colorSpace: CGColorSpace =
+        CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    private static let turnPath: CGPath = {
+        let p = CGMutablePath()
+        p.move(to: CGPoint(x: 87, y: 642))
+        p.addCurve(to: CGPoint(x: 309, y: 519), control1: CGPoint(x: 87, y: 539), control2: CGPoint(x: 188, y: 469))
+        p.addCurve(to: CGPoint(x: 181, y: 642), control1: CGPoint(x: 238, y: 513), control2: CGPoint(x: 181, y: 573))
+        p.addCurve(to: CGPoint(x: 309, y: 765), control1: CGPoint(x: 181, y: 711), control2: CGPoint(x: 238, y: 771))
+        p.addCurve(to: CGPoint(x: 87, y: 642), control1: CGPoint(x: 188, y: 815), control2: CGPoint(x: 87, y: 745))
+        p.closeSubpath()
+        return p.copy() ?? p
+    }()
+
+    private static let ribbonPath: CGPath = {
+        let p = CGMutablePath()
+        p.move(to: CGPoint(x: 87, y: 642))
+        p.addCurve(to: CGPoint(x: 345, y: 391), control1: CGPoint(x: 87, y: 505), control2: CGPoint(x: 206, y: 391))
+        p.addCurve(to: CGPoint(x: 735, y: 642), control1: CGPoint(x: 491, y: 391), control2: CGPoint(x: 594, y: 520))
+        p.addCurve(to: CGPoint(x: 945, y: 765), control1: CGPoint(x: 796, y: 695), control2: CGPoint(x: 875, y: 752))
+        p.addCurve(to: CGPoint(x: 1167, y: 642), control1: CGPoint(x: 1062, y: 787), control2: CGPoint(x: 1167, y: 732))
+        p.addCurve(to: CGPoint(x: 909, y: 893), control1: CGPoint(x: 1167, y: 779), control2: CGPoint(x: 1048, y: 893))
+        p.addCurve(to: CGPoint(x: 519, y: 642), control1: CGPoint(x: 763, y: 893), control2: CGPoint(x: 660, y: 764))
+        p.addCurve(to: CGPoint(x: 309, y: 519), control1: CGPoint(x: 458, y: 589), control2: CGPoint(x: 379, y: 532))
+        p.addCurve(to: CGPoint(x: 87, y: 642), control1: CGPoint(x: 192, y: 497), control2: CGPoint(x: 87, y: 552))
+        p.closeSubpath()
+        return p.copy() ?? p
+    }()
+
+    private static func cgColor(_ hex: UInt32, alpha: CGFloat = 1) -> CGColor {
+        let r = CGFloat((hex >> 16) & 0xFF) / 255.0
+        let g = CGFloat((hex >> 8) & 0xFF) / 255.0
+        let b = CGFloat(hex & 0xFF) / 255.0
+        return CGColor(colorSpace: colorSpace, components: [r, g, b, alpha]) ?? UIColor(red: r, green: g, blue: b, alpha: alpha).cgColor
+    }
+
+    private static func makeLinearGradient(_ stops: [(CGFloat, UInt32)]) -> CGGradient? {
+        let colors = stops.map { cgColor($0.1) } as CFArray
+        let locations = stops.map { $0.0 }
+        return CGGradient(colorsSpace: colorSpace, colors: colors, locations: locations)
+    }
+
+    private static func makeGlowGradient(hex: UInt32, maxAlpha: CGFloat) -> CGGradient? {
+        let falloff: [(CGFloat, CGFloat)] = [
+            (0.00, 1.00), (0.12, 0.96), (0.25, 0.84), (0.40, 0.64),
+            (0.55, 0.40), (0.70, 0.19), (0.85, 0.05), (1.00, 0.00),
+        ]
+        let colors = falloff.map { cgColor(hex, alpha: maxAlpha * $0.1) } as CFArray
+        let locations = falloff.map { $0.0 }
+        return CGGradient(colorsSpace: colorSpace, colors: colors, locations: locations)
+    }
+
+    private static let turnGradient = makeLinearGradient([
+        (0.00, 0x195ECE), (0.39, 0x2884F8), (0.71, 0x35ABFF), (0.89, 0x4BD6FF), (1.00, 0x70F9F0),
+    ])
+    private static let reverseGradient = makeLinearGradient([
+        (0.00, 0x34A8FF), (0.16, 0x49C6FF), (0.28, 0x339DFF), (0.42, 0x236CE0),
+        (0.50, 0x1759CF), (0.59, 0x206ADE), (0.74, 0x2A90FD), (0.86, 0x2DA6FF), (1.00, 0x35A8FF),
+    ])
+    private static let faceGradient = makeLinearGradient([
+        (0.00, 0x2685F8), (0.16, 0x2F99FF), (0.31, 0x40B2FF), (0.49, 0x51CEFD),
+        (0.63, 0x49E4F3), (0.77, 0x2DE9D9), (0.87, 0x2BE9DB), (1.00, 0x16B9FF),
+    ])
+    private static let leftLightGradient = makeGlowGradient(hex: 0x9DFFF5, maxAlpha: 0.98)
+    private static let rightLightGradient = makeGlowGradient(hex: 0x40CDFF, maxAlpha: 0.82)
+    private static let skyGradient = makeGlowGradient(hex: 0x9EFFE5, maxAlpha: 0.93)
+    private static let edgeGradient = makeGlowGradient(hex: 0x50D7FF, maxAlpha: 0.59)
+    private static let glintGradient = makeGlowGradient(hex: 0x7EFAFF, maxAlpha: 0.39)
+
+    private static func fillLinear(
+        _ cg: CGContext, path: CGPath, gradient: CGGradient?, start: CGPoint, end: CGPoint
+    ) {
+        guard let gradient else { return }
+        cg.saveGState()
+        cg.addPath(path)
+        cg.clip()
+        cg.drawLinearGradient(
+            gradient, start: start, end: end,
+            options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+        )
+        cg.restoreGState()
+    }
+
+    private static func fillGlow(
+        _ cg: CGContext, path: CGPath, gradient: CGGradient?,
+        tx: CGFloat, ty: CGFloat, degrees: CGFloat, sx: CGFloat, sy: CGFloat
+    ) {
+        guard let gradient else { return }
+        cg.saveGState()
+        cg.addPath(path)
+        cg.clip()
+        cg.translateBy(x: tx, y: ty)
+        cg.rotate(by: degrees * .pi / 180.0)
+        cg.scaleBy(x: sx, y: sy)
+        cg.drawRadialGradient(
+            gradient, startCenter: .zero, startRadius: 0,
+            endCenter: .zero, endRadius: 1, options: [.drawsAfterEndLocation]
+        )
+        cg.restoreGState()
+    }
+
+    static func draw(in cg: CGContext, rect: CGRect) {
+        guard rect.width > 0, rect.height > 0 else { return }
+        let scale = min(rect.width / intrinsicSize.width, rect.height / intrinsicSize.height)
+        cg.saveGState()
+        cg.translateBy(x: rect.midX, y: rect.midY)
+        cg.scaleBy(x: scale, y: scale)
+        cg.translateBy(x: -627, y: -642)
+
+        // Left & right inner turns
+        fillLinear(cg, path: turnPath, gradient: turnGradient, start: CGPoint(x: 151, y: 531), end: CGPoint(x: 253, y: 768))
+        cg.saveGState()
+        cg.translateBy(x: 1254, y: 0)
+        cg.scaleBy(x: -1, y: 1)
+        fillLinear(cg, path: turnPath, gradient: turnGradient, start: CGPoint(x: 151, y: 531), end: CGPoint(x: 253, y: 768))
+        cg.restoreGState()
+
+        // Back diagonal ribbon (top-left -> bottom-right)
+        fillLinear(cg, path: ribbonPath, gradient: reverseGradient, start: CGPoint(x: 105, y: 535), end: CGPoint(x: 1149, y: 749))
+        fillGlow(cg, path: ribbonPath, gradient: leftLightGradient, tx: 225, ty: 449, degrees: -39, sx: 253, sy: 165)
+        fillGlow(cg, path: ribbonPath, gradient: rightLightGradient, tx: 1005, ty: 758, degrees: -22, sx: 245, sy: 145)
+
+        // Front diagonal ribbon (bottom-left -> top-right, vertically mirrored)
+        cg.saveGState()
+        cg.translateBy(x: 0, y: 1284)
+        cg.scaleBy(x: 1, y: -1)
+        fillLinear(cg, path: ribbonPath, gradient: faceGradient, start: CGPoint(x: 110, y: 789), end: CGPoint(x: 1144, y: 495))
+        fillGlow(cg, path: ribbonPath, gradient: skyGradient, tx: 766, ty: 841, degrees: 34, sx: 326, sy: 126)
+        fillGlow(cg, path: ribbonPath, gradient: edgeGradient, tx: 521, ty: 463, degrees: 42, sx: 240, sy: 98)
+        fillGlow(cg, path: ribbonPath, gradient: glintGradient, tx: 649, ty: 628, degrees: 36, sx: 282, sy: 126)
+        cg.restoreGState()
+
+        cg.restoreGState()
+    }
+
+    var body: some View {
+        Canvas(opaque: false, colorMode: .nonLinear, rendersAsynchronously: false) { context, size in
+            context.withCGContext { cg in
+                Self.draw(in: cg, rect: CGRect(origin: .zero, size: size))
+            }
+        }
+        .aspectRatio(Self.intrinsicSize, contentMode: .fit)
+    }
+}
+
 // MARK: - Editorial Badges
 
 struct NXVerifiedBadge: View {

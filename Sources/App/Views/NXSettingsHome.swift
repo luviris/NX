@@ -22,8 +22,8 @@ struct SettingsView: View {
                 if searching {
                     let results = NXSetting.search(query)
                     if results.isEmpty {
-                        ContentUnavailableView("没有找到相关设置", systemImage: "magnifyingglass",
-                                               description: Text("试试“画质”“翻译”或“剪贴板”"))
+                        NXUnavailableView("没有找到相关设置", systemImage: "magnifyingglass",
+                                          description: Text("试试“画质”“翻译”或“剪贴板”"))
                             .listRowBackground(Color.clear)
                     } else {
                         ForEach(results) { item in
@@ -82,12 +82,12 @@ struct SettingsView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
             }
-            .onChange(of: settings.activeAccountID) { _, _ in
+            .nxOnChange(of: settings.activeAccountID) { _, _ in
                 confirmPreview = false
                 query = ""
                 path.removeAll()
             }
-            .onChange(of: settings.hasWebDraft) { _, _ in confirmPreview = false }
+            .nxOnChange(of: settings.hasWebDraft) { _, _ in confirmPreview = false }
             .navigationDestination(for: NXSetting.self) { item in
                 if item == item.page {
                     destination(item)
@@ -117,7 +117,15 @@ struct SettingsView: View {
                     Text(settings.activeAccount.name)
                         .font(.headline)
                         .lineLimit(2)
-                    Text(settings.accounts.count == 1 ? "当前账号 · 管理账号" : "切换与管理账号 · 共 \(settings.accounts.count) 个")
+                    Group {
+                        if !AppSettingsStore.supportsMultiAccountContainers {
+                            Text("默认容器 · 多账号需 iOS 17+")
+                        } else if settings.accounts.count == 1 {
+                            Text("当前账号 · 管理账号")
+                        } else {
+                            Text("切换与管理账号 · 共 \(settings.accounts.count) 个")
+                        }
+                    }
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -207,7 +215,9 @@ struct SettingsView: View {
             case .bottomBar: return "精简栏"
             }
         case .links: return options.openExternalLinksInShieldBrowser ? "防跳浏览器" : "系统浏览器"
-        case .proxy: return settings.proxy.isEnabled ? settings.proxy.type.rawValue : "直连"
+        case .proxy:
+            guard ProxyManager.isSupported else { return String(localized: "仅 iOS 17+") }
+            return settings.proxy.isEnabled ? settings.proxy.type.rawValue : "直连"
         case .maintenance: return "v" + NXBuildInfo.version
         default: return ""
         }

@@ -702,28 +702,28 @@ struct NativeVideoPlayerView: View {
                 tearDownPlayer()
             }
         }
-        .onChange(of: request.id) { _, _ in savePrompt = nil }
-        .onChange(of: settings.activeAccountID) { _, _ in savePrompt = nil }
-        .onChange(of: settings.reader.repeatVideo) { _, repeatVideo in
+        .nxOnChange(of: request.id) { _, _ in savePrompt = nil }
+        .nxOnChange(of: settings.activeAccountID) { _, _ in savePrompt = nil }
+        .nxOnChange(of: settings.reader.repeatVideo) { _, repeatVideo in
             player?.actionAtItemEnd = repeatVideo ? .none : .pause
             if showTopControls { scheduleAutoHideIfPlaying() }
         }
-        .onChange(of: savePrompt != nil) { _, presented in
+        .nxOnChange(of: savePrompt != nil) { _, presented in
             if presented { autoHideTask?.cancel() }
             else if showTopControls { scheduleAutoHideIfPlaying() }
         }
-        .onChange(of: showGoogleDriveSettings) { _, presented in
+        .nxOnChange(of: showGoogleDriveSettings) { _, presented in
             if presented { autoHideTask?.cancel() }
             else if showTopControls { scheduleAutoHideIfPlaying() }
         }
-        .onChange(of: showTransferHistory) { _, presented in
+        .nxOnChange(of: showTransferHistory) { _, presented in
             if presented { autoHideTask?.cancel() }
             else if showTopControls { scheduleAutoHideIfPlaying() }
         }
         .videoSaveConfirmation($savePrompt, confirm: confirmVideoSave)
         .sheet(isPresented: $showGoogleDriveSettings) {
             GoogleDriveSettingsView(settings: settings, showDismissButton: true)
-                .presentationCornerRadius(24)
+                .nxPresentationCornerRadius(24)
         }
         .sheet(isPresented: $showTransferHistory) {
             TransferHistoryView(
@@ -734,7 +734,7 @@ struct NativeVideoPlayerView: View {
                     showGoogleDriveSettings = true
                 }
             )
-            .presentationCornerRadius(24)
+            .nxPresentationCornerRadius(24)
         }
     }
 

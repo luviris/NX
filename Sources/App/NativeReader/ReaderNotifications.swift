@@ -76,7 +76,7 @@ struct ReaderNoticeList: View {
     var body: some View {
         LazyVStack(alignment: .leading, spacing: 0) {
             if items.isEmpty && showEmpty {
-                ContentUnavailableView("暂无此类通知", systemImage: "bell")
+                NXUnavailableView("暂无此类通知", systemImage: "bell")
                     .padding(.top, 32)
             }
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in

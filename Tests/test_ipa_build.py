@@ -103,7 +103,7 @@ class IPABuildTests(unittest.TestCase):
         return ext_dir
 
     def test_compiled_info_and_extensions_must_match_the_project(self):
-        self.assertEqual(self.project.minimum_os, "17.0")
+        self.assertEqual(self.project.minimum_os, "16.0")
         bundle_id = "org.example.nx"
         app_info = {
             "CFBundleDisplayName": self.project.display_name,
@@ -165,6 +165,9 @@ class IPABuildTests(unittest.TestCase):
         self.assertIn("Extensions/SafariExtension/Resources/*.js", workflow)
         self.assertEqual(workflow.count("bash .github/scripts/build-ipa.sh"), 1)
         self.assertNotIn("github.ref == 'refs/heads/main'", workflow)
+        self.assertIn("paths-ignore:", workflow)
+        self.assertIn("'**.md'", workflow)
+        self.assertIn("'docs/**'", workflow)
 
 
 if __name__ == "__main__":

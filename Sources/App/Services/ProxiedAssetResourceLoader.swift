@@ -55,9 +55,7 @@ private final class ProxyStreamSessionHub: NSObject, URLSessionDataDelegate {
             config.httpCookieAcceptPolicy = .never
             config.httpShouldSetCookies = false
             config.httpMaximumConnectionsPerHost = 6
-            if let proxy = ProxyManager.buildConfiguration(from: proxySettings, password: proxyPassword) {
-                config.proxyConfigurations = [proxy]
-            }
+            ProxyManager.apply(to: config, settings: proxySettings, password: proxyPassword)
             let created = URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
             session = created
             proxySignature = sig

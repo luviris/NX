@@ -67,7 +67,7 @@ struct ReaderInteractionPresenter: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .onChange(of: request?.id) { _, _ in
+            .nxOnChange(of: request?.id) { _, _ in
                 guard let request else { return }
                 if request.action == .repost {
                     repostChoice = request
@@ -376,6 +376,13 @@ struct ReaderComposer: View {
 
                 Divider()
                 composerToolbar
+                    .nxMediaPicker(
+                        isPresented: $showPhotoPicker,
+                        selection: $selectedPhotoItems,
+                        onLegacyPick: { providers in
+                            Task { await loadLegacyPickedMedia(providers) }
+                        }
+                    )
             }
             .navigationTitle(navTitle)
             .navigationBarTitleDisplayMode(.inline)
@@ -407,13 +414,7 @@ struct ReaderComposer: View {
                 }
             }
             .interactiveDismissDisabled(publishing)
-            .photosPicker(
-                isPresented: $showPhotoPicker,
-                selection: $selectedPhotoItems,
-                maxSelectionCount: 4,
-                matching: .any(of: [.images, .videos])
-            )
-            .onChange(of: selectedPhotoItems) { _, items in
+            .nxOnChange(of: selectedPhotoItems) { _, items in
                 guard !items.isEmpty else { return }
                 Task { await loadPickedMedia(items) }
             }
@@ -873,6 +874,10 @@ struct ReaderComposer: View {
                 if loaded.count >= 4 { break }
             }
         }
+        applyLoadedAttachments(loaded)
+    }
+
+    private func applyLoadedAttachments(_ loaded: [ReaderComposerAttachment]) {
         guard !loaded.isEmpty, segments.indices.contains(activeSegmentIndex) else { return }
         segments[activeSegmentIndex].pollEnabled = false
         if loaded.first?.isVideo == true {
@@ -880,6 +885,88 @@ struct ReaderComposer: View {
         } else {
             let existing = segments[activeSegmentIndex].attachments.filter { !$0.isVideo }
             segments[activeSegmentIndex].attachments = Array((existing + loaded).prefix(4))
+        }
+    }
+
+    private func loadLegacyPickedMedia(_ providers: [NSItemProvider]) async {
+        guard !providers.isEmpty, segments.indices.contains(activeSegmentIndex) else { return }
+        var loaded = [ReaderComposerAttachment]()
+        let maxVideoBytes: Int64 = 64 * 1024 * 1024
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier)
+                || provider.hasItemConformingToTypeIdentifier(UTType.video.identifier) {
+                let typeID = provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier)
+                    ? UTType.movie.identifier
+                    : UTType.video.identifier
+                if let fileURL = await Self.copyLegacyFileRepresentation(from: provider, typeIdentifier: typeID) {
+                    let size = ((try? FileManager.default.attributesOfItem(atPath: fileURL.path))?[.size] as? NSNumber)?.int64Value ?? 0
+                    if size <= 0 || size > maxVideoBytes {
+                        try? FileManager.default.removeItem(at: fileURL)
+                        if size > maxVideoBytes {
+                            errorMessage = "所选视频超过 64 MB，请裁剪后再上传。"
+                        }
+                        break
+                    }
+                    let result: (Data?, UIImage?) = await Task.detached(priority: .userInitiated) {
+                        defer { try? FileManager.default.removeItem(at: fileURL) }
+                        let data = try? Data(contentsOf: fileURL)
+                        let asset = AVURLAsset(url: fileURL)
+                        let gen = AVAssetImageGenerator(asset: asset)
+                        gen.appliesPreferredTrackTransform = true
+                        gen.maximumSize = CGSize(width: 330, height: 330)
+                        let cg = try? gen.copyCGImage(at: .zero, actualTime: nil)
+                        let thumb = cg.map { UIImage(cgImage: $0) }
+                        return (data, thumb)
+                    }.value
+                    if let videoData = result.0, !videoData.isEmpty {
+                        loaded = [ReaderComposerAttachment(data: videoData, mimeType: "video/mp4", isVideo: true, thumbnail: result.1)]
+                    }
+                }
+                break
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier),
+                      let rawData = await Self.loadLegacyDataRepresentation(from: provider, typeIdentifier: UTType.image.identifier),
+                      !rawData.isEmpty {
+                let processed = await Task.detached(priority: .userInitiated) {
+                    Self.downsamplePickedImage(data: rawData)
+                }.value
+                loaded.append(ReaderComposerAttachment(
+                    data: processed.uploadData,
+                    mimeType: "image/jpeg",
+                    isVideo: false,
+                    thumbnail: processed.thumbnail
+                ))
+                if loaded.count >= 4 { break }
+            }
+        }
+        applyLoadedAttachments(loaded)
+    }
+
+    private static func copyLegacyFileRepresentation(from provider: NSItemProvider, typeIdentifier: String) async -> URL? {
+        await withCheckedContinuation { continuation in
+            provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { url, _ in
+                guard let url else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let ext = url.pathExtension.isEmpty ? "mp4" : url.pathExtension
+                let dest = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("nx-picked-\(UUID().uuidString).\(ext)")
+                do {
+                    try? FileManager.default.removeItem(at: dest)
+                    try FileManager.default.copyItem(at: url, to: dest)
+                    continuation.resume(returning: dest)
+                } catch {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    private static func loadLegacyDataRepresentation(from provider: NSItemProvider, typeIdentifier: String) async -> Data? {
+        await withCheckedContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: typeIdentifier) { data, _ in
+                continuation.resume(returning: data)
+            }
         }
     }
 
@@ -935,6 +1022,71 @@ struct ReaderComposer: View {
             }
         } catch {
             errorMessage = (error as? ReaderWriteError)?.message ?? "发布失败，草稿已保留。"
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func nxMediaPicker(
+        isPresented: Binding<Bool>,
+        selection: Binding<[PhotosPickerItem]>,
+        onLegacyPick: @escaping ([NSItemProvider]) -> Void
+    ) -> some View {
+        if #available(iOS 17.0, *) {
+            self.photosPicker(
+                isPresented: isPresented,
+                selection: selection,
+                maxSelectionCount: 4,
+                matching: .any(of: [.images, .videos])
+            )
+        } else {
+            self.sheet(isPresented: isPresented) {
+                LegacyMediaPickerSheet(isPresented: isPresented, onPick: onLegacyPick)
+                    .ignoresSafeArea()
+            }
+        }
+    }
+}
+
+private struct LegacyMediaPickerSheet: UIViewControllerRepresentable {
+    @Binding var isPresented: Bool
+    let onPick: ([NSItemProvider]) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isPresented: $isPresented, onPick: onPick)
+    }
+
+    func makeUIViewController(context: Context) -> PHPickerViewController {
+        var config = PHPickerConfiguration()
+        config.selectionLimit = 4
+        config.filter = .any(of: [.images, .videos])
+        config.preferredAssetRepresentationMode = .current
+        let picker = PHPickerViewController(configuration: config)
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: PHPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        private let isPresented: Binding<Bool>
+        private let onPick: ([NSItemProvider]) -> Void
+        private var finished = false
+
+        init(isPresented: Binding<Bool>, onPick: @escaping ([NSItemProvider]) -> Void) {
+            self.isPresented = isPresented
+            self.onPick = onPick
+        }
+
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            guard !finished else { return }
+            finished = true
+            isPresented.wrappedValue = false
+            let providers = results.map(\.itemProvider)
+            if !providers.isEmpty {
+                onPick(providers)
+            }
         }
     }
 }

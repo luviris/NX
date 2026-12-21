@@ -491,9 +491,7 @@ final class BackgroundTransferManager: NSObject, URLSessionDownloadDelegate, URL
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
         config.httpCookieStorage = nil
-        if let proxy = ProxyManager.buildConfiguration(from: proxySettings, password: proxyPassword) {
-            config.proxyConfigurations = [proxy]
-        }
+        ProxyManager.apply(to: config, settings: proxySettings, password: proxyPassword)
         return URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }
 
@@ -740,9 +738,7 @@ final class BackgroundTransferManager: NSObject, URLSessionDownloadDelegate, URL
             resolved = existing
         } else {
             let config = sessionConfiguration(identifier: identifier)
-            if let proxy = ProxyManager.buildConfiguration(from: proxySettings, password: proxyPassword) {
-                config.proxyConfigurations = [proxy]
-            }
+            ProxyManager.apply(to: config, settings: proxySettings, password: proxyPassword)
             let created = URLSession(configuration: config, delegate: self, delegateQueue: nil)
             sessionsByIdentifier[identifier] = created
             resolved = created

@@ -233,7 +233,7 @@ enum OptimizationRegressionTests {
     private static func webFlowProfiles() {
         let flow = "/i/flow/uls_content_and_app_language_selector"
         let home = URL(string: "https://x.com/home")!
-        for version in ["17.0", "26.3.1"] {
+        for version in ["16.0", "17.0", "26.3.1"] {
             var phone = XWebUserAgent(systemVersion: version, isPad: false)
             var pad = XWebUserAgent(systemVersion: version, isPad: true)
             let mobile = phone.value(for: home)

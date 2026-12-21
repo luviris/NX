@@ -2958,6 +2958,210 @@
           }
         }
       }
+    },
+    "应用内内置代理仅支持 iOS 17 及以上系统": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Built-in proxy requires iOS 17 or later"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "应用内内置代理仅支持 iOS 17 及以上系统"
+          }
+        }
+      }
+    },
+    "iOS 16 系统未提供应用内代理接口，请直接在系统设置中配置代理或使用 VPN。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iOS 16 does not support per-app proxy APIs. Configure a system proxy or VPN in iOS Settings instead."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iOS 16 系统未提供应用内代理接口，请直接在系统设置中配置代理或使用 VPN。"
+          }
+        }
+      }
+    },
+    "当前网络模式": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Network Mode"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前网络模式"
+          }
+        }
+      }
+    },
+    "跟随系统": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "System Default"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跟随系统"
+          }
+        }
+      }
+    },
+    "多账号独立容器仅支持 iOS 17 及以上系统": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Multi-account containers require iOS 17 or later"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "多账号独立容器仅支持 iOS 17 及以上系统"
+          }
+        }
+      }
+    },
+    "iOS 16 系统不支持按账号隔离 WebKit 数据容器，当前将使用默认容器，登录与阅读功能不受影响。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iOS 16 does not support isolated WebKit data containers per account. The default container will be used; sign-in and reading continue normally."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iOS 16 系统不支持按账号隔离 WebKit 数据容器，当前将使用默认容器，登录与阅读功能不受影响。"
+          }
+        }
+      }
+    },
+    "默认容器 · 多账号需 iOS 17+": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Default Container · Multi-account requires iOS 17+"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认容器 · 多账号需 iOS 17+"
+          }
+        }
+      }
+    },
+    "仅 iOS 17+": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iOS 17+ Only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅 iOS 17+"
+          }
+        }
+      }
+    },
+    "没有找到“%@”的结果": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Results for \"%@\""
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有找到“%@”的结果"
+          }
+        }
+      }
+    },
+    "请检查拼写或尝试其他关键词。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check the spelling or try a new search."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请检查拼写或尝试其他关键词。"
+          }
+        }
+      }
+    },
+    "没有结果": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Results"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有结果"
+          }
+        }
+      }
+    },
+    "应用内内置代理仅支持 iOS 17 及以上系统；当前系统请直接使用系统代理或 VPN。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Built-in proxy requires iOS 17 or later. Configure a system proxy or VPN in iOS Settings instead."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "应用内内置代理仅支持 iOS 17 及以上系统；当前系统请直接使用系统代理或 VPN。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

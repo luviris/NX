@@ -216,10 +216,10 @@ private struct LiveReaderPreview: View {
         .environment(\.readerClipboardDetectionEnabled, model.clipboardDetectionEnabled)
         .sheet(item: $model.activeShieldRequest) { request in
             ExternalVideoBrowserView(request: request, settings: model.settings)
-                .presentationCornerRadius(24)
+                .nxPresentationCornerRadius(24)
         }
         .task { await model.reconcileTransfers(active: scenePhase == .active) }
-        .onChange(of: scenePhase) { _, phase in
+        .nxOnChange(of: scenePhase) { _, phase in
             if phase == .active {
                 Task { await model.reconcileTransfers(active: true) }
             } else if phase == .background {
@@ -246,7 +246,7 @@ private struct WebRoot: View {
             .tint(settings.enhancements.themeAccent.color)
             .preferredColorScheme(settings.enhancements.colorSchemePreference.colorScheme)
             .task { await reconcileTransfers() }
-            .onChange(of: scenePhase) { _, phase in
+            .nxOnChange(of: scenePhase) { _, phase in
                 if phase == .active {
                     Task { await reconcileTransfers() }
                 } else if phase == .background {

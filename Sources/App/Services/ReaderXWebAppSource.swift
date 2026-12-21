@@ -399,7 +399,7 @@ private struct ReaderTransfersSheetHost: View {
         )
         .sheet(isPresented: $showDriveSettings) {
             GoogleDriveSettingsView(settings: settings, showDismissButton: true)
-                .presentationCornerRadius(24)
+                .nxPresentationCornerRadius(24)
         }
     }
 }
@@ -505,9 +505,7 @@ private final class ReaderProxySessionBox: @unchecked Sendable {
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 30
-        if let proxyConfig = ProxyManager.buildConfiguration(from: proxy, password: password) {
-            config.proxyConfigurations = [proxyConfig]
-        }
+        ProxyManager.apply(to: config, settings: proxy, password: password)
         return URLSession(configuration: config)
     }
 }
@@ -987,7 +985,10 @@ final class ReaderXWebLiveModel: ObservableObject {
     }
 
     var accountSummaries: [ReaderAccountSummary] {
-        settings.accounts.map { account in
+        let visibleAccounts = AppSettingsStore.supportsMultiAccountContainers
+            ? settings.accounts
+            : [settings.activeAccount]
+        return visibleAccounts.map { account in
             ReaderAccountSummary(
                 id: account.id.uuidString,
                 name: account.name,

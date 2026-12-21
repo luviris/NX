@@ -349,7 +349,7 @@ struct ReaderPreview: View {
                     toggleWatchLater: toggleWatchLater,
                     isWatchLater: isWatchLater,
                     authorNote: authorNote, saveAuthorNote: saveAuthorNote).id(session)
-            .onChange(of: accountSwitchToken) { _, _ in
+            .nxOnChange(of: accountSwitchToken) { _, _ in
                 session = UUID()
             }
             .environment(\.readerSettingsSheet, settingsSheet)
@@ -605,22 +605,22 @@ private struct ReaderShell: View {
         }
         .background(keyboardShortcutsLayer)
         .tint(currentStyle.tint)
-        .sensoryFeedback(.selection, trigger: tab)
-        .sensoryFeedback(.selection, trigger: store.saved)
-        .onChange(of: contentFilter) { _, next in store.updateContentFilter(next) }
-        .onChange(of: autoTranslateConfig) { _, next in store.autoTranslateConfig = next }
+        .nxSelectionFeedback(trigger: tab)
+        .nxSelectionFeedback(trigger: store.saved)
+        .nxOnChange(of: contentFilter) { _, next in store.updateContentFilter(next) }
+        .nxOnChange(of: autoTranslateConfig) { _, next in store.autoTranslateConfig = next }
         .onReceive(NotificationCenter.default.publisher(for: .nxNetworkRestored)) { _ in
             Task { await store.handleNetworkRestored() }
         }
-        .onChange(of: videoQuality) { _, next in playback.updateQualityPreference(next) }
-        .onChange(of: playbackOptions) { _, next in playback.updateOptions(next) }
-        .onChange(of: tab) { _, _ in playback.stopInline() }
-        .onChange(of: store.generation) { _, _ in
+        .nxOnChange(of: videoQuality) { _, next in playback.updateQualityPreference(next) }
+        .nxOnChange(of: playbackOptions) { _, next in playback.updateOptions(next) }
+        .nxOnChange(of: tab) { _, _ in playback.stopInline() }
+        .nxOnChange(of: store.generation) { _, _ in
             playback.stop()
             padSelectedPostID = nil
             padSelectedList = nil
         }
-        .onChange(of: scenePhase) { _, phase in
+        .nxOnChange(of: scenePhase) { _, phase in
             playback.setActive(phase == .active)
             if phase == .active {
                 detectClipboardLinkOnLaunchIfNeeded()
@@ -657,7 +657,7 @@ private struct ReaderShell: View {
             clipboardTask?.cancel()
             clipboardTask = nil
         }
-        .onChange(of: clipboardDetectionEnabled) { _, enabled in
+        .nxOnChange(of: clipboardDetectionEnabled) { _, enabled in
             if !enabled {
                 clipboardTask?.cancel()
                 clipboardTask = nil
@@ -996,7 +996,7 @@ private struct ReaderShell: View {
                 }
             }
         }
-        .onChange(of: showPadAppearance || showPadHistory || showPadSnapshots || showPadLibrary || showPadSettings) { _, showing in
+        .nxOnChange(of: showPadAppearance || showPadHistory || showPadSnapshots || showPadLibrary || showPadSettings) { _, showing in
             if showing { playback.stopInline() }
         }
         .sheet(isPresented: $showPadAppearance) {
@@ -1018,7 +1018,7 @@ private struct ReaderShell: View {
                 }, {
                     padSnapshotsAfterSettings = true
                 })
-                .presentationCornerRadius(24)
+                .nxPresentationCornerRadius(24)
             }
         }
         .sheet(isPresented: $showPadLibrary) {
@@ -1027,7 +1027,7 @@ private struct ReaderShell: View {
                     showPadLibrary = false
                     NotificationCenter.default.post(name: .nxRouteURL, object: url)
                 }
-                .presentationCornerRadius(24)
+                .nxPresentationCornerRadius(24)
             }
         }
         .sheet(isPresented: $showPadHistory) {
@@ -1036,7 +1036,7 @@ private struct ReaderShell: View {
                     showPadHistory = false
                     NotificationCenter.default.post(name: .nxRouteURL, object: url)
                 }
-                .presentationCornerRadius(24)
+                .nxPresentationCornerRadius(24)
             }
         }
         .sheet(isPresented: $showPadSnapshots) {
@@ -1046,7 +1046,7 @@ private struct ReaderShell: View {
                     NotificationCenter.default.post(name: .nxRouteURL, object: url)
                 }
                 .presentationDetents([.large, .medium])
-                .presentationCornerRadius(24)
+                .nxPresentationCornerRadius(24)
             }
         }
     }
@@ -1559,7 +1559,7 @@ private struct ReaderStack: View {
                 }, {
                     snapshotsAfterSettings = true
                 })
-                .presentationCornerRadius(24)
+                .nxPresentationCornerRadius(24)
             }
         }
         .sheet(isPresented: $showLibrary) {
@@ -1568,7 +1568,7 @@ private struct ReaderStack: View {
                     showLibrary = false
                     routeURL(url)
                 }
-                .presentationCornerRadius(24)
+                .nxPresentationCornerRadius(24)
             }
         }
         .sheet(isPresented: $showHistory) {
@@ -1577,7 +1577,7 @@ private struct ReaderStack: View {
                     showHistory = false
                     routeURL(url)
                 }
-                .presentationCornerRadius(24)
+                .nxPresentationCornerRadius(24)
             }
         }
         .sheet(isPresented: $showSnapshots) {
@@ -1587,13 +1587,13 @@ private struct ReaderStack: View {
                     routeURL(url)
                 }
                 .presentationDetents([.large, .medium])
-                .presentationCornerRadius(24)
+                .nxPresentationCornerRadius(24)
             }
         }
         .sheet(isPresented: $showTransfers) {
             if let transfersSheet {
                 transfersSheet()
-                    .presentationCornerRadius(24)
+                    .nxPresentationCornerRadius(24)
             }
         }
         .sheet(isPresented: $showSignIn, onDismiss: {
@@ -1607,12 +1607,12 @@ private struct ReaderStack: View {
                 signInSheet {
                     recoverAfterSignIn = true
                 }
-                .presentationCornerRadius(24)
+                .nxPresentationCornerRadius(24)
             }
         }
-        .onChange(of: store.lane) { _, _ in playback.stopInline() }
-        .onChange(of: path) { _, _ in playback.stopInline() }
-        .onChange(of: request != nil || showAppSettings || showLibrary || showHistory || showSnapshots || showSignIn || showTransfers) { _, showing in if showing { playback.stopInline() } }
+        .nxOnChange(of: store.lane) { _, _ in playback.stopInline() }
+        .nxOnChange(of: path) { _, _ in playback.stopInline() }
+        .nxOnChange(of: request != nil || showAppSettings || showLibrary || showHistory || showSnapshots || showSignIn || showTransfers) { _, showing in if showing { playback.stopInline() } }
         .onDisappear { playback.stopInline() }
     }
 }
@@ -1819,7 +1819,7 @@ private struct ReaderHome: View {
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
-            .sensoryFeedback(.selection, trigger: store.lane)
+            .nxSelectionFeedback(trigger: store.lane)
             .overlay(alignment: .top) {
                 VStack(spacing: 8) {
                     if isNetworkLane && !currentState.entries.isEmpty && currentState.newCount > 0 {
@@ -1905,14 +1905,14 @@ private struct ReaderHome: View {
         .onReceive(NotificationCenter.default.publisher(for: .nxKeyboardCommand)) { note in
             if let raw = note.object as? String { handleKeyboardCommand(raw) }
         }
-        .onChange(of: composing || showDiagnostics) { _, showing in
+        .nxOnChange(of: composing || showDiagnostics) { _, showing in
             if showing { actions.playback?.stopInline() }
         }
         .task { await observeNetwork() }
         .task(id: online ? visibleFeed : nil) {
             await checkWhileReading(online ? visibleFeed : nil)
         }
-        .onChange(of: store.lane) { _, _ in
+        .nxOnChange(of: store.lane) { _, _ in
             keyboardCursorIndex = 0
         }
         .sheet(isPresented: $showDiagnostics, onDismiss: {
@@ -1936,7 +1936,7 @@ private struct ReaderHome: View {
                 )
             }
         }
-        .onChange(of: currentState.failure) { _, failure in
+        .nxOnChange(of: currentState.failure) { _, failure in
             if failure == .sample { failureArmed = false }
         }
         .alert("切换到网页版（兜底）？", isPresented: $confirmExit) {
@@ -1962,7 +1962,7 @@ private struct ReaderHome: View {
                            active: store.lane == column, scrollRequest: scrollRequests[column] ?? 0)
         } else if network && state.entries.isEmpty {
             if let failure = state.failure {
-                ContentUnavailableView {
+                NXUnavailableView {
                     Label(failure.message, systemImage: failure.needsSignIn ? "person.crop.circle.badge.exclamationmark" : "exclamationmark.circle")
                 } actions: {
                     if failure.needsSignIn, let openSignIn = actions.openSignIn {
@@ -1991,7 +1991,7 @@ private struct ReaderHome: View {
                 }
             } else if state.hasLoaded {
                 ScrollView {
-                    ContentUnavailableView {
+                    NXUnavailableView {
                         Label("暂时没有帖子", systemImage: "text.bubble")
                     } actions: { Button("刷新") { Task { await store.refresh(column) } } }
                     .padding(.top, 80)
@@ -2001,7 +2001,7 @@ private struct ReaderHome: View {
                 Button("加载时间线") { Task { await store.start(column) } }
             }
         } else if network && !state.entries.isEmpty && store.filteredEntries(in: column).isEmpty {
-            ContentUnavailableView {
+            NXUnavailableView {
                 Label("当前筛选条件下暂无显示帖子", systemImage: "line.3.horizontal.decrease.circle")
             } description: {
                 Text("已加载 \(state.entries.count) 条动态，均被当前阅读筛选或屏蔽规则隐藏。")
@@ -2016,7 +2016,7 @@ private struct ReaderHome: View {
             }
             .accessibilityIdentifier("reader.filteredEmpty")
         } else if column == .saved && store.saved.isEmpty {
-            ContentUnavailableView("暂无本地收藏", systemImage: "star",
+            NXUnavailableView("暂无本地收藏", systemImage: "star",
                                    description: Text("点帖子下方的星标，保存到本机。"))
         } else {
             ReaderList(
@@ -2191,11 +2191,12 @@ private struct ReaderHome: View {
                 Button { showDiagnostics = true } label: { Label("阅读诊断", systemImage: "waveform.path.ecg") }
                 Button { confirmExit = true } label: { Label("网页版（兜底）", systemImage: "safari") }
             } label: {
-                HStack(spacing: 2) {
-                    Text("NX").font(.system(size: 21, weight: .black, design: .rounded)).italic()
-                        .tracking(-1).foregroundStyle(actions.style.accent.color)
+                HStack(spacing: 3) {
+                    NXBrandMarkView()
+                        .frame(width: 34, height: 16)
+                        .accessibilityHidden(true)
                     Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.secondary)
                 }.frame(minWidth: 46, minHeight: 46).contentShape(Rectangle())
             }
             .accessibilityLabel("NX 菜单").accessibilityIdentifier("reader.options")
@@ -2617,7 +2618,7 @@ private struct NXListManagerSheet: View {
                         Text("正在读取你的 X 列表…").foregroundStyle(.secondary)
                     }
                 } else if store.availableLists.isEmpty {
-                    ContentUnavailableView("暂无可固定的 X 列表", systemImage: "list.bullet.rectangle",
+                    NXUnavailableView("暂无可固定的 X 列表", systemImage: "list.bullet.rectangle",
                                            description: Text("在 X 创建或关注列表后，可在此将其固定到首页顶部。"))
                 } else {
                     Section("固定到首页顶部（最多 8 个）") {
@@ -2684,6 +2685,6 @@ private struct NXDirectMessagesSheet: View {
                 ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
             }
         }
-        .presentationCornerRadius(24)
+        .nxPresentationCornerRadius(24)
     }
 }

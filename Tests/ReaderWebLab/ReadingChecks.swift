@@ -128,6 +128,9 @@ enum ReadingChecks {
         let photoChecks = await runPhotoZoomCheck(in: host)
         for (k, v) in photoChecks { result[k] = v }
 
+        let brandChecks = await runBrandMarkMenuCheck(in: host)
+        for (k, v) in brandChecks { result[k] = v }
+
         return result
     }
 
@@ -394,6 +397,82 @@ enum ReadingChecks {
         out["imageDoubleTapZoom"] = await wait { scrollView.zoomScale > 1.05 && isZoomed }
         coordinator.handleDoubleTap(doubleTap)
         out["imageDoubleTapReset"] = await wait { abs(scrollView.zoomScale - 1.0) < 0.02 && !isZoomed }
+        return out
+    }
+
+    private static func runBrandMarkMenuCheck(in host: UIViewController) async -> [String: Bool] {
+        var out = [String: Bool]()
+        struct ProbeBrandMenu: View {
+            var body: some View {
+                ZStack {
+                    Color.white
+                    Menu {
+                        Button("应用设置") {}
+                    } label: {
+                        HStack(spacing: 3) {
+                            NXBrandMarkView()
+                                .frame(width: 34, height: 16)
+                                .accessibilityHidden(true)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(Color.secondary)
+                        }
+                        .frame(minWidth: 46, minHeight: 46)
+                    }
+                    .accessibilityLabel("NX 菜单")
+                    .accessibilityIdentifier("reader.options")
+                }
+                .frame(width: 80, height: 60)
+            }
+        }
+        let vc = UIHostingController(rootView: ProbeBrandMenu())
+        host.addChild(vc)
+        vc.view.frame = CGRect(x: 0, y: 0, width: 80, height: 60)
+        vc.view.backgroundColor = .white
+        host.view.addSubview(vc.view)
+        vc.didMove(toParent: host)
+        defer {
+            vc.willMove(toParent: nil)
+            vc.view.removeFromSuperview()
+            vc.removeFromParent()
+        }
+        _ = await wait {
+            vc.view.setNeedsLayout()
+            vc.view.layoutIfNeeded()
+            return hasAccessibilityElement(in: vc.view, identifier: "reader.options", label: "NX 菜单")
+        }
+        let renderer = ImageRenderer(content: NXBrandMarkView().frame(width: 68, height: 32))
+        renderer.scale = 2
+        var hasTopRightAqua = false
+        var hasDeepBlue = false
+        if let cgImage = renderer.cgImage,
+           let cs = CGColorSpace(name: CGColorSpace.sRGB) {
+            let width = cgImage.width
+            let height = cgImage.height
+            var bytes = [UInt8](repeating: 0, count: width * height * 4)
+            if let ctx = CGContext(
+                data: &bytes, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: width * 4, space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) {
+                ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+                for y in 0..<height {
+                    for x in 0..<width {
+                        let idx = (y * width + x) * 4
+                        let r = Int(bytes[idx]), g = Int(bytes[idx + 1]), b = Int(bytes[idx + 2]), a = Int(bytes[idx + 3])
+                        guard a >= 200 else { continue }
+                        if x > width / 2 && y < height / 2 && g >= 200 && b >= 200 && r <= 170 {
+                            hasTopRightAqua = true
+                        }
+                        if b >= 170 && g <= 150 && r <= 95 {
+                            hasDeepBlue = true
+                        }
+                    }
+                }
+            }
+        }
+        out["brandMarkRendersAquaRibbon"] = hasTopRightAqua && hasDeepBlue
+        out["brandMenuAccessibility"] = hasAccessibilityElement(in: vc.view, identifier: "reader.options", label: "NX 菜单")
         return out
     }
 

@@ -592,9 +592,7 @@ enum MediaSaver {
         config.httpCookieStorage = nil
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 600
-        if let proxy = ProxyManager.buildConfiguration(from: settings.proxy, password: settings.proxyPassword) {
-            config.proxyConfigurations = [proxy]
-        }
+        ProxyManager.apply(to: config, settings: settings.proxy, password: settings.proxyPassword)
         let delegate = ScopedMediaDownloadDelegate(originalURL: url, credentials: credentials)
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }

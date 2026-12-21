@@ -202,10 +202,10 @@ struct FreeTranslationPageButton: View {
                                     Text("第 \(i + 1) 段").tag(i)
                                 }
                             }
-                            .onChange(of: part) { _, _ in failed = false }
+                            .nxOnChange(of: part) { _, _ in failed = false }
                         }
                         if failed || !parts.indices.contains(part) {
-                            ContentUnavailableView(unavailableTitle, systemImage: "network.slash")
+                            NXUnavailableView(unavailableTitle, systemImage: "network.slash")
                             Button("重新加载") { failed = false }
                         } else if let url = fallbackURL(for: parts[part]) {
                             FreeTranslationWebPage(url: url, settings: settings, failed: $failed)

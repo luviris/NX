@@ -96,7 +96,7 @@ struct ContentView: View {
                     snapshotsAfterSettings = true
                 }
             )
-            .presentationCornerRadius(24)
+            .nxPresentationCornerRadius(24)
         }
         .sheet(isPresented: $showLibrary) {
             NXLibraryView(settings: settings, browser: webController)
@@ -122,7 +122,7 @@ struct ContentView: View {
             .onAppear {
                 webController.syncCurrentPageToHistory()
             }
-            .presentationCornerRadius(24)
+            .nxPresentationCornerRadius(24)
         }
         .sheet(isPresented: $showRefreshSnapshot) {
             WebRefreshSnapshotSheetView(
@@ -137,11 +137,11 @@ struct ContentView: View {
                 }
             )
             .presentationDetents([.large, .medium])
-            .presentationCornerRadius(24)
+            .nxPresentationCornerRadius(24)
         }
         .sheet(isPresented: $showGoogleDriveSettings) {
             GoogleDriveSettingsView(settings: settings, showDismissButton: true)
-                .presentationCornerRadius(24)
+                .nxPresentationCornerRadius(24)
         }
         .sheet(isPresented: $showTransferHistory, onDismiss: {
             if googleDriveAfterTransfers {
@@ -157,7 +157,7 @@ struct ContentView: View {
                     showTransferHistory = false
                 }
             )
-            .presentationCornerRadius(24)
+            .nxPresentationCornerRadius(24)
         }
         .sheet(isPresented: $showTabBarEditor) {
             NavigationStack {
@@ -169,12 +169,12 @@ struct ContentView: View {
                         }
                     }
             }
-            .presentationCornerRadius(24)
+            .nxPresentationCornerRadius(24)
         }
         .onOpenURL { url in
             handleIncomingDeepLink(url)
         }
-        .onChange(of: settings.activeAccountID) { _, _ in
+        .nxOnChange(of: settings.activeAccountID) { _, _ in
             pendingDetailAction = nil
             showLibrary = false
             webController.resetForAccountSwitch()
@@ -184,14 +184,14 @@ struct ContentView: View {
             clipboardDetectionTask?.cancel()
             clipboardDetectionTask = nil
         }
-        .onChange(of: settings.enhancements.enableClipboardDetection) { _, enabled in
+        .nxOnChange(of: settings.enhancements.enableClipboardDetection) { _, enabled in
             if !enabled {
                 clipboardDetectionTask?.cancel()
                 clipboardDetectionTask = nil
                 hasClipboardWebURL = false
             }
         }
-        .onChange(of: scenePhase) { _, phase in
+        .nxOnChange(of: scenePhase) { _, phase in
             if phase == .active {
                 detectClipboardURLPrivately()
             } else if phase == .background || phase == .inactive {
@@ -471,7 +471,7 @@ struct ContentView: View {
         .sheet(item: $webController.activeTranslationRequest) { req in
             TranslationSheetView(request: req, settings: settings)
                 .presentationDetents([.medium, .large])
-                .presentationCornerRadius(24)
+                .nxPresentationCornerRadius(24)
         }
     }
 

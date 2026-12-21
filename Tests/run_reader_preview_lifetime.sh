@@ -14,15 +14,16 @@ mkdir -p "$app" "$PWD/DerivedData/ModuleCache.noindex"
     sed -n '/^extension ReaderXWebLiveModel: ObservableObject/p; /^@MainActor$/,/^}$/p' Sources/App/NXApp.swift
 } > "$out/PreviewLifetime.swift"
 xcrun --sdk iphonesimulator swiftc -parse-as-library -swift-version 5 \
-    -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" -target "$(uname -m)-apple-ios17.0-simulator" \
-    -module-cache-path "$PWD/DerivedData/ModuleCache.noindex" "$out/PreviewLifetime.swift" -o "$app/PreviewLifetime"
+    -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" -target "$(uname -m)-apple-ios16.0-simulator" \
+    -module-cache-path "$PWD/DerivedData/ModuleCache.noindex" \
+    Sources/App/NativeReader/NXCompatibility.swift "$out/PreviewLifetime.swift" -o "$app/PreviewLifetime"
 python3 -B - "$app/Info.plist" "$bundle" <<'PY'
 import plistlib, sys
 with open(sys.argv[1], "wb") as f:
     plistlib.dump(dict(CFBundleIdentifier=sys.argv[2], CFBundleName="NX 预览测试",
                        CFBundleExecutable="PreviewLifetime", CFBundlePackageType="APPL",
                        CFBundleVersion="1", CFBundleShortVersionString="1.0",
-                       MinimumOSVersion="17.0", UILaunchScreen={}, UIDeviceFamily=[1, 2]), f)
+                       MinimumOSVersion="16.0", UILaunchScreen={}, UIDeviceFamily=[1, 2]), f)
 PY
 codesign --force --sign - "$app"
 
