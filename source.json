@@ -21,12 +21,22 @@
       "tintColor": "#1D9BF0",
       "category": "social",
       "screenshotURLs": [],
-      "version": "1.0.0",
-      "versionDate": "2026-12-20T04:33:16Z",
-      "versionDescription": "Harden stability, optimize cold bootstrap, hide inline video quality badge, and reset version to v1.0.0\n\n适用于 iOS / iPadOS 17.0 及以上，安装前需要自签。\n\n- `NX-v1.0.0-b1-unsigned.ipa` 包含主应用、Safari 扩展与系统分享扩展。\n- `SHA256SUMS` 用于校验安装包。\n\n对应提交 `d01a9800b204`",
-      "downloadURL": "https://github.com/luviris/NX/releases/download/v1.0.0/NX-v1.0.0-b1-unsigned.ipa",
-      "size": 4918186,
+      "version": "1.0.1",
+      "versionDate": "2026-12-21T03:55:20Z",
+      "versionDescription": "Release v1.0.1: 支持 iOS 16.0+、升级首页无限丝带图标\n\n- 最低系统版本下调至 iOS / iPadOS 16.0+（主应用、Safari 扩展与系统分享扩展同步适配），补齐 SwiftUI/UIKit/PhotosUI 兼容层与双语提示；多账号独立容器与内置代理在 iOS 16 自动回退至默认容器与系统代理/VPN，并在设置页提示需 iOS 17+。\n- 首页左上角功能菜单图标由文字升级为与桌面图标一致的无限丝带矢量标（纯矢量绘制，适配四档外观表面）。\n- CI 构建工作流为纯文档变更配置 paths-ignore，避免无效编译。\n\n适用于 iOS / iPadOS 16.0 及以上，安装前需要自签。\n\n- `NX-v1.0.1-b2-unsigned.ipa` 包含主应用、Safari 扩展与系统分享扩展。\n- `SHA256SUMS` 用于校验安装包。\n\n对应提交 `47cea46b7aae`",
+      "downloadURL": "https://github.com/luviris/NX/releases/download/v1.0.1/NX-v1.0.1-b2-unsigned.ipa",
+      "size": 5065548,
       "versions": [
+        {
+          "version": "1.0.1",
+          "buildVersion": "2",
+          "date": "2026-12-21T03:55:20Z",
+          "localizedDescription": "Release v1.0.1: 支持 iOS 16.0+、升级首页无限丝带图标\n\n- 最低系统版本下调至 iOS / iPadOS 16.0+（主应用、Safari 扩展与系统分享扩展同步适配），补齐 SwiftUI/UIKit/PhotosUI 兼容层与双语提示；多账号独立容器与内置代理在 iOS 16 自动回退至默认容器与系统代理/VPN，并在设置页提示需 iOS 17+。\n- 首页左上角功能菜单图标由文字升级为与桌面图标一致的无限丝带矢量标（纯矢量绘制，适配四档外观表面）。\n- CI 构建工作流为纯文档变更配置 paths-ignore，避免无效编译。\n\n适用于 iOS / iPadOS 16.0 及以上，安装前需要自签。\n\n- `NX-v1.0.1-b2-unsigned.ipa` 包含主应用、Safari 扩展与系统分享扩展。\n- `SHA256SUMS` 用于校验安装包。\n\n对应提交 `47cea46b7aae`",
+          "downloadURL": "https://github.com/luviris/NX/releases/download/v1.0.1/NX-v1.0.1-b2-unsigned.ipa",
+          "size": 5065548,
+          "minOSVersion": "16.0",
+          "sha256": "765b3126fecbb738b4d858cfb06935305a7d030025a81aacd74f62d16bd9c11c"
+        },
         {
           "version": "1.0.0",
           "buildVersion": "1",
@@ -50,6 +60,16 @@
     }
   ],
   "news": [
+    {
+      "title": "NX v1.0.1 发布",
+      "identifier": "release-v1.0.1-b2",
+      "caption": "Release v1.0.1: 支持 iOS 16.0+、升级首页无限丝带图标",
+      "date": "2026-12-21T03:55:20Z",
+      "tintColor": "#1D9BF0",
+      "appID": "org.nx.app",
+      "notify": true,
+      "url": "https://github.com/luviris/NX/releases/tag/v1.0.1"
+    },
     {
       "title": "NX v1.0.0 发布",
       "identifier": "release-v1.0.0-b1",
