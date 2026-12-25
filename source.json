@@ -21,12 +21,22 @@
       "tintColor": "#1D9BF0",
       "category": "social",
       "screenshotURLs": [],
-      "version": "1.0.1",
-      "versionDate": "2026-12-21T03:55:20Z",
-      "versionDescription": "Release v1.0.1: 支持 iOS 16.0+、升级首页无限丝带图标\n\n- 最低系统版本下调至 iOS / iPadOS 16.0+（主应用、Safari 扩展与系统分享扩展同步适配），补齐 SwiftUI/UIKit/PhotosUI 兼容层与双语提示；多账号独立容器与内置代理在 iOS 16 自动回退至默认容器与系统代理/VPN，并在设置页提示需 iOS 17+。\n- 首页左上角功能菜单图标由文字升级为与桌面图标一致的无限丝带矢量标（纯矢量绘制，适配四档外观表面）。\n- CI 构建工作流为纯文档变更配置 paths-ignore，避免无效编译。\n\n适用于 iOS / iPadOS 16.0 及以上，安装前需要自签。\n\n- `NX-v1.0.1-b2-unsigned.ipa` 包含主应用、Safari 扩展与系统分享扩展。\n- `SHA256SUMS` 用于校验安装包。\n\n对应提交 `47cea46b7aae`",
-      "downloadURL": "https://github.com/luviris/NX/releases/download/v1.0.1/NX-v1.0.1-b2-unsigned.ipa",
-      "size": 5065548,
+      "version": "1.1.0",
+      "versionDate": "2026-12-25T03:04:44Z",
+      "versionDescription": "Release v1.1.0: 原生优先临时网页兜底、防掉登录会话持久化与 HLS 保存升级\n\n- 原生优先架构与按需临时网页兜底：原生实时模式作为默认主界面，在时间线、详情、搜索、通知、音视频与互动报错时提供一键上下文临时网页兜底，并在「设置 → 网页模式」保留按需临时切换入口（关闭或重启自动回到原生并同步会话）\n- 防掉登录会话持久化加固：新增按账号隔离的 Keychain Cookie 保险库与三向合并同步，全链路捕获 Set-Cookie 轮换，新增单飞静默 401/403 恢复、并发旧 CSRF 自动重试与同源 x.com/i/api/graphql 降级，统一设备浏览器 UA 与 Safari 请求头\n- 播放器、灵动岛与 HLS 画质保存升级：去除播放视频时顶部灵动岛音频状态图标，修复自动画中画（PiP）被误暂停问题，补齐 Metal 超分温控/省电/HDR 旁路与分屏对比；画质保存菜单新增 HLS 原画档位并打通相册导出与 Google Drive 断点续传\n- 原生设置与多端体验完善：首页默认切「为你推荐」，恢复原生账号管理入口与 5 项底栏自定义，补齐 iPadOS 三栏详情完整交互、长推 CreateNoteTweet、超长图防糊解码、通知子分类翻页、冷启动深链缓冲与 Safari 扩展 SPA 路由拦截\n- 完整中英双语本地化（1,096 条词条及双扩展）与 4Hz 传输重绘隔离优化\n\n适用于 iOS / iPadOS 16.0 及以上，安装前需要自签。\n\n- `NX-v1.1.0-b3-unsigned.ipa` 包含主应用、Safari 扩展与系统分享扩展。\n- `SHA256SUMS` 用于校验安装包。\n\n对应提交 `e45e1db2825e`",
+      "downloadURL": "https://github.com/luviris/NX/releases/download/v1.1.0/NX-v1.1.0-b3-unsigned.ipa",
+      "size": 5275495,
       "versions": [
+        {
+          "version": "1.1.0",
+          "buildVersion": "3",
+          "date": "2026-12-25T03:04:44Z",
+          "localizedDescription": "Release v1.1.0: 原生优先临时网页兜底、防掉登录会话持久化与 HLS 保存升级\n\n- 原生优先架构与按需临时网页兜底：原生实时模式作为默认主界面，在时间线、详情、搜索、通知、音视频与互动报错时提供一键上下文临时网页兜底，并在「设置 → 网页模式」保留按需临时切换入口（关闭或重启自动回到原生并同步会话）\n- 防掉登录会话持久化加固：新增按账号隔离的 Keychain Cookie 保险库与三向合并同步，全链路捕获 Set-Cookie 轮换，新增单飞静默 401/403 恢复、并发旧 CSRF 自动重试与同源 x.com/i/api/graphql 降级，统一设备浏览器 UA 与 Safari 请求头\n- 播放器、灵动岛与 HLS 画质保存升级：去除播放视频时顶部灵动岛音频状态图标，修复自动画中画（PiP）被误暂停问题，补齐 Metal 超分温控/省电/HDR 旁路与分屏对比；画质保存菜单新增 HLS 原画档位并打通相册导出与 Google Drive 断点续传\n- 原生设置与多端体验完善：首页默认切「为你推荐」，恢复原生账号管理入口与 5 项底栏自定义，补齐 iPadOS 三栏详情完整交互、长推 CreateNoteTweet、超长图防糊解码、通知子分类翻页、冷启动深链缓冲与 Safari 扩展 SPA 路由拦截\n- 完整中英双语本地化（1,096 条词条及双扩展）与 4Hz 传输重绘隔离优化\n\n适用于 iOS / iPadOS 16.0 及以上，安装前需要自签。\n\n- `NX-v1.1.0-b3-unsigned.ipa` 包含主应用、Safari 扩展与系统分享扩展。\n- `SHA256SUMS` 用于校验安装包。\n\n对应提交 `e45e1db2825e`",
+          "downloadURL": "https://github.com/luviris/NX/releases/download/v1.1.0/NX-v1.1.0-b3-unsigned.ipa",
+          "size": 5275495,
+          "minOSVersion": "16.0",
+          "sha256": "cd62cfcfb2d0f1ac92a2f04eefd72330e8ab3feac3d1374ffad94b7ba8c001cf"
+        },
         {
           "version": "1.0.1",
           "buildVersion": "2",
@@ -60,6 +70,16 @@
     }
   ],
   "news": [
+    {
+      "title": "NX v1.1.0 发布",
+      "identifier": "release-v1.1.0-b3",
+      "caption": "Release v1.1.0: 原生优先临时网页兜底、防掉登录会话持久化与 HLS 保存升级",
+      "date": "2026-12-25T03:04:44Z",
+      "tintColor": "#1D9BF0",
+      "appID": "org.nx.app",
+      "notify": true,
+      "url": "https://github.com/luviris/NX/releases/tag/v1.1.0"
+    },
     {
       "title": "NX v1.0.1 发布",
       "identifier": "release-v1.0.1-b2",
