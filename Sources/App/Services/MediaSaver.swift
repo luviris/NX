@@ -52,13 +52,89 @@ private final class SendableExportBox: @unchecked Sendable {
 }
 
 /// Cookie-bearing transfers need redirect checks, which a background URLSession skips.
-private final class ScopedMediaDownloadDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+private final class ScopedMediaDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let originalURL: URL
     private let credentials: MediaRequestCredentials
+    private let onProgress: (@MainActor (TransferProgressUpdate) -> Void)?
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<(URL, URLResponse), Error>?
+    private var stagedFileURL: URL?
+    private var lastProgressEmit: CFAbsoluteTime = 0
 
-    init(originalURL: URL, credentials: MediaRequestCredentials) {
+    init(
+        originalURL: URL,
+        credentials: MediaRequestCredentials,
+        onProgress: (@MainActor (TransferProgressUpdate) -> Void)?
+    ) {
         self.originalURL = originalURL
         self.credentials = credentials
+        self.onProgress = onProgress
+    }
+
+    func bindContinuation(_ continuation: CheckedContinuation<(URL, URLResponse), Error>) {
+        lock.lock()
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    private func takeContinuation() -> CheckedContinuation<(URL, URLResponse), Error>? {
+        lock.lock()
+        let next = continuation
+        continuation = nil
+        lock.unlock()
+        return next
+    }
+
+    func urlSession(
+        _ session: URLSession, downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64
+    ) {
+        guard let onProgress else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        let shouldEmit = (now - lastProgressEmit >= 0.25) || (totalBytesExpectedToWrite > 0 && totalBytesWritten >= totalBytesExpectedToWrite)
+        if shouldEmit { lastProgressEmit = now }
+        lock.unlock()
+        guard shouldEmit else { return }
+        let expected = max(0, totalBytesExpectedToWrite)
+        let frac = expected > 0 ? min(0.99, max(0, Double(totalBytesWritten) / Double(expected))) : 0
+        Task { @MainActor in
+            onProgress(TransferProgressUpdate(fraction: frac, bytesCompleted: totalBytesWritten, bytesExpected: expected))
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathExtension(originalURL.pathExtension.isEmpty ? "mp4" : originalURL.pathExtension)
+        do {
+            try FileManager.default.moveItem(at: location, to: dest)
+            lock.lock()
+            stagedFileURL = dest
+            lock.unlock()
+        } catch {
+            try? FileManager.default.removeItem(at: location)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let file = stagedFileURL
+        stagedFileURL = nil
+        lock.unlock()
+        guard let cont = takeContinuation() else {
+            if let file { try? FileManager.default.removeItem(at: file) }
+            return
+        }
+        if let error {
+            if let file { try? FileManager.default.removeItem(at: file) }
+            cont.resume(throwing: error)
+        } else if let file, let response = task.response {
+            cont.resume(returning: (file, response))
+        } else {
+            if let file { try? FileManager.default.removeItem(at: file) }
+            cont.resume(throwing: URLError(.cannotCreateFile))
+        }
     }
 
     func urlSession(
@@ -531,7 +607,9 @@ enum MediaSaver {
         do {
             let result: (URL, URLResponse)
             if let credentials = request.mediaCredentials {
-                result = try await downloadWithScopedCookies(urlRequest, url: url, credentials: credentials, settings: settings)
+                result = try await downloadWithScopedCookies(
+                    urlRequest, url: url, credentials: credentials, settings: settings, onProgress: onProgress
+                )
             } else {
                 result = try await BackgroundTransferManager.shared.downloadFile(
                     request: urlRequest,
@@ -582,7 +660,11 @@ enum MediaSaver {
 
     @MainActor
     private static func downloadWithScopedCookies(
-        _ request: URLRequest, url: URL, credentials: MediaRequestCredentials, settings: AppSettingsStore
+        _ request: URLRequest,
+        url: URL,
+        credentials: MediaRequestCredentials,
+        settings: AppSettingsStore,
+        onProgress: (@MainActor (TransferProgressUpdate) -> Void)?
     ) async throws -> (URL, URLResponse) {
         var request = request
         request.setValue(credentials.cookieHeader(for: url), forHTTPHeaderField: "Cookie")
@@ -593,22 +675,25 @@ enum MediaSaver {
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 600
         ProxyManager.apply(to: config, settings: settings.proxy, password: settings.proxyPassword)
-        let delegate = ScopedMediaDownloadDelegate(originalURL: url, credentials: credentials)
+        let delegate = ScopedMediaDownloadDelegate(originalURL: url, credentials: credentials, onProgress: onProgress)
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
-        let (temporaryFile, response) = try await session.download(for: request)
-        if Task.isCancelled {
-            try? FileManager.default.removeItem(at: temporaryFile)
-            throw CancellationError()
+        let downloadTask = session.downloadTask(with: request)
+        let (destination, response) = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.bindContinuation(continuation)
+                if Task.isCancelled {
+                    downloadTask.cancel()
+                } else {
+                    downloadTask.resume()
+                }
+            }
+        } onCancel: {
+            downloadTask.cancel()
         }
-        let destination = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString)
-            .appendingPathExtension(url.pathExtension.isEmpty ? "mp4" : url.pathExtension)
-        do {
-            try FileManager.default.moveItem(at: temporaryFile, to: destination)
-        } catch {
-            try? FileManager.default.removeItem(at: temporaryFile)
-            throw error
+        if Task.isCancelled {
+            try? FileManager.default.removeItem(at: destination)
+            throw CancellationError()
         }
         return (destination, response)
     }

@@ -25,7 +25,7 @@
 
 ---
 
-Built natively with UIKit and SwiftUI, NX powers timelines, thread views, pro media playback, rich composition, and offline caching while retaining an enhanced web mode as an on-demand fallback. It bundles both a **Safari Web Extension** and a **System Share Extension**, supports **iOS / iPadOS 16.0+**, and ships with bilingual **English & Simplified Chinese** localization.
+Built natively with UIKit and SwiftUI, NX powers timelines, thread views, pro media playback, rich composition, and offline caching, offering a temporary enhanced web fallback whenever native mode encounters an error or on demand from Settings (returning to native automatically on close or relaunch). It bundles both a **Safari Web Extension** and a **System Share Extension**, supports **iOS / iPadOS 16.0+**, and ships with bilingual **English & Simplified Chinese** localization.
 
 ## Key Features
 

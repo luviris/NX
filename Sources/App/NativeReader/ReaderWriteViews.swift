@@ -345,10 +345,22 @@ struct ReaderComposer: View {
                             .padding(.horizontal, 16)
                         }
                         if let errorMessage {
-                            Text(errorMessage)
-                                .font(.footnote)
-                                .foregroundStyle(.red)
-                                .padding(.horizontal, 16)
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(errorMessage)
+                                    .font(.footnote)
+                                    .foregroundStyle(.red)
+                                if segments.first.map({ ReaderMutation.publish(text: $0.text, replyTo: parent?.id, quoteID: quoted?.id).composeURL }) != nil {
+                                    Button {
+                                        handoff = true
+                                    } label: {
+                                        Label("临时在网页版继续发布", systemImage: "safari")
+                                            .font(.footnote.weight(.medium))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .accessibilityIdentifier("reader.composer.webFallback")
+                                }
+                            }
+                            .padding(.horizontal, 16)
                         }
                     }
                     .padding(.bottom, 16)

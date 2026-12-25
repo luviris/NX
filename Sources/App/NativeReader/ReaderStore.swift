@@ -27,12 +27,15 @@ final class ReaderStore: ObservableObject {
     private var connectedPosts = [String: ReaderPost]()
     var canBrowse: Bool { source is any ReaderBrowseSource }
     @Published private(set) var lane = ReaderLane.recommended
+    var rememberPosition: Bool = true
+    var onAutoTranslateConsume: (() -> Bool)? = nil
     @Published private(set) var imported = [ReaderImport]()
     @Published var storageMessage: String?
     private var filePosts = [String: ReaderPost]()
     private var positions = [ReaderLane: ReaderPosition]()
     private(set) var progress = ReaderProgress()
     private var database: ReaderDatabase?
+    private let debouncesLiveStateWrites: Bool
     private var storageAccount: String?
     private let source: any ReaderSource
     private let translator: (any ReaderTranslator)?
@@ -96,6 +99,9 @@ final class ReaderStore: ObservableObject {
          cachedViewerID: String? = nil,
          onViewerIDResolved: ((String) -> Void)? = nil,
          refreshPolicy: ReaderRefreshPolicy = .standard,
+         initialLane: ReaderLane = .recommended,
+         rememberPosition: Bool = true,
+         onAutoTranslateConsume: (() -> Bool)? = nil,
          onHomeSnapshotCaptured: ((ReaderHomeSnapshotCapture) -> Bool)? = nil) {
         self.source = source
         self.translator = translator
@@ -104,9 +110,13 @@ final class ReaderStore: ObservableObject {
         }
         self.account = account
         self.database = database
+        self.debouncesLiveStateWrites = (source as? ReaderSamples) == nil && database == nil
         self.storageAccount = database != nil && source is ReaderSamples ? account : nil
         self.pageTimeout = pageTimeout
         self.refreshPolicy = refreshPolicy
+        self.lane = initialLane
+        self.rememberPosition = rememberPosition
+        self.onAutoTranslateConsume = onAutoTranslateConsume
         self.cachedViewerID = cachedViewerID
         self.onViewerIDResolved = onViewerIDResolved
         self.onHomeSnapshotCaptured = onHomeSnapshotCaptured
@@ -263,8 +273,12 @@ final class ReaderStore: ObservableObject {
         }
     }
 
-    private func persist<T: Encodable>(_ value: T, key: ReaderDatabase.Key, lane: ReaderLane? = nil) {
+    private func persist<T: Encodable & Sendable>(_ value: T, key: ReaderDatabase.Key, lane: ReaderLane? = nil) {
         guard let storageAccount, !isLive || key == .position else { return }
+        if debouncesLiveStateWrites {
+            database?.writeDebounced(value, key: key, account: storageAccount, lane: lane)
+            return
+        }
         do {
             try database?.write(value, key: key, account: storageAccount, lane: lane)
         }
@@ -273,6 +287,10 @@ final class ReaderStore: ObservableObject {
 
     private func persistProgress(_ marks: [ReaderProgress.Mark], account: String) {
         guard storageAccount == account else { return }
+        if debouncesLiveStateWrites {
+            database?.writeDebounced(marks, key: .progress, account: account)
+            return
+        }
         do { try database?.write(marks, key: .progress, account: account) }
         catch { storageMessage = "保存视频进度失败。本次进度可能无法恢复。" }
     }
@@ -317,9 +335,13 @@ final class ReaderStore: ObservableObject {
         persist(column, key: .lane)
     }
 
-    func position(in column: ReaderLane) -> ReaderPosition? { positions[column] }
+    func position(in column: ReaderLane) -> ReaderPosition? {
+        guard rememberPosition else { return nil }
+        return positions[column]
+    }
 
     func remember(_ value: ReaderPosition, in column: ReaderLane) {
+        guard rememberPosition else { return }
         guard positions[column] != value, value.y.isFinite, value.y >= 0 else { return }
         if column == .imported && filePosts[value.id] == nil { return }
         if column == .saved && !saved.contains(value.id) { return }
@@ -327,6 +349,20 @@ final class ReaderStore: ObservableObject {
         persist(value, key: .position, lane: column)
         if let feed = feed(for: column), timeline(for: feed).resumePostID != nil {
             updateTimeline(feed) { $0.resumePostID = nil }
+        }
+    }
+
+    func setRememberPosition(_ enabled: Bool) {
+        guard rememberPosition != enabled else { return }
+        rememberPosition = enabled
+        if !enabled {
+            for column in [ReaderLane.following, .recommended] {
+                positions[column] = nil
+                persist(Optional<ReaderPosition>.none, key: .position, lane: column)
+                if let feed = feed(for: column), timeline(for: feed).resumePostID != nil {
+                    updateTimeline(feed) { $0.resumePostID = nil }
+                }
+            }
         }
     }
 
@@ -418,9 +454,11 @@ final class ReaderStore: ObservableObject {
         guard let cursor = state.gaps[entryID], !state.loadingGaps.contains(entryID) else { return }
         let session = generation
         updateTimeline(feed) { $0.loadingGaps.insert(entryID) }
+        listRevision &+= 1
         defer {
             if session == generation {
                 updateTimeline(feed) { $0.loadingGaps.remove(entryID) }
+                listRevision &+= 1
             }
         }
         do {
@@ -565,18 +603,28 @@ final class ReaderStore: ObservableObject {
         trimMemoryCaches(aggressive: true)
     }
 
+    private func safeActiveTrimCap(for column: ReaderLane, entries: [ReaderEntry], aggressive: Bool) -> Int? {
+        guard !scrolling.contains(column) else { return nil }
+        let inactiveCap = aggressive ? 150 : 400
+        if lane != column { return inactiveCap }
+        let limit = aggressive ? 450 : 1200
+        guard entries.count > limit else { return nil }
+        if let pos = positions[column],
+           let currentIndex = entries.firstIndex(where: { $0.id == pos.id }),
+           currentIndex >= limit - 40 {
+            return nil
+        }
+        return limit
+    }
+
     private func trimMemoryCaches(aggressive: Bool = false) {
         if aggressive {
             filteredCache.removeAll()
-            // Trim distant entries on the inactive lane and drop unreferenced posts on both lanes.
-            let trimFollowing = (lane != .following && !scrolling.contains(.following)) ? 200 : nil
-            let trimRecommended = (lane != .recommended && !scrolling.contains(.recommended)) ? 200 : nil
-            timeline.pruneMemory(capEntries: trimFollowing)
-            recommendedTimeline.pruneMemory(capEntries: trimRecommended)
-        } else {
-            timeline.pruneMemory(capEntries: nil)
-            recommendedTimeline.pruneMemory(capEntries: nil)
         }
+        let trimFollowing = safeActiveTrimCap(for: .following, entries: timeline.entries, aggressive: aggressive)
+        let trimRecommended = safeActiveTrimCap(for: .recommended, entries: recommendedTimeline.entries, aggressive: aggressive)
+        timeline.pruneMemory(capEntries: trimFollowing)
+        recommendedTimeline.pruneMemory(capEntries: trimRecommended)
         let maxConnected = aggressive ? 350 : 1200
         if connectedPosts.count > maxConnected {
             var protected = Set<String>()
@@ -1443,11 +1491,12 @@ final class ReaderStore: ObservableObject {
 
     // MARK: - Per-Post Optimistic Interactions (Session Direct)
 
-    func showFeedback(_ message: String, isError: Bool = false) {
+    func showFeedback(_ message: String, isError: Bool = false, fallbackURL: URL? = nil) {
         feedbackClearTask?.cancel()
-        actionFeedback = ReaderActionFeedback(message: message, isError: isError)
+        actionFeedback = ReaderActionFeedback(message: message, isError: isError, fallbackURL: fallbackURL)
+        let delayMs = isError ? (fallbackURL != nil ? 4500 : 3200) : 2000
         feedbackClearTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(isError ? 3200 : 2000))
+            try? await Task.sleep(for: .milliseconds(delayMs))
             if !Task.isCancelled { self?.actionFeedback = nil }
         }
     }
@@ -1523,7 +1572,7 @@ final class ReaderStore: ObservableObject {
                 $0.likeCount = prevCount
             }
             let msg = (error as? ReaderWriteError)?.message ?? "点赞操作失败，已恢复原状态"
-            showFeedback(msg, isError: true)
+            showFeedback(msg, isError: true, fallbackURL: post.permalink)
             return false
         }
     }
@@ -1550,7 +1599,7 @@ final class ReaderStore: ObservableObject {
                 $0.repostCount = prevCount
             }
             let msg = (error as? ReaderWriteError)?.message ?? "转发操作失败，已恢复原状态"
-            showFeedback(msg, isError: true)
+            showFeedback(msg, isError: true, fallbackURL: post.permalink)
             return false
         }
     }
@@ -1573,7 +1622,7 @@ final class ReaderStore: ObservableObject {
                 $0.bookmarked = prevBookmarked
             }
             let msg = (error as? ReaderWriteError)?.message ?? "书签操作失败，已恢复原状态"
-            showFeedback(msg, isError: true)
+            showFeedback(msg, isError: true, fallbackURL: post.permalink)
             return false
         }
     }
@@ -1605,7 +1654,7 @@ final class ReaderStore: ObservableObject {
         } catch {
             mutateStoredPost(post.id) { $0.poll = prevPoll }
             let msg = (error as? ReaderWriteError)?.message ?? "投票失败，请稍后重试"
-            showFeedback(msg, isError: true)
+            showFeedback(msg, isError: true, fallbackURL: post.permalink)
             return false
         }
     }
@@ -1632,7 +1681,7 @@ final class ReaderStore: ObservableObject {
             return true
         } catch {
             let msg = (error as? ReaderWriteError)?.message ?? "删除帖子失败"
-            showFeedback(msg, isError: true)
+            showFeedback(msg, isError: true, fallbackURL: post.permalink)
             return false
         }
     }
@@ -1662,7 +1711,7 @@ final class ReaderStore: ObservableObject {
         } catch {
             updateProfileSections(following: currentlyFollowing, delta: nextFollowing ? -1 : 1)
             let msg = (error as? ReaderWriteError)?.message ?? "关注操作失败"
-            showFeedback(msg, isError: true)
+            showFeedback(msg, isError: true, fallbackURL: ReaderWebFallback.url(forHandle: handle))
             return false
         }
     }
@@ -1748,8 +1797,14 @@ final class ReaderStore: ObservableObject {
             autoTranslateDateKey = today
             autoTranslatedToday.removeAll()
         }
-        guard autoTranslatedToday.count < max(1, autoTranslateConfig.dailyQuota) else { return }
-        guard autoTranslatedToday.insert(post.id).inserted else { return }
+        guard !autoTranslatedToday.contains(post.id) else { return }
+        if let consume = onAutoTranslateConsume {
+            guard consume() else { return }
+            autoTranslatedToday.insert(post.id)
+        } else {
+            guard autoTranslatedToday.count < max(1, autoTranslateConfig.dailyQuota) else { return }
+            guard autoTranslatedToday.insert(post.id).inserted else { return }
+        }
         toggleTranslation(for: post)
     }
 

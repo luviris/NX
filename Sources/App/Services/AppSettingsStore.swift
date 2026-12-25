@@ -453,6 +453,12 @@ final class AppSettingsStore: ObservableObject {
         snapshotsByAccount.removeValue(forKey: account.id)
         defaults.removeObject(forKey: "nx.reader." + account.id.uuidString)
         defaults.removeObject(forKey: "nx.shelf." + account.id.uuidString)
+        let viewerKey = "nx.reader.lastViewerID." + account.id.uuidString
+        if let viewerID = defaults.string(forKey: viewerKey), ReaderMutation.validID(viewerID) {
+            try? ReaderDatabase.open().wipeAccount(viewerID)
+        }
+        defaults.removeObject(forKey: viewerKey)
+        _ = KeychainStore.delete(forKey: ReaderXWebAppSessionProvider.vaultKey(for: account.id))
         storage.clearHistory(account.id)
         storage.clearSnapshots(account.id)
         if flushTask != .invalid { finishFlushWhenIdle() }

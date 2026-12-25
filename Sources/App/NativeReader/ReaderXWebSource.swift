@@ -1,12 +1,20 @@
 import Foundation
 
 actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProviding, ReaderMediaUploading, ReaderRateLimitReporting {
-    private static let userAgent: String = {
+    private static let defaultUserAgent: String = {
         let os = ProcessInfo.processInfo.operatingSystemVersion
         let major = max(16, os.majorVersion)
         let minor = max(0, os.minorVersion)
         return "Mozilla/5.0 (iPhone; CPU iPhone OS \(major)_\(minor) like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(major).\(minor) Mobile/15E148 Safari/604.1"
     }()
+
+    private static var acceptLanguageHeader: String {
+        let langs = Locale.preferredLanguages.prefix(3)
+        guard !langs.isEmpty else { return "en-US,en;q=0.9" }
+        return langs.enumerated().map { idx, lang in
+            idx == 0 ? lang : String(format: "%@;q=%.1f", lang, max(0.1, 1.0 - Double(idx) * 0.1))
+        }.joined(separator: ",")
+    }
 
     private static var clientLanguage: String {
         let preferred = Locale.preferredLanguages.first?.lowercased() ?? "zh-cn"
@@ -114,6 +122,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
 
     private let sessions: any ReaderXWebSessionProviding
     private let transport: any ReaderXWebTransport
+    private let userAgent: String
     private let transactionID: (@Sendable (String, String) async -> String?)?
     private let storage: (any ReaderXWebRegistryStoring)?
     private let registryLifetime: TimeInterval
@@ -125,10 +134,13 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
     private let sleep: @Sendable (TimeInterval) async throws -> Void
     private var registry: ReaderXWebRegistry
     private var refreshTask: Task<ReaderXWebRegistry, Error>?
+    private var sessionRecoveryTask: Task<ReaderXWebSession?, Never>?
+    private var lastSessionRecoveryAttemptAt: Date?
     private var lastForceRefreshAttemptAt: Date?
     private var lastWriteRefreshAttemptAt: Date?
-    private var rotatedCSRFSource: String?
-    private var rotatedCSRFToken: String?
+    private var cookieOverlayKnownAuthTokens = Set<String>()
+    private var cookieOverlay = [String: String]()
+    private var prefersSameOriginGraphQL = false
     private var unsupportedOperations = [String: Date]()
     private var seenTweetIDs = [ReaderFeed: [String]]()
     private var seenTweetIDSets = [ReaderFeed: Set<String>]()
@@ -163,6 +175,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
     init(
         sessions: any ReaderXWebSessionProviding,
         transport: any ReaderXWebTransport = ReaderXWebURLSessionTransport(),
+        userAgent: String? = nil,
         queryIDs: [String: String] = [:],
         bearer: String? = nil,
         transactionID: (@Sendable (String, String) async -> String?)? = nil,
@@ -181,6 +194,8 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
     ) {
         self.sessions = sessions
         self.transport = transport
+        let trimmedUA = userAgent?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.userAgent = trimmedUA.isEmpty ? Self.defaultUserAgent : trimmedUA
         self.transactionID = transactionID
         self.storage = storage
         self.registryLifetime = registryLifetime
@@ -235,6 +250,14 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
     }
 
     func resetSession() {
+        refreshTask?.cancel()
+        refreshTask = nil
+        sessionRecoveryTask?.cancel()
+        sessionRecoveryTask = nil
+        for task in inFlightUserLookups.values {
+            task.cancel()
+        }
+        inFlightUserLookups.removeAll()
         activeUserID = nil
         seenTweetIDs.removeAll()
         seenTweetIDSets.removeAll()
@@ -243,11 +266,71 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         cachedProfiles.removeAll()
         vmapCache.removeAll()
         unsupportedOperations.removeAll()
+        lastSessionRecoveryAttemptAt = nil
         lastForceRefreshAttemptAt = nil
         lastWriteRefreshAttemptAt = nil
-        rotatedCSRFSource = nil
-        rotatedCSRFToken = nil
+        cookieOverlayKnownAuthTokens.removeAll()
+        cookieOverlay.removeAll()
+        prefersSameOriginGraphQL = false
         nextTokenAllowedAt = .distantPast
+    }
+
+    static func isDefinitiveLoginRedirect(_ url: URL?) -> Bool {
+        guard let path = url?.path.lowercased() else { return false }
+        return path.hasPrefix("/i/flow/login")
+            || path == "/login"
+            || path.hasPrefix("/login/")
+    }
+
+    static func isLoginOrChallengeRedirect(_ url: URL?) -> Bool {
+        if isDefinitiveLoginRedirect(url) { return true }
+        guard let path = url?.path.lowercased() else { return false }
+        return path.hasPrefix("/account/access")
+            || path.hasPrefix("/i/flow/consent")
+    }
+
+    private func homeNavigationRequest(for url: URL, session: ReaderXWebSession) -> URLRequest {
+        let activeSession = effectiveSession(session)
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.httpShouldHandleCookies = false
+        req.setValue(activeSession.cookieHeader, forHTTPHeaderField: "Cookie")
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        req.setValue(Self.acceptLanguageHeader, forHTTPHeaderField: "Accept-Language")
+        req.setValue("document", forHTTPHeaderField: "Sec-Fetch-Dest")
+        req.setValue("navigate", forHTTPHeaderField: "Sec-Fetch-Mode")
+        req.setValue("none", forHTTPHeaderField: "Sec-Fetch-Site")
+        req.setValue("1", forHTTPHeaderField: "Upgrade-Insecure-Requests")
+        return req
+    }
+
+    /// Performs a lightweight live network check against x.com/home to confirm that the
+    /// current cookies are genuinely authenticated and not redirected to login/challenge.
+    func verifyLiveSession() async -> Bool {
+        guard let session = await sessions.session() else { return false }
+        guard let homeURL = URL(string: "https://x.com/home") else { return false }
+        let req = homeNavigationRequest(for: homeURL, session: session)
+        do {
+            let (data, resp) = try await transport.send(req)
+            _ = await observeResponseCookies(in: resp, baseSession: session)
+            guard (200...299).contains(resp.statusCode),
+                  !Self.isLoginOrChallengeRedirect(resp.url) else {
+                return false
+            }
+            if let html = String(data: data.prefix(8192), encoding: .utf8),
+               html.localizedCaseInsensitiveContains("/account/access") && !html.contains("twitter-site-verification") {
+                return false
+            }
+            if let fullHTML = String(data: data, encoding: .utf8),
+               let snapshot = ReaderXWebTransactionParser.snapshot(from: fullHTML, loadedAt: now()) {
+                await onTransactionSnapshot?(snapshot)
+            }
+            return true
+        } catch {
+            return false
+        }
     }
 
     func clearBootstrapCache() async {
@@ -409,7 +492,8 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
     private func sendGoverned(
         _ request: URLRequest,
         bucket: String,
-        exemptFromPacing: Bool = false
+        exemptFromPacing: Bool = false,
+        session: ReaderXWebSession? = nil
     ) async throws -> (Data, HTTPURLResponse) {
         if isBucketBlocked(bucket, at: now()) {
             throw HTTPFailure(failure: .limited, status: 429)
@@ -421,6 +505,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         }
         let (data, response) = try await transport.send(request)
         observeRateLimitHeaders(bucket: bucket, response: response)
+        _ = await observeResponseCookies(in: response, baseSession: session)
         return (data, response)
     }
 
@@ -690,7 +775,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         }
         if !uncachedURLs.isEmpty {
             let transport = self.transport
-            let userAgent = Self.userAgent
+            let userAgent = self.userAgent
             let fetched = await withTaskGroup(of: (URL, [ReaderPost.Media.Variant]?).self) { group in
                 for url in uncachedURLs {
                     group.addTask {
@@ -896,7 +981,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                         throw ReaderWriteError.unknown
                     }
                     let formBody = Data("include_profile_interstitial_type=1&skip_status=true&user_id=\(targetUserID)".utf8)
-                    let (data, resp) = try await sendWithCSRFRetry(
+                    let (data, resp) = try await sendAuthenticatedRequest(
                         bucket: "friendships",
                         session: session
                     ) { activeSession in
@@ -934,7 +1019,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                     ]
                     let encoded = comps.percentEncodedQuery ?? ""
                     let bodyData = Data(encoded.utf8)
-                    let (data, resp) = try await sendWithCSRFRetry(
+                    let (data, resp) = try await sendAuthenticatedRequest(
                         bucket: "caps",
                         session: session
                     ) { activeSession in
@@ -1108,20 +1193,38 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             )
             variables["card_uri"] = cardURI
         }
-        let response = try await graphQL(
-            operation: "CreateTweet",
-            variables: variables,
-            features: Self.createTweetFeatures,
-            fieldToggles: nil,
-            session: session,
-            forcePOST: true,
-            isMutation: true
-        )
+        let primaryOperation = ReaderMutation.weightedLength(of: payload.text) > 280
+            ? "CreateNoteTweet"
+            : "CreateTweet"
+        let response: [String: Any]
+        var usedOperation = primaryOperation
+        do {
+            response = try await graphQL(
+                operation: primaryOperation,
+                variables: variables,
+                features: Self.createTweetFeatures,
+                fieldToggles: nil,
+                session: session,
+                forcePOST: true,
+                isMutation: true
+            )
+        } catch let failure as MutationFailure where primaryOperation == "CreateNoteTweet" && failure.isSchemaOrNotFound {
+            usedOperation = "CreateTweet"
+            response = try await graphQL(
+                operation: "CreateTweet",
+                variables: variables,
+                features: Self.createTweetFeatures,
+                fieldToggles: nil,
+                session: session,
+                forcePOST: true,
+                isMutation: true
+            )
+        }
         if let id = Self.extractCreatedTweetID(from: response) {
             return id
         }
         if let errors = response["errors"] as? [[String: Any]], !errors.isEmpty,
-           let classified = Self.classifyMutationErrors(errors, operation: "CreateTweet") {
+           let classified = Self.classifyMutationErrors(errors, operation: usedOperation) {
             throw MutationFailure(writeError: classified, status: 200)
         }
         throw ReaderWriteError.unknown
@@ -1166,7 +1269,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         var comps = URLComponents()
         comps.queryItems = [URLQueryItem(name: "card_data", value: cardJSON)]
         let formBody = Data((comps.percentEncodedQuery ?? "").utf8)
-        let (data, resp) = try await sendWithCSRFRetry(bucket: "caps", session: session) { activeSession in
+        let (data, resp) = try await sendAuthenticatedRequest(bucket: "caps", session: session) { activeSession in
             var req = await self.authorizedRequest(endpoint, method: "POST", body: formBody, bearer: bearer, session: activeSession)
             req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             return req
@@ -1197,7 +1300,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             URLQueryItem(name: "media_type", value: mimeType),
             URLQueryItem(name: "media_category", value: category)
         ]
-        let (initData, initResp) = try await sendWithCSRFRetry(bucket: "media/upload", session: session) { activeSession in
+        let (initData, initResp) = try await sendAuthenticatedRequest(bucket: "media/upload", session: session) { activeSession in
             var initReq = await self.authorizedRequest(
                 uploadURL,
                 method: "POST",
@@ -1236,7 +1339,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
 
             var appendReq = await authorizedRequest(uploadURL, method: "POST", body: multipart, bearer: bearer, session: session)
             appendReq.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-            let (appendData, appendResp) = try await sendGoverned(appendReq, bucket: "media/upload", exemptFromPacing: true)
+            let (appendData, appendResp) = try await sendGoverned(appendReq, bucket: "media/upload", exemptFromPacing: true, session: session)
             try mapWriteResponse(status: appendResp.statusCode, data: appendData)
             offset = end
             segmentIndex += 1
@@ -1256,7 +1359,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             session: session
         )
         finReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        let (finData, finResp) = try await sendGoverned(finReq, bucket: "media/upload", exemptFromPacing: true)
+        let (finData, finResp) = try await sendGoverned(finReq, bucket: "media/upload", exemptFromPacing: true, session: session)
         try mapWriteResponse(status: finResp.statusCode, data: finData)
 
         // 4. STATUS polling if async video processing is required
@@ -1274,7 +1377,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                 ]
                 guard let url = statusURL?.url else { break }
                 let statusReq = await readRequest(url, bearer: bearer, session: session)
-                let (sData, sResp) = try await sendGoverned(statusReq, bucket: "media/upload", exemptFromPacing: true)
+                let (sData, sResp) = try await sendGoverned(statusReq, bucket: "media/upload", exemptFromPacing: true, session: session)
                 try mapWriteResponse(status: sResp.statusCode, data: sData)
                 guard let nextInfo = ((try? JSONSerialization.jsonObject(with: sData)) as? [String: Any])?["processing_info"] as? [String: Any] else {
                     break
@@ -1291,20 +1394,25 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                "alt_text": ["text": String(alt.prefix(1000))]
            ]) {
             let metaReq = await authorizedRequest(metaURL, method: "POST", body: metaBody, bearer: bearer, session: session)
-            _ = try? await sendGoverned(metaReq, bucket: "media/metadata", exemptFromPacing: true)
+            _ = try? await sendGoverned(metaReq, bucket: "media/metadata", exemptFromPacing: true, session: session)
         }
         return mediaID
     }
 
     func viewerID() async throws -> String {
-        guard let id = try await requireSession().userID else { throw ReaderFailure.forbidden }
+        let session = try await requireSession()
+        guard let id = session.userID ?? activeUserID else { throw ReaderFailure.forbidden }
         return id
     }
 
     private func requireSession() async throws -> ReaderXWebSession {
         guard let session = await sessions.session() else { throw ReaderFailure.forbidden }
-        if let activeUserID, activeUserID != session.userID { throw ReaderFailure.forbidden }
-        activeUserID = session.userID
+        if let activeUserID, let currentID = session.userID, activeUserID != currentID {
+            throw ReaderFailure.forbidden
+        }
+        if let currentID = session.userID {
+            activeUserID = currentID
+        }
         return session
     }
 
@@ -1399,8 +1507,12 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                               URLQueryItem(name: "result_type", value: "users,topics")]
             url.percentEncodedQuery = url.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
             guard let endpoint = url.url else { throw ReaderFailure.malformed }
-            let request = await readRequest(endpoint, bearer: bearer, session: session)
-            let (data, response) = try await sendGoverned(request, bucket: "search/typeahead")
+            let (data, response) = try await sendAuthenticatedRequest(
+                bucket: "search/typeahead",
+                session: session
+            ) { activeSession in
+                await self.readRequest(endpoint, bearer: bearer, session: activeSession)
+            }
             try validate(status: response.statusCode)
             guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let users = result["users"] as? [[String: Any]] else { throw ReaderFailure.malformed }
@@ -1631,17 +1743,44 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
 
     private func notifications(session: ReaderXWebSession, cursor: String?) async throws -> ReaderSectionPage {
         let current = try await ensureRegistry(session: session, force: false)
-        guard let bearer = current.bearer,
-              var url = URLComponents(string: "https://api.x.com/2/notifications/all.json") else {
+        guard let bearer = current.bearer else {
             throw ReaderFailure.unavailable
         }
-        var items = [URLQueryItem(name: "count", value: "20"), URLQueryItem(name: "tweet_mode", value: "extended"),
-                     URLQueryItem(name: "include_entities", value: "true")]
-        if let cursor { items.append(URLQueryItem(name: "cursor", value: cursor)) }
-        url.queryItems = items
-        guard let endpoint = url.url else { throw ReaderFailure.unavailable }
-        let request = await readRequest(endpoint, bearer: bearer, session: session)
-        let (data, response) = try await sendGoverned(request, bucket: "notifications/all")
+        let primaryBase = prefersSameOriginGraphQL
+            ? "https://x.com/i/api/2/notifications/all.json"
+            : "https://api.x.com/2/notifications/all.json"
+        func makeEndpoint(_ base: String) -> URL? {
+            guard var url = URLComponents(string: base) else { return nil }
+            var items = [URLQueryItem(name: "count", value: "20"), URLQueryItem(name: "tweet_mode", value: "extended"),
+                         URLQueryItem(name: "include_entities", value: "true")]
+            if let cursor { items.append(URLQueryItem(name: "cursor", value: cursor)) }
+            url.queryItems = items
+            return url.url
+        }
+        guard let endpoint = makeEndpoint(primaryBase) else { throw ReaderFailure.unavailable }
+        var (data, response) = try await sendAuthenticatedRequest(
+            bucket: "notifications/all",
+            session: session
+        ) { activeSession in
+            await self.readRequest(endpoint, bearer: bearer, session: activeSession)
+        }
+        if (response.statusCode == 401 || response.statusCode == 403),
+           !prefersSameOriginGraphQL,
+           let fallback = makeEndpoint("https://x.com/i/api/2/notifications/all.json"),
+           let recovered = await recoverSessionSilently(failedSession: effectiveSession(session)) {
+            let (fallbackData, fallbackResponse) = try await sendWithCSRFRetry(
+                bucket: "notifications/all",
+                session: recovered,
+                exemptFromPacing: true
+            ) { activeSession in
+                await self.readRequest(fallback, bearer: bearer, session: activeSession)
+            }
+            data = fallbackData
+            response = fallbackResponse
+            if (200...299).contains(response.statusCode) {
+                prefersSameOriginGraphQL = true
+            }
+        }
         try validate(status: response.statusCode)
         return try ReaderXWebParsing.notifications(from: data)
     }
@@ -1649,10 +1788,12 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
     private func exploreTrends(session: ReaderXWebSession) async throws -> ReaderSectionPage {
         let current = try await ensureRegistry(session: session, force: false)
         guard let bearer = current.bearer else { throw ReaderFailure.unavailable }
-        if let guideURL = URL(string: "https://api.x.com/2/guide.json?include_profile_interstitial_type=1&include_blocking=1&include_blocked_by=1&include_followed_by=1&include_want_retweets=1&include_mute_edge=1&include_can_dm=1&skip_status=1&cards_platform=Web-12&include_cards=1&include_ext_alt_text=true&include_quote_count=true&include_reply_count=1&tweet_mode=extended&include_entities=true&include_user_entities=true&include_ext_media_color=true&send_error_codes=true&simple_quoted_tweet=true&count=20&candidate_source=trends&include_page_configuration=false&entity_tokens=false") {
-            let req = await readRequest(guideURL, bearer: bearer, session: session)
+        let guideHost = prefersSameOriginGraphQL ? "https://x.com/i/api/2/guide.json" : "https://api.x.com/2/guide.json"
+        if let guideURL = URL(string: "\(guideHost)?include_profile_interstitial_type=1&include_blocking=1&include_blocked_by=1&include_followed_by=1&include_want_retweets=1&include_mute_edge=1&include_can_dm=1&skip_status=1&cards_platform=Web-12&include_cards=1&include_ext_alt_text=true&include_quote_count=true&include_reply_count=1&tweet_mode=extended&include_entities=true&include_user_entities=true&include_ext_media_color=true&send_error_codes=true&simple_quoted_tweet=true&count=20&candidate_source=trends&include_page_configuration=false&entity_tokens=false") {
             do {
-                let (data, resp) = try await sendGoverned(req, bucket: "guide")
+                let (data, resp) = try await sendAuthenticatedRequest(bucket: "guide", session: session) { activeSession in
+                    await self.readRequest(guideURL, bearer: bearer, session: activeSession)
+                }
                 if resp.statusCode == 429 {
                     throw HTTPFailure(failure: .limited, status: 429)
                 }
@@ -1698,6 +1839,11 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         var allowRefresh = true
         var forceRefreshNext = false
         var didRefreshRegistry = false
+        var currentSession = session
+        var didAttemptSessionRecovery = false
+        var didRecoverSession = false
+        var useSameOriginAPI = prefersSameOriginGraphQL
+        var didTrySameOriginFallback = false
         var dynamicFeaturesBase = features
         let entryTime = now()
         if isBucketBlocked(operation, at: entryTime) {
@@ -1712,7 +1858,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             let wasForcedRefresh = forceRefreshNext
             do {
                 current = try await ensureRegistry(
-                    session: session,
+                    session: currentSession,
                     force: forceRefreshNext,
                     requiredOperation: forceRefreshNext ? operation : nil
                 )
@@ -1754,7 +1900,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             }
             let (data, http) = try await sendWithCSRFRetry(
                 bucket: operation,
-                session: session
+                session: currentSession
             ) { activeSession in
                 guard let req = await self.makeRequest(
                     operation: operation,
@@ -1764,7 +1910,8 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                     fieldToggles: fieldToggles,
                     bearer: bearer,
                     session: activeSession,
-                    forcePOST: forcePOST
+                    forcePOST: forcePOST,
+                    sameOrigin: useSameOriginAPI
                 ) else { throw ReaderFailure.unavailable }
                 return req
             }
@@ -1816,6 +1963,43 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             let isEmptyAuthless403 = isMutation
                 && http.statusCode == 403
                 && ((object?["errors"] as? [[String: Any]])?.isEmpty != false)
+            let isAuthStatus = (http.statusCode == 401 || http.statusCode == 403)
+            let isLoginHTMLResponse: Bool = {
+                if let path = http.url?.path.lowercased(),
+                   path.contains("/i/flow/login") || path == "/login" {
+                    return true
+                }
+                guard object == nil,
+                      let snippet = String(data: data.prefix(256), encoding: .utf8)?.lowercased() else {
+                    return false
+                }
+                return snippet.contains("<!doctype html") || snippet.contains("<html") || snippet.contains("/i/flow/login")
+            }()
+
+            // Single-flight silent session recovery via `/home` for reads & non-empty 401/403 responses
+            // (refreshes rotated `ct0`, `__cf_bm`, `auth_token`, `kdt` and transaction snapshot).
+            if (isAuthStatus || isLoginHTMLResponse),
+               !didAttemptSessionRecovery,
+               !(isEmptyAuthless403 && allowRefresh) {
+                didAttemptSessionRecovery = true
+                if let recovered = await recoverSessionSilently(failedSession: effectiveSession(currentSession)) {
+                    currentSession = recovered
+                    didRecoverSession = true
+                    continue
+                }
+            }
+
+            // If `/home` confirmed cookies are valid yet cross-subdomain `api.x.com` still returned 401/403,
+            // fall back once to X's same-origin endpoint (`https://x.com/i/api/graphql/...`).
+            if isAuthStatus,
+               (didRecoverSession || didRefreshRegistry),
+               !useSameOriginAPI,
+               !didTrySameOriginFallback {
+                useSameOriginAPI = true
+                didTrySameOriginFallback = true
+                continue
+            }
+
             let retryable = [404, 422].contains(http.statusCode) || isQueryError(object) || isEmptyAuthless403
             if retryable, allowRefresh {
                 let currentNow = now()
@@ -1832,6 +2016,9 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                     } else {
                         lastForceRefreshAttemptAt = currentNow
                     }
+                    if isEmptyAuthless403 {
+                        didAttemptSessionRecovery = true
+                    }
                     allowRefresh = false
                     forceRefreshNext = true
                     continue
@@ -1845,14 +2032,18 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                 }
             }
             do {
-                return try decode(
+                let decoded = try decode(
                     object,
                     status: http.statusCode,
                     rawData: data,
                     response: http,
                     mutationOperation: isMutation ? operation : nil,
-                    didRefreshRegistry: didRefreshRegistry
+                    didRefreshRegistry: didRefreshRegistry || didRecoverSession
                 )
+                if useSameOriginAPI && !prefersSameOriginGraphQL {
+                    prefersSameOriginGraphQL = true
+                }
+                return decoded
             } catch let failure as HTTPFailure where failure.failure == .limited && http.statusCode != 429 {
                 recordBodyRateLimit(bucket: operation, response: http)
                 throw failure
@@ -1864,70 +2055,170 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
     }
 
     private func effectiveSession(_ base: ReaderXWebSession) -> ReaderXWebSession {
-        guard let rotated = rotatedCSRFToken,
-              !rotated.isEmpty,
-              rotatedCSRFSource == base.csrfToken,
-              rotated != base.csrfToken else {
+        guard !cookieOverlay.isEmpty else { return base }
+        if !cookieOverlayKnownAuthTokens.isEmpty,
+           let baseAuth = base.authToken,
+           !cookieOverlayKnownAuthTokens.contains(baseAuth) {
             return base
         }
-        let updatedCookie = Self.replacingCookie(named: "ct0", with: rotated, in: base.cookieHeader)
-        return ReaderXWebSession(cookieHeader: updatedCookie, csrfToken: rotated, userID: base.userID)
-    }
-
-    private static func replacingCookie(named name: String, with value: String, in header: String) -> String {
-        var replaced = false
-        var parts = header.split(separator: ";").map { raw -> String in
-            let trimmed = raw.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("\(name)=") {
-                replaced = true
-                return "\(name)=\(value)"
-            }
-            return trimmed
-        }.filter { !$0.isEmpty }
-        if !replaced {
-            parts.append("\(name)=\(value)")
-        }
-        return parts.joined(separator: "; ")
-    }
-
-    private static func extractRotatedCSRFToken(from response: HTTPURLResponse) -> String? {
-        guard let url = response.url else { return nil }
-        var headers: [String: String] = [:]
-        for (rawKey, rawValue) in response.allHeaderFields {
-            guard let key = rawKey as? String, let value = rawValue as? String else { continue }
-            headers[key] = value
-        }
-        for cookie in HTTPCookie.cookies(withResponseHeaderFields: headers, for: url) {
-            if cookie.name == "ct0", !cookie.value.isEmpty {
-                return cookie.value
+        var merged = [String: String]()
+        for rawPart in base.cookieHeader.split(separator: ";") {
+            let trimmed = rawPart.trimmingCharacters(in: .whitespaces)
+            guard let eq = trimmed.firstIndex(of: "=") else { continue }
+            let name = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+            let value = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            if !name.isEmpty, !value.isEmpty {
+                merged[name] = value
             }
         }
-        return nil
-    }
-
-    private static func responseContainsCSRFError(_ data: Data) -> Bool {
-        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let errors = object["errors"] as? [[String: Any]] else { return false }
-        return errors.contains { error in
-            if (error["code"] as? Int) == 353 { return true }
-            let message = (error["message"] as? String ?? "").lowercased()
-            return message.contains("csrf")
+        for (name, value) in cookieOverlay {
+            if value.isEmpty {
+                merged.removeValue(forKey: name)
+            } else {
+                merged[name] = value
+            }
         }
+        let header = merged.keys.sorted().compactMap { key -> String? in
+            guard let val = merged[key], !val.isEmpty else { return nil }
+            return "\(key)=\(val)"
+        }.joined(separator: "; ")
+        let csrf = merged["ct0"] ?? base.csrfToken
+        let uid = ReaderXWebSession.userID(fromTWID: merged["twid"]) ?? base.userID
+        return ReaderXWebSession(cookieHeader: header, csrfToken: csrf, userID: uid)
     }
 
-    private func observeRotatedCSRF(
+    @discardableResult
+    private func observeResponseCookies(
         in response: HTTPURLResponse,
-        baseSession: ReaderXWebSession,
-        currentToken: String
-    ) async -> String? {
-        guard let freshToken = Self.extractRotatedCSRFToken(from: response),
-              freshToken != currentToken else {
+        baseSession: ReaderXWebSession?
+    ) async -> (csrfChanged: Bool, cookiesChanged: Bool) {
+        let currentNow = now()
+        let parsed = ReaderXWebCookieSelection.extractResponseCookies(from: response, now: currentNow)
+        guard !parsed.isEmpty else { return (false, false) }
+        if let baseAuth = baseSession?.authToken {
+            cookieOverlayKnownAuthTokens.insert(baseAuth)
+        }
+        let previousCT0 = cookieOverlay["ct0"] ?? baseSession?.csrfToken
+        var csrfChanged = false
+        var cookiesChanged = false
+        var rotatedCT0: String?
+        for cookie in parsed {
+            if cookie.value.isEmpty || cookie.isExpired(at: currentNow) {
+                if cookieOverlay[cookie.name] != "" {
+                    cookieOverlay[cookie.name] = ""
+                    cookiesChanged = true
+                }
+            } else {
+                if cookie.name == "auth_token" {
+                    cookieOverlayKnownAuthTokens.insert(cookie.value)
+                }
+                if cookieOverlay[cookie.name] != cookie.value {
+                    cookieOverlay[cookie.name] = cookie.value
+                    cookiesChanged = true
+                }
+                if cookie.name == "ct0", cookie.value != previousCT0 {
+                    csrfChanged = true
+                    rotatedCT0 = cookie.value
+                }
+            }
+        }
+        await sessions.mergeResponseCookies(parsed, forUserID: baseSession?.userID ?? activeUserID)
+        if let rotatedCT0 {
+            await sessions.updateCSRFToken(rotatedCT0)
+        }
+        return (csrfChanged, cookiesChanged)
+    }
+
+    /// Deduplicated single-flight session recovery via store reload and `GET https://x.com/home`.
+    /// Refreshes rotated `ct0`, `__cf_bm`, `auth_token`, `kdt` and transaction key without surfacing
+    /// a false sign-out when X cookies are still valid.
+    private func recoverSessionSilently(failedSession: ReaderXWebSession) async -> ReaderXWebSession? {
+        let overlaid = effectiveSession(failedSession)
+        if overlaid.csrfToken != failedSession.csrfToken || overlaid.cookieHeader != failedSession.cookieHeader {
+            return overlaid
+        }
+        if let existingTask = sessionRecoveryTask {
+            return await existingTask.value
+        }
+        if let reloaded = await sessions.forceReloadFromStore() {
+            let effectiveReloaded = effectiveSession(reloaded)
+            if effectiveReloaded.authToken != failedSession.authToken
+                || effectiveReloaded.csrfToken != failedSession.csrfToken
+                || effectiveReloaded.cookieHeader != failedSession.cookieHeader {
+                return effectiveReloaded
+            }
+        }
+        let currentNow = now()
+        if policy.sessionRecoveryCooldown > 0,
+           let lastAttempt = lastSessionRecoveryAttemptAt,
+           currentNow.timeIntervalSince(lastAttempt) < policy.sessionRecoveryCooldown {
             return nil
         }
-        rotatedCSRFSource = baseSession.csrfToken
-        rotatedCSRFToken = freshToken
-        await sessions.updateCSRFToken(freshToken)
-        return freshToken
+        if isBucketBlocked(Self.bootstrapBucket, at: currentNow) {
+            return nil
+        }
+        lastSessionRecoveryAttemptAt = currentNow
+        let task = Task<ReaderXWebSession?, Never> {
+            guard let homeURL = URL(string: "https://x.com/home") else { return nil }
+            let req = self.homeNavigationRequest(for: homeURL, session: failedSession)
+            guard let (data, resp) = try? await self.sendGoverned(
+                req,
+                bucket: Self.bootstrapBucket,
+                exemptFromPacing: true,
+                session: failedSession
+            ) else {
+                return nil
+            }
+            if Self.isDefinitiveLoginRedirect(resp.url) {
+                await self.onInvalidateTransaction?()
+                await self.sessions.invalidateAuthSession(matchingAuthToken: failedSession.authToken)
+                return nil
+            }
+            if Self.isLoginOrChallengeRedirect(resp.url) || !(200...299).contains(resp.statusCode) {
+                return nil
+            }
+            if let snippet = String(data: data.prefix(8192), encoding: .utf8),
+               snippet.localizedCaseInsensitiveContains("/account/access") && !snippet.contains("twitter-site-verification") {
+                return nil
+            }
+            if let html = String(data: data, encoding: .utf8),
+               let snapshot = ReaderXWebTransactionParser.snapshot(from: html, loadedAt: self.now()) {
+                await self.onTransactionSnapshot?(snapshot)
+            }
+            if let refreshedFromStore = await self.sessions.session() {
+                return self.effectiveSession(refreshedFromStore)
+            }
+            return self.effectiveSession(failedSession)
+        }
+        sessionRecoveryTask = task
+        defer { sessionRecoveryTask = nil }
+        return await task.value
+    }
+
+    private func sendAuthenticatedRequest(
+        bucket: String,
+        session: ReaderXWebSession,
+        exemptFromPacing: Bool = false,
+        buildRequest: (ReaderXWebSession) async throws -> URLRequest
+    ) async throws -> (Data, HTTPURLResponse) {
+        let (data, response) = try await sendWithCSRFRetry(
+            bucket: bucket,
+            session: session,
+            exemptFromPacing: exemptFromPacing,
+            buildRequest: buildRequest
+        )
+        guard response.statusCode == 401 || response.statusCode == 403 else {
+            return (data, response)
+        }
+        guard let recovered = await recoverSessionSilently(failedSession: effectiveSession(session)) else {
+            return (data, response)
+        }
+        return try await sendWithCSRFRetry(
+            bucket: bucket,
+            session: recovered,
+            exemptFromPacing: true,
+            buildRequest: buildRequest
+        )
     }
 
     private func sendWithCSRFRetry(
@@ -1938,18 +2229,21 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
     ) async throws -> (Data, HTTPURLResponse) {
         let initialSession = effectiveSession(session)
         let firstRequest = try await buildRequest(initialSession)
-        let (data, response) = try await sendGoverned(firstRequest, bucket: bucket, exemptFromPacing: exemptFromPacing)
-        let rotated = await observeRotatedCSRF(in: response, baseSession: session, currentToken: initialSession.csrfToken)
-        guard response.statusCode == 403,
-              Self.responseContainsCSRFError(data),
-              rotated != nil else {
+        let (data, response) = try await sendGoverned(
+            firstRequest,
+            bucket: bucket,
+            exemptFromPacing: exemptFromPacing,
+            session: session
+        )
+        let refreshedSession = effectiveSession(session)
+        let csrfRotated = !refreshedSession.csrfToken.isEmpty && refreshedSession.csrfToken != initialSession.csrfToken
+        let authRotated = refreshedSession.authToken != nil && refreshedSession.authToken != initialSession.authToken
+        let shouldRetry = (response.statusCode == 403 && csrfRotated) || (response.statusCode == 401 && authRotated)
+        guard shouldRetry else {
             return (data, response)
         }
-        let refreshedSession = effectiveSession(session)
         let retryRequest = try await buildRequest(refreshedSession)
-        let (retryData, retryResponse) = try await sendGoverned(retryRequest, bucket: bucket, exemptFromPacing: true)
-        _ = await observeRotatedCSRF(in: retryResponse, baseSession: session, currentToken: refreshedSession.csrfToken)
-        return (retryData, retryResponse)
+        return try await sendGoverned(retryRequest, bucket: bucket, exemptFromPacing: true, session: session)
     }
 
     private func makeRequest(
@@ -1960,9 +2254,12 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         fieldToggles: String?,
         bearer: String,
         session: ReaderXWebSession,
-        forcePOST: Bool = false
+        forcePOST: Bool = false,
+        sameOrigin: Bool = false
     ) async -> URLRequest? {
-        let endpointString = "https://api.x.com/graphql/\(queryID)/\(operation)"
+        let endpointString = sameOrigin
+            ? "https://x.com/i/api/graphql/\(queryID)/\(operation)"
+            : "https://api.x.com/graphql/\(queryID)/\(operation)"
         guard var components = URLComponents(string: endpointString) else {
             return nil
         }
@@ -2024,8 +2321,13 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         request.setValue(Self.clientLanguage, forHTTPHeaderField: "x-twitter-client-language")
         request.setValue("https://x.com/home", forHTTPHeaderField: "Referer")
         request.setValue("https://x.com", forHTTPHeaderField: "Origin")
-        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("*/*", forHTTPHeaderField: "Accept")
+        request.setValue(Self.acceptLanguageHeader, forHTTPHeaderField: "Accept-Language")
+        request.setValue("empty", forHTTPHeaderField: "Sec-Fetch-Dest")
+        request.setValue("cors", forHTTPHeaderField: "Sec-Fetch-Mode")
+        let isSameOriginHost = url.host?.lowercased() == "x.com"
+        request.setValue(isSameOriginHost ? "same-origin" : "same-site", forHTTPHeaderField: "Sec-Fetch-Site")
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         request.setValue("no-cache", forHTTPHeaderField: "Pragma")
         if let body {
@@ -2313,16 +2615,12 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         let started = ProcessInfo.processInfo.systemUptime
         guard let homeURL = URL(string: "https://x.com/home") else { throw ReaderFailure.unavailable }
         let activeSession = effectiveSession(session)
-        var home = URLRequest(url: homeURL)
-        home.httpShouldHandleCookies = false
-        home.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        home.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
-        home.setValue(activeSession.cookieHeader, forHTTPHeaderField: "Cookie")
+        let home = homeNavigationRequest(for: homeURL, session: session)
         let (homeData, homeResponse): (Data, HTTPURLResponse)
         do {
             (homeData, homeResponse) = try await {
                 do {
-                    return try await sendGoverned(home, bucket: Self.bootstrapBucket)
+                    return try await sendGoverned(home, bucket: Self.bootstrapBucket, session: session)
                 } catch {
                     guard Self.isTransientBootstrapTransportError(error), !Task.isCancelled else {
                         throw error
@@ -2331,7 +2629,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                         try? await sleep(policy.bootstrapRetryDelay)
                     }
                     guard !Task.isCancelled else { throw CancellationError() }
-                    return try await sendGoverned(home, bucket: Self.bootstrapBucket, exemptFromPacing: true)
+                    return try await sendGoverned(home, bucket: Self.bootstrapBucket, exemptFromPacing: true, session: session)
                 }
             }()
         } catch let http as HTTPFailure {
@@ -2344,6 +2642,16 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             diagnostics?.record(operation: .bootstrap, elapsedMs: elapsed,
                                 outcome: .failed(failure: ReaderFailure(error), http: nil, error: error))
             throw error
+        }
+        if Self.isLoginOrChallengeRedirect(homeResponse.url) {
+            let elapsed = Int(max(0, ProcessInfo.processInfo.systemUptime - started) * 1000)
+            await onInvalidateTransaction?()
+            if Self.isDefinitiveLoginRedirect(homeResponse.url) {
+                await sessions.invalidateAuthSession(matchingAuthToken: activeSession.authToken)
+            }
+            diagnostics?.record(operation: .bootstrap, elapsedMs: elapsed,
+                                outcome: .failed(failure: .forbidden, http: 401, error: nil))
+            throw HTTPFailure(failure: .forbidden, status: 401)
         }
         guard (200...299).contains(homeResponse.statusCode),
               let html = String(data: homeData, encoding: .utf8) else {
@@ -2358,14 +2666,14 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
             throw HTTPFailure(failure: failure, status: homeResponse.statusCode)
         }
 
-        _ = await observeRotatedCSRF(in: homeResponse, baseSession: session, currentToken: activeSession.csrfToken)
-
         var dynamicIndices: [Int]?
         var seededTransactionWithDynamicIndices = false
         if let ondemandURL = ReaderXWebTransactionParser.ondemandScriptURL(in: html) {
             var ondemandReq = URLRequest(url: ondemandURL)
             ondemandReq.httpShouldHandleCookies = false
-            ondemandReq.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+            ondemandReq.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+            ondemandReq.setValue("*/*", forHTTPHeaderField: "Accept")
+            ondemandReq.setValue("https://x.com/home", forHTTPHeaderField: "Referer")
             if let (data, resp) = try? await transport.send(ondemandReq),
                (200...299).contains(resp.statusCode),
                let script = String(data: data, encoding: .utf8) {
@@ -2385,7 +2693,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
         let maxScannedScripts = 48
         let batchSize = max(1, policy.bootstrapScriptConcurrency)
         let activeTransport = self.transport
-        let userAgent = Self.userAgent
+        let userAgent = self.userAgent
 
         scanLoop: while !queue.isEmpty, seen.count < maxScannedScripts {
             if Task.isCancelled { break }
@@ -2519,7 +2827,7 @@ actor ReaderXWebSource: ReaderBrowseSource, ReaderViewer, ReaderSessionWriteProv
                 if (discoveredBearer ?? registry.bearer) != nil,
                    hasTargetOp,
                    satisfiedTargetedSearch
-                    || (hasTxIndices && ((hasAllCoreOps && hasWriteCoverage) || (hasXWebScripts && hasAllRelayWriteOps) || budgetExceeded)) {
+                    || (hasTxIndices && ((hasAllCoreOps && hasWriteCoverage) || budgetExceeded)) {
                     break scanLoop
                 }
             }

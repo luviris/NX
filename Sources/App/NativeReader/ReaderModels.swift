@@ -541,6 +541,99 @@ struct ReaderActionFeedback: Identifiable, Equatable, Sendable {
     let id = UUID()
     let message: String
     let isError: Bool
+    var fallbackURL: URL? = nil
+}
+
+/// Pure-Foundation URL mapper for temporary web fallback when native mode hits an error.
+enum ReaderWebFallback {
+    static let homeURL = URL(string: "https://x.com/home") ?? URL(fileURLWithPath: "/")
+
+    private static func cleanHandle(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "@ \t\n\r"))
+        guard !trimmed.isEmpty, trimmed.count <= 30,
+              trimmed.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }) else {
+            return nil
+        }
+        return trimmed
+    }
+
+    static func url(for lane: ReaderLane) -> URL {
+        switch lane {
+        case .following, .recommended, .media, .imported:
+            return homeURL
+        case .saved:
+            return URL(string: "https://x.com/i/bookmarks") ?? homeURL
+        }
+    }
+
+    static func url(forPostID id: String, permalink: URL? = nil) -> URL {
+        if let permalink, ReaderXRoute.parse(permalink) != nil {
+            return permalink
+        }
+        if ReaderMutation.validID(id), let url = URL(string: "https://x.com/i/status/\(id)") {
+            return url
+        }
+        return homeURL
+    }
+
+    static func url(forHandle handle: String) -> URL {
+        guard let clean = cleanHandle(handle), let url = URL(string: "https://x.com/\(clean)") else {
+            return homeURL
+        }
+        return url
+    }
+
+    static func url(for section: ReaderSection) -> URL {
+        switch section {
+        case .media:
+            return homeURL
+        case .bookmarks, .bookmarkSearch:
+            return URL(string: "https://x.com/i/bookmarks") ?? homeURL
+        case .notifications:
+            return URL(string: "https://x.com/notifications") ?? homeURL
+        case .explore:
+            return URL(string: "https://x.com/explore") ?? homeURL
+        case .list(let id, _):
+            let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, trimmed.allSatisfy(\.isNumber),
+               let url = URL(string: "https://x.com/i/lists/\(trimmed)") {
+                return url
+            }
+            return URL(string: "https://x.com/i/lists") ?? homeURL
+        case .search(let query, let order):
+            var comps = URLComponents(string: "https://x.com/search")
+            var items = [URLQueryItem(name: "q", value: query)]
+            if order == .latest {
+                items.append(URLQueryItem(name: "f", value: "live"))
+            }
+            comps?.queryItems = items
+            return comps?.url ?? (URL(string: "https://x.com/search") ?? homeURL)
+        case .accounts(let query):
+            var comps = URLComponents(string: "https://x.com/search")
+            comps?.queryItems = [
+                URLQueryItem(name: "q", value: query),
+                URLQueryItem(name: "f", value: "user")
+            ]
+            return comps?.url ?? (URL(string: "https://x.com/search") ?? homeURL)
+        case .profile(let handle, let tab):
+            guard let clean = cleanHandle(handle) else { return homeURL }
+            let suffix: String
+            switch tab {
+            case .posts: suffix = ""
+            case .replies: suffix = "/with_replies"
+            case .media: suffix = "/media"
+            case .likes: suffix = "/likes"
+            }
+            return URL(string: "https://x.com/\(clean)\(suffix)") ?? homeURL
+        case .followers(let handle, _):
+            guard let clean = cleanHandle(handle) else { return homeURL }
+            return URL(string: "https://x.com/\(clean)/followers") ?? homeURL
+        case .following(let handle, _):
+            guard let clean = cleanHandle(handle) else { return homeURL }
+            return URL(string: "https://x.com/\(clean)/following") ?? homeURL
+        }
+    }
 }
 
 struct ReaderAutoTranslateConfig: Equatable, Sendable {
@@ -1411,6 +1504,16 @@ enum ReaderFailure: Error, Equatable {
     case offline, timedOut, networkTimeout, cancelled, forbidden, limited, unavailable, malformed, invalidCursor, sample
 
     var needsSignIn: Bool { self == .forbidden }
+
+    /// Whether temporarily opening X web fallback can help recover from this failure.
+    var supportsWebFallback: Bool {
+        switch self {
+        case .offline, .cancelled:
+            return false
+        case .timedOut, .networkTimeout, .forbidden, .limited, .unavailable, .malformed, .invalidCursor, .sample:
+            return true
+        }
+    }
 
     var message: String {
         switch self {

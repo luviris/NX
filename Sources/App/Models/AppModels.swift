@@ -141,6 +141,18 @@ enum XTabRoute: String, CaseIterable, Codable, Identifiable {
     case settings = "/__settings__"
 
     static let defaultBarItems: [XTabRoute] = [.home, .explore, .notifications, .messages]
+    static let nativeSupportedRoutes: [XTabRoute] = [.home, .explore, .notifications, .bookmarks, .profile]
+
+    static func nativeTabs(from items: [XTabRoute]) -> [XTabRoute] {
+        var result: [XTabRoute] = []
+        for item in items where nativeSupportedRoutes.contains(item) && !result.contains(item) {
+            result.append(item)
+        }
+        if !result.contains(.home) {
+            result.insert(.home, at: 0)
+        }
+        return result.isEmpty ? nativeSupportedRoutes : result
+    }
 
     var id: String { rawValue }
 

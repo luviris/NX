@@ -88,25 +88,31 @@ final class NXDiagnostics: ObservableObject {
         pendingWrite = nil
         guard enabled && persistAcrossLaunches, let url = storageURL else { return }
         let snapshot = PersistedStore(version: 1, events: Array(events.suffix(Self.limit)), discarded: discarded)
-        ioQueue.async {
+        ioQueue.sync {
             Self.writePayload(snapshot, to: url)
         }
     }
 
-    fileprivate func savePersistedEvents() {
+    fileprivate func savePersistedEvents(immediate: Bool = false) {
         guard enabled && persistAcrossLaunches, let url = storageURL else { return }
         if events.isEmpty {
             removePersistedEvents()
             return
         }
         let payload = PersistedStore(version: 1, events: Array(events.suffix(Self.limit)), discarded: discarded)
-        if asyncPersistence {
+        if asyncPersistence && !immediate {
             pendingWrite?.cancel()
             let work = DispatchWorkItem {
                 Self.writePayload(payload, to: url)
             }
             pendingWrite = work
             ioQueue.asyncAfter(deadline: .now() + 0.25, execute: work)
+        } else if asyncPersistence {
+            pendingWrite?.cancel()
+            pendingWrite = nil
+            ioQueue.async {
+                Self.writePayload(payload, to: url)
+            }
         } else {
             Self.writePayload(payload, to: url)
         }
@@ -303,7 +309,7 @@ final class NXDiagnostics: ObservableObject {
                 log.discarded += 1
             }
             log.events.append(event)
-            log.savePersistedEvents()
+            log.savePersistedEvents(immediate: level == .failure)
         }
     }
 

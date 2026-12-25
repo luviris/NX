@@ -52,7 +52,13 @@ document.addEventListener("DOMContentLoaded", async () => {
       const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
       const url = new URL(tab.url);
       if (supportedHosts.has(url.hostname)) {
-        window.location.href = `${appConfig.scheme}://open?url=${encodeURIComponent(tab.url)}`;
+        const target = `${appConfig.scheme}://open?url=${encodeURIComponent(tab.url)}`;
+        if (typeof tab.id === "number" && browser.tabs && typeof browser.tabs.update === "function") {
+          await browser.tabs.update(tab.id, { url: target });
+          window.close();
+        } else {
+          window.location.href = target;
+        }
       } else {
         status.textContent = t("当前页面不是 X / Twitter 链接", "Current page is not an X / Twitter link");
       }

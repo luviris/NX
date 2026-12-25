@@ -5,8 +5,22 @@ import UIKit
 
 struct AppearanceSettingsView: View {
     @ObservedObject var settings: AppSettingsStore
+    var readerMode: Bool = false
+    @ScaledMetric(relativeTo: .body) private var previewScale: CGFloat = 1
 
     var body: some View {
+        Group {
+            if readerMode {
+                ReaderAppearance()
+            } else {
+                webAppearanceForm
+            }
+        }
+        .navigationTitle(nxL(NXSetting.appearance.rawValue))
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var webAppearanceForm: some View {
         Form {
             Section("外观模式 · 所有账号共用") {
                 Picker("色彩模式", selection: $settings.enhancements.colorSchemePreference) {
@@ -18,7 +32,7 @@ struct AppearanceSettingsView: View {
             }
 
             Section("主题强调色") {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 6), spacing: 14) {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 6), spacing: 8) {
                     ForEach(AppThemeAccent.allCases) { accent in
                         Button {
                             settings.enhancements.themeAccent = accent
@@ -26,20 +40,22 @@ struct AppearanceSettingsView: View {
                             ZStack {
                                 Circle()
                                     .fill(accent == .monochrome ? Color(.label) : accent.color)
-                                    .frame(width: 36, height: 36)
+                                    .frame(width: 34, height: 34)
                                 if settings.enhancements.themeAccent == accent {
                                     Image(systemName: "checkmark")
                                         .font(.caption.bold())
                                         .foregroundStyle(accent == .monochrome ? Color(.systemBackground) : Color.white)
                                 }
                             }
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(nxL(accent.rawValue))
                         .accessibilityAddTraits(settings.enhancements.themeAccent == accent ? .isSelected : [])
                     }
                 }
-                .padding(.vertical, 6)
+                .padding(.vertical, 4)
             }
 
             Section("推文排版预览") {
@@ -69,7 +85,7 @@ struct AppearanceSettingsView: View {
                     }
 
                     Text("精致、纯净、无广告的 X 浏览体验。调节下方字号与行距，可实时查看阅读舒适度。")
-                        .font(.system(size: 15.2 * settings.enhancements.fontScale))
+                        .font(.system(size: 15.2 * settings.enhancements.fontScale * previewScale))
                         .lineSpacing(max(1, (settings.enhancements.lineSpacing - 1.15) * 8))
                 }
                 .padding(.vertical, 6)
@@ -103,8 +119,6 @@ struct AppearanceSettingsView: View {
                 NavigationLink(nxL(NXSetting.files.rawValue)) { NXAppearanceTransferView(settings: settings) }
             }
         }
-        .navigationTitle(nxL(NXSetting.appearance.rawValue))
-        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -117,11 +131,14 @@ struct TabBarCustomizationView: View {
     private let maxTabCount = 5
 
     private var activeTabs: [XTabRoute] {
-        settings.enhancements.customTabBarItems
+        readerMode
+            ? XTabRoute.nativeTabs(from: settings.enhancements.customTabBarItems)
+            : settings.enhancements.customTabBarItems
     }
 
     private var availableTabs: [XTabRoute] {
-        XTabRoute.allCases.filter { !activeTabs.contains($0) }
+        let pool = readerMode ? XTabRoute.nativeSupportedRoutes : XTabRoute.allCases
+        return pool.filter { !activeTabs.contains($0) }
     }
 
     var body: some View {
@@ -145,7 +162,7 @@ struct TabBarCustomizationView: View {
                 } header: {
                     Text("沉浸式原生导航")
                 } footer: {
-                    Text("复点当前底栏标签可返回根页、滚回顶部或刷新；下方可自定义底栏显示的标签顺序。")
+                    Text("复点当前底栏标签可返回根页、滚回顶部或刷新；下方可自定义原生底栏的标签与顺序。")
                 }
             }
 
@@ -169,17 +186,19 @@ struct TabBarCustomizationView: View {
                             .padding(.vertical, settings.enhancements.showTabBarLabels ? 8 : 11)
                         }
 
-                        VStack(spacing: settings.enhancements.showTabBarLabels ? 3 : 0) {
-                            Image(systemName: "ellipsis.circle")
-                                .font(.system(size: settings.enhancements.showTabBarLabels ? 19 : 21))
-                            if settings.enhancements.showTabBarLabels {
-                                Text("更多")
-                                    .font(.system(size: 10, weight: .medium))
+                        if !readerMode {
+                            VStack(spacing: settings.enhancements.showTabBarLabels ? 3 : 0) {
+                                Image(systemName: "ellipsis.circle")
+                                    .font(.system(size: settings.enhancements.showTabBarLabels ? 19 : 21))
+                                if settings.enhancements.showTabBarLabels {
+                                    Text("更多")
+                                        .font(.system(size: 10, weight: .medium))
+                                }
                             }
+                            .foregroundStyle(Color.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, settings.enhancements.showTabBarLabels ? 8 : 11)
                         }
-                        .foregroundStyle(Color.secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, settings.enhancements.showTabBarLabels ? 8 : 11)
                     }
                     .background(.ultraThinMaterial)
                 }
@@ -193,16 +212,17 @@ struct TabBarCustomizationView: View {
 
             Section {
                 ForEach(activeTabs) { tab in
+                    let removable = readerMode ? (tab != .home && activeTabs.count > 1) : (activeTabs.count > 1)
                     HStack(spacing: 12) {
                         Button {
                             removeTab(tab)
                         } label: {
                             Image(systemName: "minus.circle.fill")
-                                .foregroundStyle(activeTabs.count > 1 ? Color.red : Color.secondary.opacity(0.35))
+                                .foregroundStyle(removable ? Color.red : Color.secondary.opacity(0.35))
                                 .font(.title3)
                         }
                         .buttonStyle(.plain)
-                        .disabled(activeTabs.count <= 1)
+                        .disabled(!removable)
                         .accessibilityLabel("从底栏移除\(tab.title)")
 
                         Image(systemName: tab.activeIcon)
@@ -219,7 +239,9 @@ struct TabBarCustomizationView: View {
             } header: {
                 Text("已显示项（\(activeTabs.count)/\(maxTabCount)）")
             } footer: {
-                Text("点击右上角「编辑」或直接长按条目可上下拖拽调整顺序；右侧「更多」菜单始终保留以防误隐藏设置入口。")
+                Text(readerMode
+                     ? "点击右上角「编辑」或直接长按条目可上下拖拽调整顺序；「首页」固定保留。"
+                     : "点击右上角「编辑」或直接长按条目可上下拖拽调整顺序；右侧「更多」菜单始终保留以防误隐藏设置入口。")
             }
 
             if !availableTabs.isEmpty {
@@ -256,14 +278,16 @@ struct TabBarCustomizationView: View {
 
             Section("显示样式") {
                 Toggle("显示底栏文字标签", isOn: $settings.enhancements.showTabBarLabels)
-                if settings.enhancements.navigationStyle != .nativeTabBar {
+                if !readerMode && settings.enhancements.navigationStyle != .nativeTabBar {
                     Button("切换为「原生底栏」以应用设置") {
                         settings.enhancements.navigationStyle = .nativeTabBar
                     }
                 }
                 Button("恢复默认底栏", role: .destructive) {
                     withAnimation {
-                        settings.enhancements.customTabBarItems = XTabRoute.defaultBarItems
+                        settings.enhancements.customTabBarItems = readerMode
+                            ? XTabRoute.nativeSupportedRoutes
+                            : XTabRoute.defaultBarItems
                         settings.enhancements.showTabBarLabels = true
                     }
                 }
@@ -277,24 +301,33 @@ struct TabBarCustomizationView: View {
         }
     }
 
+    private func updateTabs(_ transform: (inout [XTabRoute]) -> Void) {
+        var next = activeTabs
+        transform(&next)
+        if readerMode {
+            next = XTabRoute.nativeTabs(from: next)
+        }
+        settings.enhancements.customTabBarItems = next
+    }
+
     private func addTab(_ tab: XTabRoute) {
         guard activeTabs.count < maxTabCount, !activeTabs.contains(tab) else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         withAnimation {
-            settings.enhancements.customTabBarItems.append(tab)
+            updateTabs { $0.append(tab) }
         }
     }
 
     private func removeTab(_ tab: XTabRoute) {
-        guard activeTabs.count > 1 else { return }
+        guard activeTabs.count > 1, !(readerMode && tab == .home) else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         withAnimation {
-            settings.enhancements.customTabBarItems.removeAll { $0 == tab }
+            updateTabs { $0.removeAll { $0 == tab } }
         }
     }
 
     private func moveTabs(from source: IndexSet, to destination: Int) {
-        settings.enhancements.customTabBarItems.move(fromOffsets: source, toOffset: destination)
+        updateTabs { $0.move(fromOffsets: source, toOffset: destination) }
     }
 }
 
@@ -317,7 +350,7 @@ struct MediaPlaybackSettingsView: View {
             } header: {
                 Text("画质与起播 · 所有账号共用")
             } footer: {
-                Text("默认以极致原画 HLS 自适应流起播，播放时可实时查看清晰度或切换 MP4 档位。保存到相册与上传 Google Drive 仅使用 MP4 直链。")
+                Text("默认以极致原画 HLS 自适应流起播，播放时可实时查看清晰度或切换 MP4 档位。保存到相册与上传 Google Drive 同时支持 MP4 固定画质与 HLS 原画导出。")
             }
 
             NXPlaybackSection(settings: settings)
@@ -424,18 +457,7 @@ struct ContentFilterSettingsView: View {
 
     var body: some View {
         Form {
-            if readerMode {
-                Section {
-                    DisclosureGroup("网页兜底模式专属净化") {
-                        Toggle("屏蔽推广与广告推文（网页）", isOn: $settings.enhancements.hidePromotedTweets)
-                        Toggle("自动关闭 X 广告、会员与官方 App 弹窗", isOn: $settings.enhancements.hideUpsellBanners)
-                        Toggle("隐藏 Grok 入口与按钮", isOn: $settings.enhancements.hideGrokButtons)
-                        Toggle("隐藏网页推文阅读量（Views）", isOn: $settings.enhancements.hideViewCounts)
-                    }
-                } footer: {
-                    Text("原生模式已默认自动过滤推广与广告，上方选项仅在切回网页兜底模式时生效。")
-                }
-            } else {
+            if !readerMode {
                 Section {
                     Toggle("屏蔽推广与广告推文", isOn: $settings.enhancements.hidePromotedTweets)
                 } header: {
@@ -643,17 +665,7 @@ struct AITranslationSettingsView: View {
 
             NXAutoTranslationSection(settings: settings)
 
-            if readerMode {
-                Section {
-                    DisclosureGroup("网页兜底模式专属") {
-                        Toggle("发现页分类标题显示中文", isOn: Binding(
-                            get: { settings.translation.translateExploreTitles != false },
-                            set: { settings.translation.translateExploreTitles = $0 }
-                        ))
-                        .id(NXSetting.explore)
-                    }
-                }
-            } else {
+            if !readerMode {
                 Section {
                     Toggle("发现页分类标题显示中文", isOn: Binding(
                         get: { settings.translation.translateExploreTitles != false },
@@ -841,6 +853,14 @@ struct ProxySettingsView: View {
 
                         TextField("端口（如 7890）", text: $portText)
                             .keyboardType(.numberPad)
+                            .toolbar {
+                                ToolbarItemGroup(placement: .keyboard) {
+                                    Spacer()
+                                    Button("完成") {
+                                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                                    }
+                                }
+                            }
                     }
 
                     Section("认证（可选）") {

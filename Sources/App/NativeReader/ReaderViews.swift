@@ -133,7 +133,7 @@ struct ReaderDetail: View {
                 await store.loadThread(id, sort: activeReplySort)
             } catch {
                 let msg = (error as? ReaderWriteError)?.message ?? "快捷回复发送失败"
-                store.showFeedback(msg, isError: true)
+                store.showFeedback(msg, isError: true, fallbackURL: post.permalink)
             }
         }
     }
@@ -297,6 +297,20 @@ struct ReaderDetail: View {
                         .font(.subheadline).frame(maxWidth: .infinity, minHeight: 50)
                 }
                 .accessibilityIdentifier("reader.retryThread")
+                if live, error.supportsWebFallback, let openWebFallback = actions.openWebFallback {
+                    Button {
+                        openWebFallback(
+                            ReaderWebFallback.url(forPostID: id, permalink: store.post(id)?.permalink),
+                            error.message
+                        )
+                    } label: {
+                        Label("临时在网页版查看此帖", systemImage: "safari")
+                            .font(.subheadline)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("reader.thread.webFallback")
+                }
             }
             .padding(.horizontal)
             .padding(.vertical, 6)
@@ -389,11 +403,29 @@ struct ReaderDetail: View {
                 }
             }
             if let moreError = store.threadMoreErrors[id] {
-                Button { Task { await store.loadMoreReplies(id) } } label: {
-                    Label(moreError.message + " · 重试加载更多", systemImage: "arrow.clockwise")
-                        .font(.subheadline).frame(maxWidth: .infinity, minHeight: 50)
+                VStack(spacing: 8) {
+                    Button { Task { await store.loadMoreReplies(id) } } label: {
+                        Label(moreError.message + " · 重试加载更多", systemImage: "arrow.clockwise")
+                            .font(.subheadline).frame(maxWidth: .infinity, minHeight: 50)
+                    }
+                    .accessibilityIdentifier("reader.retryMoreReplies")
+                    if live, moreError.supportsWebFallback, let openWebFallback = actions.openWebFallback {
+                        Button {
+                            openWebFallback(
+                                ReaderWebFallback.url(forPostID: id, permalink: store.post(id)?.permalink),
+                                moreError.message
+                            )
+                        } label: {
+                            Label("临时在网页版查看全部回复", systemImage: "safari")
+                                .font(.subheadline)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("reader.threadMore.webFallback")
+                    }
                 }
-                .accessibilityIdentifier("reader.retryMoreReplies")
+                .padding(.horizontal)
+                .padding(.bottom, 8)
             } else if store.loadingMoreThreads.contains(id) {
                 ProgressView("正在加载更多回复")
                     .font(.subheadline).frame(maxWidth: .infinity).padding(.vertical, 18)
@@ -776,7 +808,19 @@ struct ReaderCard: View {
                     .accessibilityIdentifier("reader.translate.\(post.id)")
                 }
             } else if missingContent {
-                Text("正文暂不可用").font(.subheadline).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("正文暂不可用").font(.subheadline).foregroundStyle(.secondary)
+                    if let url = post.permalink, let openWebFallback = actions.openWebFallback {
+                        Button {
+                            openWebFallback(url, nxL("正文暂不可用"))
+                        } label: {
+                            Label("临时在网页版查看原帖", systemImage: "safari")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(actions.style.tint)
+                        }
+                        .accessibilityIdentifier("reader.missingContent.webFallback")
+                    }
+                }
             }
         } else if spacious {
             HStack(alignment: .top, spacing: ReaderStyle.gutter) {
@@ -878,7 +922,19 @@ struct ReaderCard: View {
                     .padding(.leading, indent)
             } else if post.hasUnloadedMedia {
                 if focus {
-                    Label("媒体暂不可用", systemImage: "photo").font(.subheadline).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("媒体暂不可用", systemImage: "photo").font(.subheadline).foregroundStyle(.secondary)
+                        if let url = post.permalink, let openWebFallback = actions.openWebFallback {
+                            Button {
+                                openWebFallback(url, nxL("媒体暂不可用"))
+                            } label: {
+                                Label("临时在网页版查看原帖", systemImage: "safari")
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundStyle(actions.style.tint)
+                            }
+                            .accessibilityIdentifier("reader.unloadedMedia.webFallback")
+                        }
+                    }
                 } else {
                     Button { actions.open(post.id) } label: {
                         Label("打开详情查看媒体", systemImage: "photo.on.rectangle")

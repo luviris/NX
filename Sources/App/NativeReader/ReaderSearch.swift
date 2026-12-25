@@ -78,6 +78,40 @@ struct ReaderSearch: View {
     private func submit(_ text: String) {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return }
+        if let parsedURL = URL(string: value),
+           let scheme = parsedURL.scheme?.lowercased(),
+           (scheme == "http" || scheme == "https"),
+           parsedURL.host?.isEmpty == false {
+            focused = false
+            if let route = ReaderXRoute.parse(parsedURL) {
+                switch route {
+                case .post(let id):
+                    query = ""
+                    submitted = ""
+                    actions.open(id)
+                    return
+                case .author(let handle):
+                    if let openAuthor = actions.openAuthor {
+                        query = ""
+                        submitted = ""
+                        openAuthor(handle)
+                        return
+                    }
+                case .search(let extracted):
+                    query = extracted
+                    submitted = extracted
+                    store.rememberSearch(extracted)
+                    if store.canBrowse { run(tab.section(for: extracted)) }
+                    return
+                }
+            }
+            if let openExternalURL = actions.openExternalURL {
+                query = ""
+                submitted = ""
+                openExternalURL(parsedURL)
+                return
+            }
+        }
         focused = false
         query = value
         submitted = value

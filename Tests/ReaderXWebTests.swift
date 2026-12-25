@@ -118,6 +118,9 @@ enum ReaderXWebTests {
         try await searchRelayMediaEntities2AndRouteDiscovery()
         try await externalLinkVideoCardsExtractPlayableNativeMediaAndVMAP()
         try await coldBootstrapConcurrentWavesBudgetAndTransientHomeRetry()
+        try await longTweetRoutesToNoteTweetAndLoginRedirectAndLiveVerify()
+        try cookieVaultThreeWayReconcileAndPersistence()
+        try await silentSessionRecoveryConcurrentCSRFAndSameOriginFallback()
     }
 
     private static func notifications() throws {
@@ -681,7 +684,13 @@ enum ReaderXWebTests {
                 precondition(ReaderFailure(error) == (status == 429 ? .limited : .forbidden))
             }
             let blockedRequests = await blocked.requests()
-            precondition(blockedRequests.count == 1)
+            let blockedPaths = blockedRequests.map { $0.url?.lastPathComponent ?? "" }
+            if status == 429 {
+                precondition(blockedPaths == ["SearchByRawQuery"])
+            } else {
+                // 401/403 attempts a single silent /home session recovery probe, never scopedSearch fallback.
+                precondition(blockedPaths == ["SearchByRawQuery", "home"])
+            }
         }
         let forbidden = ReaderStore(source: ReaderXWebSource(sessions: ReaderXWebMissingSession(),
                                     transport: fixture, bearer: "fixture"), account: "B")
@@ -3185,6 +3194,479 @@ enum ReaderXWebTests {
         precondition(stats.homeAttempts == 2, "Expected 1 transient SSL retry on /home, got \(stats.homeAttempts)")
         precondition(stats.peakConcurrency >= 2, "Expected concurrent script wave fetching, peak=\(stats.peakConcurrency)")
         precondition(stats.lazyCount < 18, "Soft bootstrapScanBudget should cut off remaining lazy chunks early, fetched=\(stats.lazyCount)")
+    }
+
+    private static func longTweetRoutesToNoteTweetAndLoginRedirectAndLiveVerify() async throws {
+        // 1. Login / challenge redirect detection and live session verification.
+        precondition(ReaderXWebSource.isLoginOrChallengeRedirect(URL(string: "https://x.com/i/flow/login?redirect_after_login=%2Fhome")))
+        precondition(ReaderXWebSource.isLoginOrChallengeRedirect(URL(string: "https://x.com/account/access")))
+        precondition(!ReaderXWebSource.isLoginOrChallengeRedirect(URL(string: "https://x.com/home")))
+
+        actor RedirectAwareTransport: ReaderXWebTransport {
+            var responseURL: URL
+            var statusCode: Int
+            var body: String
+            var recordedOperations = [String]()
+            var rejectNoteTweetWithNotFound = false
+
+            init(responseURL: URL, statusCode: Int = 200, body: String = "<html></html>") {
+                self.responseURL = responseURL
+                self.statusCode = statusCode
+                self.body = body
+            }
+
+            func setRedirect(_ url: URL, status: Int = 200, body: String = "<html></html>") {
+                self.responseURL = url
+                self.statusCode = status
+                self.body = body
+            }
+
+            func setRejectNoteTweet(_ flag: Bool) {
+                self.rejectNoteTweetWithNotFound = flag
+            }
+
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                let op = request.url?.lastPathComponent ?? ""
+                recordedOperations.append(op)
+                if op == "CreateNoteTweet" {
+                    if rejectNoteTweetWithNotFound {
+                        let resp = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+                        return (Data(), resp)
+                    }
+                    let json = #"{"data":{"notetweet_create":{"tweet_results":{"result":{"rest_id":"9988776655"}}}}}"#
+                    let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(json.utf8), resp)
+                }
+                if op == "CreateTweet" {
+                    let json = #"{"data":{"create_tweet":{"tweet_results":{"result":{"rest_id":"1122334455"}}}}}"#
+                    let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(json.utf8), resp)
+                }
+                let resp = HTTPURLResponse(url: responseURL, statusCode: statusCode, httpVersion: nil, headerFields: nil)!
+                return (Data(body.utf8), resp)
+            }
+
+            func operations() -> [String] { recordedOperations }
+        }
+
+        let transport = RedirectAwareTransport(
+            responseURL: URL(string: "https://x.com/i/flow/login")!,
+            statusCode: 200,
+            body: "<html>login</html>"
+        )
+        let redirectSource = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: transport,
+            policy: .testing
+        )
+        let okWhenRedirected = await redirectSource.verifyLiveSession()
+        precondition(!okWhenRedirected, "Redirect to /i/flow/login must fail verifyLiveSession")
+
+        do {
+            _ = try await redirectSource.following(account: "1", request: .initial)
+            preconditionFailure("Expected .forbidden when /home redirects to /i/flow/login")
+        } catch let failure as ReaderFailure {
+            precondition(failure == .forbidden, "Expected .forbidden on login redirect, got \(failure)")
+        }
+
+        await transport.setRedirect(
+            URL(string: "https://x.com/home")!,
+            status: 200,
+            body: #"<html><meta name="twitter-site-verification" content="ok"></html>"#
+        )
+        let okWhenAuthenticated = await redirectSource.verifyLiveSession()
+        precondition(okWhenAuthenticated, "Authenticated /home response should pass verifyLiveSession")
+
+        // 2. Long post (>280 weighted chars) routes to CreateNoteTweet, and falls back to CreateTweet on 404.
+        let writeSource = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: transport,
+            queryIDs: ["CreateNoteTweet": "seOZkIS8AysCGfPo6yYPVA", "CreateTweet": "l4hk8uVGvR-a8kzQ4nOhPA"],
+            bearer: "fixture-bearer",
+            policy: .testing
+        )
+        let writer = try require(writeSource.makeSessionWriteTransport(userID: "1"), "session write transport")
+        let longText = String(repeating: "长", count: 160) // 320 weighted chars > 280
+        let createdNoteID = try await writer.submit(.publishRich(ReaderComposePayload(text: longText)))
+        precondition(createdNoteID == "9988776655", "Long tweet should invoke CreateNoteTweet")
+
+        await transport.setRejectNoteTweet(true)
+        let fallbackID = try await writer.submit(.publishRich(ReaderComposePayload(text: longText)))
+        precondition(fallbackID == "1122334455", "404 on CreateNoteTweet should fall back to CreateTweet")
+
+        let ops = await transport.operations()
+        precondition(ops.contains("CreateNoteTweet") && ops.contains("CreateTweet"))
+    }
+
+    private static func cookieVaultThreeWayReconcileAndPersistence() throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let future = now.addingTimeInterval(86_400)
+        let past = now.addingTimeInterval(-60)
+
+        func makeCookie(_ name: String, _ value: String, domain: String = ".x.com", expires: Date? = future) -> HTTPCookie {
+            var props: [HTTPCookiePropertyKey: Any] = [
+                .domain: domain,
+                .path: "/",
+                .name: name,
+                .value: value,
+                .secure: "TRUE"
+            ]
+            if let expires { props[.expires] = expires }
+            return HTTPCookie(properties: props)!
+        }
+
+        // 1. Seed vault from WebKit cookies.
+        let initialWK = [
+            makeCookie("auth_token", "tok-alpha"),
+            makeCookie("ct0", "csrf-v1"),
+            makeCookie("twid", "u%3D424242"),
+            makeCookie("kdt", "kdt-v1")
+        ]
+        let seeded = ReaderXWebCookieVault.reconcile(webKitCookies: initialWK, vault: nil, now: now)
+        var vault = try require(seeded.vault, "seeded vault")
+        precondition(seeded.needsPersistence)
+        precondition(seeded.cookiesToPushToWebKit.isEmpty)
+        precondition(vault.userID(at: now) == "424242")
+        precondition(vault.session(at: now)?.csrfToken == "csrf-v1")
+
+        // 2. Cold start: WebKit returns [] -> vault rescues session & emits cookies to rehydrate WebKit.
+        let coldRescued = ReaderXWebCookieVault.reconcile(webKitCookies: [], vault: vault, now: now)
+        precondition(coldRescued.vault?.authToken(at: now) == "tok-alpha")
+        precondition(coldRescued.cookiesToPushToWebKit.count == 4)
+        precondition(coldRescued.cookiesToPushToWebKit.allSatisfy { $0.toHTTPCookie() != nil })
+
+        // 3. Native Set-Cookie rotation updates ct0, __cf_bm, kdt and deletes expired cookie.
+        let rotated = [
+            ReaderXWebStoredCookie(name: "ct0", value: "csrf-v2", domain: ".x.com", expiresAt: future, updatedAt: now),
+            ReaderXWebStoredCookie(name: "__cf_bm", value: "cf-fresh", domain: ".x.com", expiresAt: future, updatedAt: now),
+            ReaderXWebStoredCookie(name: "kdt", value: "kdt-v2", domain: ".x.com", expiresAt: future, updatedAt: now)
+        ]
+        let delta = vault.merge(rotated, at: now)
+        precondition(delta.changed && delta.upserted.count == 3 && delta.deletedNames.isEmpty)
+
+        // 4. Subsequent WebKit read still returns stale unflushed ct0="csrf-v1" & kdt="kdt-v1" ->
+        //    3-way merge keeps natively rotated "csrf-v2" / "kdt-v2" / "__cf_bm" and queues push to WebKit.
+        let staleWKReconcile = ReaderXWebCookieVault.reconcile(webKitCookies: initialWK, vault: vault, now: now)
+        let keptVault = try require(staleWKReconcile.vault, "kept vault")
+        precondition(keptVault.csrfToken(at: now) == "csrf-v2")
+        precondition(keptVault.cookies["kdt"]?.value == "kdt-v2")
+        precondition(keptVault.cookies["__cf_bm"]?.value == "cf-fresh")
+        let pushedNames = Set(staleWKReconcile.cookiesToPushToWebKit.map(\.name))
+        precondition(pushedNames.contains("ct0") && pushedNames.contains("kdt") && pushedNames.contains("__cf_bm"))
+
+        // 5. Genuine WebView rotation (ct0 advances to "csrf-v3") is adopted over vault.
+        let freshWK = [
+            makeCookie("auth_token", "tok-alpha"),
+            makeCookie("ct0", "csrf-v3"),
+            makeCookie("twid", "u%3D424242")
+        ]
+        let webKitWon = ReaderXWebCookieVault.reconcile(webKitCookies: freshWK, vault: keptVault, now: now)
+        precondition(webKitWon.vault?.csrfToken(at: now) == "csrf-v3")
+
+        // 6. Re-login in WebView with a different auth_token replaces the entire vault.
+        let reloginWK = [
+            makeCookie("auth_token", "tok-beta"),
+            makeCookie("ct0", "csrf-beta"),
+            makeCookie("twid", "u%3D999999")
+        ]
+        let replaced = ReaderXWebCookieVault.reconcile(webKitCookies: reloginWK, vault: webKitWon.vault, now: now)
+        var betaVault = try require(replaced.vault, "beta vault")
+        precondition(betaVault.authToken(at: now) == "tok-beta")
+        precondition(betaVault.userID(at: now) == "999999")
+        precondition(betaVault.cookies["__cf_bm"] == nil)
+
+        // 7. Server-side deletion (past expiry or empty value) removes the cookie from vault.
+        let removal = betaVault.merge([
+            ReaderXWebStoredCookie(name: "ct0", value: "", domain: ".x.com", expiresAt: past, updatedAt: now)
+        ], at: now)
+        precondition(removal.changed && removal.deletedNames == ["ct0"] && !betaVault.isValid(at: now))
+    }
+
+    private static func silentSessionRecoveryConcurrentCSRFAndSameOriginFallback() async throws {
+        let emptyTimeline = #"""
+        {"data":{"home":{"home_timeline_urt":{"instructions":[{"type":"TimelineAddEntries","entries":[
+          {"entryId":"tweet-777","content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{
+            "rest_id":"777","core":{"user_results":{"result":{"legacy":{"name":"Recovered","screen_name":"recovered"}}}},
+            "legacy":{"full_text":"Silent recovery worked","created_at":"Wed Oct 10 20:19:24 +0000 2018"}
+          }}}}}
+        ]}]}}}}
+        """#
+        let keyBytes = Array(UInt8(0)..<UInt8(48))
+        let rows = (0..<16).map { row in
+            (0..<11).map { col in String(10 + row + col * 10) }.joined(separator: " ")
+        }
+        let svgPath = "M 10,30 C " + rows.joined(separator: " C ")
+        let encodedKey = Data(keyBytes).base64EncodedString()
+        let frames = (0..<4).map { idx in
+            #"<svg id="loading-x-anim-\#(idx)"><g><path d="M 0 0"/><path d="\#(svgPath)"/></g></svg>"#
+        }.joined()
+        let homeHTML = #"<meta name="twitter-site-verification" content="\#(encodedKey)">\#(frames)"#
+
+        actor RecordingSessionProvider: ReaderXWebSessionProviding {
+            var current: ReaderXWebSession?
+            var mergedCookieNames = [String]()
+            var updatedCSRFs = [String]()
+            var invalidatedTokens = [String?]()
+
+            init(_ initial: ReaderXWebSession?) {
+                self.current = initial
+            }
+
+            func setCurrent(_ next: ReaderXWebSession?) { current = next }
+            func session() async -> ReaderXWebSession? { current }
+            func updateCSRFToken(_ token: String) async { updatedCSRFs.append(token) }
+            func mergeResponseCookies(_ cookies: [ReaderXWebStoredCookie], forUserID userID: String?) async {
+                mergedCookieNames.append(contentsOf: cookies.map(\.name))
+            }
+            func invalidateAuthSession(matchingAuthToken authToken: String?) async {
+                invalidatedTokens.append(authToken)
+            }
+            func stats() -> (merged: [String], csrfs: [String], invalidated: [String?]) {
+                (mergedCookieNames, updatedCSRFs, invalidatedTokens)
+            }
+        }
+
+        // 1. Read 403 -> silent /home recovery rotates ct0 + __cf_bm + kdt, seeds transaction snapshot,
+        //    and retries cleanly with unified UA and Safari Sec-Fetch headers.
+        actor SilentRecoveryTransport: ReaderXWebTransport {
+            let homeHTML: String
+            let timelineJSON: String
+            var homeCalls = 0
+            var timelineCalls = 0
+            var recorded = [URLRequest]()
+
+            init(homeHTML: String, timelineJSON: String) {
+                self.homeHTML = homeHTML
+                self.timelineJSON = timelineJSON
+            }
+
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                recorded.append(request)
+                let url = request.url!
+                if url.path == "/home" {
+                    homeCalls += 1
+                    let setCookie = "ct0=csrf-recovered; Path=/; Domain=.x.com; Secure, __cf_bm=cf-recovered; Path=/; Domain=.x.com; Secure, kdt=kdt-recovered; Path=/; Domain=.x.com; Secure"
+                    let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Set-Cookie": setCookie])!
+                    return (Data(homeHTML.utf8), http)
+                }
+                timelineCalls += 1
+                if timelineCalls == 1 {
+                    let http = HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!
+                    return (Data(), http)
+                }
+                let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(timelineJSON.utf8), http)
+            }
+
+            func snapshot() -> (home: Int, timeline: Int, requests: [URLRequest]) {
+                (homeCalls, timelineCalls, recorded)
+            }
+        }
+
+        let customUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15"
+        let provider1 = RecordingSessionProvider(
+            ReaderXWebSession(cookieHeader: "auth_token=tok-live; ct0=csrf-stale", csrfToken: "csrf-stale", userID: "42")
+        )
+        let recoveryTransport = SilentRecoveryTransport(homeHTML: homeHTML, timelineJSON: emptyTimeline)
+        let txProvider = ReaderXWebTransactionIDProvider(
+            sessions: provider1,
+            transport: recoveryTransport,
+            userAgent: customUA,
+            failureBaseCooldown: 0
+        )
+        let recoverySource = ReaderXWebSource(
+            sessions: provider1,
+            transport: recoveryTransport,
+            userAgent: customUA,
+            queryIDs: ["HomeTimeline": "1234567890123456"],
+            bearer: "fixture-bearer",
+            transactionID: { method, path in await txProvider.transactionID(method: method, path: path) },
+            onTransactionSnapshot: { snapshot in await txProvider.seed(snapshot) },
+            policy: .testing
+        )
+        // Warm transaction provider via direct seed so first timeline call doesn't hit /home before 403.
+        let initialTx = try require(ReaderXWebTransactionParser.snapshot(from: homeHTML), "tx snapshot")
+        await txProvider.seed(initialTx)
+
+        let page = try await recoverySource.recommended(account: "42", request: .initial)
+        precondition(page.entries.map(\.postID) == ["777"])
+        let recSnap = await recoveryTransport.snapshot()
+        precondition(recSnap.home == 1 && recSnap.timeline == 2)
+        let homeReq = try require(recSnap.requests.first(where: { $0.url?.path == "/home" }), "home req")
+        precondition(homeReq.value(forHTTPHeaderField: "User-Agent") == customUA)
+        precondition(homeReq.value(forHTTPHeaderField: "Sec-Fetch-Mode") == "navigate")
+        precondition(homeReq.value(forHTTPHeaderField: "Accept-Language")?.isEmpty == false)
+        let retryReq = try require(recSnap.requests.last, "retry req")
+        precondition(retryReq.value(forHTTPHeaderField: "x-csrf-token") == "csrf-recovered")
+        precondition(retryReq.value(forHTTPHeaderField: "Cookie")?.contains("__cf_bm=cf-recovered") == true)
+        precondition(retryReq.value(forHTTPHeaderField: "Cookie")?.contains("kdt=kdt-recovered") == true)
+        precondition(retryReq.value(forHTTPHeaderField: "Sec-Fetch-Site") == "same-site")
+        precondition(retryReq.value(forHTTPHeaderField: "User-Agent") == customUA)
+        let p1Stats = await provider1.stats()
+        precondition(Set(p1Stats.merged).isSuperset(of: ["ct0", "__cf_bm", "kdt"]))
+        precondition(p1Stats.csrfs == ["csrf-recovered"])
+
+        // 2. Transient nil userID (missing twid) must NOT falsely throw .forbidden once activeUserID is set.
+        await provider1.setCurrent(
+            ReaderXWebSession(cookieHeader: "auth_token=tok-live; ct0=csrf-recovered", csrfToken: "csrf-recovered", userID: nil)
+        )
+        let pageWithoutTWID = try await recoverySource.recommended(account: "42", request: .initial)
+        precondition(pageWithoutTWID.entries.map(\.postID) == ["777"])
+
+        // 3. Same-origin fallback (`https://x.com/i/api/graphql/...`) when api.x.com keeps returning 403
+        //    despite /home returning 200; subsequent requests remember same-origin host.
+        actor SameOriginFallbackTransport: ReaderXWebTransport {
+            let homeHTML: String
+            let timelineJSON: String
+            var recorded = [URLRequest]()
+
+            init(homeHTML: String, timelineJSON: String) {
+                self.homeHTML = homeHTML
+                self.timelineJSON = timelineJSON
+            }
+
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                recorded.append(request)
+                let url = request.url!
+                if url.path == "/home" {
+                    let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(homeHTML.utf8), http)
+                }
+                if url.host == "api.x.com" {
+                    let http = HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!
+                    return (Data(), http)
+                }
+                let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(timelineJSON.utf8), http)
+            }
+
+            func requests() -> [URLRequest] { recorded }
+        }
+
+        let sameOriginTransport = SameOriginFallbackTransport(homeHTML: homeHTML, timelineJSON: emptyTimeline)
+        let sameOriginSource = ReaderXWebSource(
+            sessions: ReaderXWebFixtureSession(),
+            transport: sameOriginTransport,
+            queryIDs: ["HomeTimeline": "1234567890123456"],
+            bearer: "fixture-bearer",
+            policy: .testing
+        )
+        let fallbackPage = try await sameOriginSource.recommended(account: "1", request: .initial)
+        precondition(fallbackPage.entries.map(\.postID) == ["777"])
+        let secondPage = try await sameOriginSource.recommended(account: "1", request: .initial)
+        precondition(secondPage.entries.map(\.postID) == ["777"])
+        let soReqs = await sameOriginTransport.requests()
+        let xComReqs = soReqs.filter { $0.url?.host == "x.com" && $0.url?.path.hasPrefix("/i/api/graphql/") == true }
+        precondition(xComReqs.count == 2)
+        precondition(xComReqs.allSatisfy { $0.value(forHTTPHeaderField: "Sec-Fetch-Site") == "same-origin" })
+        // Second call should go straight to x.com without hitting api.x.com again.
+        precondition(soReqs.last?.url?.host == "x.com")
+
+        // 4. Genuine login redirect on /home during recovery invalidates stored auth session and throws .forbidden.
+        actor RevokedSessionTransport: ReaderXWebTransport {
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                if request.url?.path == "/home" {
+                    let loginURL = URL(string: "https://x.com/i/flow/login?redirect_after_login=%2Fhome")!
+                    let http = HTTPURLResponse(url: loginURL, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data("<html>login</html>".utf8), http)
+                }
+                let http = HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!
+                return (Data(), http)
+            }
+        }
+
+        let providerRevoked = RecordingSessionProvider(
+            ReaderXWebSession(cookieHeader: "auth_token=tok-revoked; ct0=csrf-revoked", csrfToken: "csrf-revoked", userID: "7")
+        )
+        let revokedSource = ReaderXWebSource(
+            sessions: providerRevoked,
+            transport: RevokedSessionTransport(),
+            queryIDs: ["HomeTimeline": "1234567890123456"],
+            bearer: "fixture-bearer",
+            policy: .testing
+        )
+        do {
+            _ = try await revokedSource.recommended(account: "7", request: .initial)
+            preconditionFailure("Expected .forbidden on revoked /i/flow/login redirect")
+        } catch let failure as ReaderFailure {
+            precondition(failure == .forbidden)
+        }
+        let revokedStats = await providerRevoked.stats()
+        precondition(revokedStats.invalidated == ["tok-revoked"])
+
+        // 5. Concurrent request B getting 403 without a second Set-Cookie retries immediately once
+        //    request A already rotated ct0 into the in-memory overlay (zero extra /home round-trips).
+        actor ConcurrentCSRFRotatingTransport: ReaderXWebTransport {
+            let timelineJSON: String
+            var homeCalls = 0
+            var calls = 0
+            var requestsLog = [URLRequest]()
+            init(timelineJSON: String) { self.timelineJSON = timelineJSON }
+
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                requestsLog.append(request)
+                if request.url?.path == "/home" {
+                    homeCalls += 1
+                    let http = HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!
+                    return (Data(), http)
+                }
+                calls += 1
+                let csrf = request.value(forHTTPHeaderField: "x-csrf-token")
+                if csrf == "csrf-v1" {
+                    if calls == 1 {
+                        // First request gets 403 WITH rotated Set-Cookie
+                        let headers = ["Set-Cookie": "ct0=csrf-v2; Path=/; Domain=.x.com; Secure"]
+                        let http = HTTPURLResponse(url: request.url!, statusCode: 403, httpVersion: nil, headerFields: headers)!
+                        return (Data(), http)
+                    }
+                    // Second stale request gets 403 WITHOUT any Set-Cookie
+                    let http = HTTPURLResponse(url: request.url!, statusCode: 403, httpVersion: nil, headerFields: nil)!
+                    return (Data(), http)
+                }
+                let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(timelineJSON.utf8), http)
+            }
+
+            func summary() -> (homeCalls: Int, csrfs: [String?]) {
+                (homeCalls, requestsLog.map { $0.value(forHTTPHeaderField: "x-csrf-token") })
+            }
+        }
+
+        let concurrentProvider = RecordingSessionProvider(
+            ReaderXWebSession(cookieHeader: "auth_token=tok-conc; ct0=csrf-v1", csrfToken: "csrf-v1", userID: "9")
+        )
+        let concurrentTransport = ConcurrentCSRFRotatingTransport(timelineJSON: emptyTimeline)
+        let concurrentSource = ReaderXWebSource(
+            sessions: concurrentProvider,
+            transport: concurrentTransport,
+            queryIDs: ["HomeTimeline": "1234567890123456", "HomeLatestTimeline": "1234567890123456"],
+            bearer: "fixture-bearer",
+            policy: .testing
+        )
+        async let pageA = concurrentSource.recommended(account: "9", request: .initial)
+        async let pageB = concurrentSource.following(account: "9", request: .initial)
+        let (resA, resB) = try await (pageA, pageB)
+        precondition(resA.entries.map(\.postID) == ["777"] && resB.entries.map(\.postID) == ["777"])
+        let concSummary = await concurrentTransport.summary()
+        precondition(concSummary.homeCalls == 0, "Rotated ct0 should recover concurrent 403 without /home")
+        precondition(concSummary.csrfs.contains("csrf-v2"))
+
+        // 6. ReaderXWebTransactionIDProvider forwards Set-Cookie headers from /home to session store.
+        let txSessionProvider = RecordingSessionProvider(
+            ReaderXWebSession(cookieHeader: "auth_token=tok-tx; ct0=csrf-tx-old", csrfToken: "csrf-tx-old", userID: "11")
+        )
+        let txOnlyTransport = SilentRecoveryTransport(homeHTML: homeHTML, timelineJSON: emptyTimeline)
+        let standaloneTxProvider = ReaderXWebTransactionIDProvider(
+            sessions: txSessionProvider,
+            transport: txOnlyTransport,
+            userAgent: customUA,
+            failureBaseCooldown: 0
+        )
+        let generatedTxID = await standaloneTxProvider.transactionID(method: "GET", path: "/graphql/x/HomeTimeline")
+        precondition(generatedTxID?.isEmpty == false)
+        let txProviderStats = await txSessionProvider.stats()
+        precondition(Set(txProviderStats.merged).isSuperset(of: ["ct0", "__cf_bm", "kdt"]))
+        precondition(txProviderStats.csrfs == ["csrf-recovered"])
     }
 
     private static func require<T>(_ value: T?, _ name: String) throws -> T {

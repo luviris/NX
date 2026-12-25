@@ -411,9 +411,22 @@ struct ReaderLivePage: View {
             }
             if state.loaded && state.trends.isEmpty && state.failure == nil { empty }
         } else if activeSection == .notifications {
-            ReaderNoticeList(items: state.notices.filter(notificationFilter.accepts), actions: actions,
-                             showEmpty: state.loaded && state.failure == nil && !state.loading,
-                             onNearEnd: notificationFilter == .all ? { autoLoadMoreIfNeeded() } : nil)
+            let filtered = state.notices.filter(notificationFilter.accepts)
+            ReaderNoticeList(items: filtered, actions: actions,
+                             showEmpty: state.loaded && state.failure == nil && !state.loading && state.next == nil,
+                             onNearEnd: { autoLoadMoreIfNeeded() })
+            if notificationFilter != .all, filtered.isEmpty, state.loaded, !state.loading, state.failure == nil, state.next != nil {
+                VStack(spacing: 10) {
+                    Text("已加载的通知中暂无此类内容")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Button("加载更多历史通知") {
+                        autoLoadMoreIfNeeded()
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(.vertical, 28)
+            }
         } else {
             let trimmedBookmarkFilter = section == .bookmarks ? bookmarkQuery.trimmingCharacters(in: .whitespacesAndNewlines) : ""
             let basePosts = state.ids.compactMap(store.post).filter { !isMediaGrid || !$0.media.isEmpty }
@@ -482,6 +495,17 @@ struct ReaderLivePage: View {
             } label: {
                 Label(failure.message + " · 重试", systemImage: "arrow.clockwise")
                     .font(.subheadline).frame(maxWidth: .infinity, minHeight: 50)
+            }
+            if store.isLive, failure.supportsWebFallback, let openWebFallback = actions.openWebFallback {
+                Button {
+                    openWebFallback(ReaderWebFallback.url(for: activeSection), failure.message)
+                } label: {
+                    Label("临时用网页版打开", systemImage: "safari")
+                        .font(.subheadline)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("reader.section.webFallback")
             }
         }
         .padding(.horizontal)

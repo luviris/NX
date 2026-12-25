@@ -30,8 +30,17 @@ actor ReaderXWebTransactionIDProvider: ReaderXWebTransactionIDProviding {
         return "Mozilla/5.0 (iPhone; CPU iPhone OS \(major)_\(minor) like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(major).\(minor) Mobile/15E148 Safari/604.1"
     }()
 
+    private static var acceptLanguageHeader: String {
+        let langs = Locale.preferredLanguages.prefix(3)
+        guard !langs.isEmpty else { return "en-US,en;q=0.9" }
+        return langs.enumerated().map { idx, lang in
+            idx == 0 ? lang : String(format: "%@;q=%.1f", lang, max(0.1, 1.0 - Double(idx) * 0.1))
+        }.joined(separator: ",")
+    }
+
     private let sessions: any ReaderXWebSessionProviding
     private let transport: any ReaderXWebTransport
+    private let userAgent: String
     private let lifetime: TimeInterval
     private let storage: (any ReaderXWebTransactionStoring)?
     private let diagnostics: (any ReaderDiagnosticsReporting)?
@@ -47,6 +56,7 @@ actor ReaderXWebTransactionIDProvider: ReaderXWebTransactionIDProviding {
     init(
         sessions: any ReaderXWebSessionProviding,
         transport: any ReaderXWebTransport = ReaderXWebURLSessionTransport(),
+        userAgent: String? = nil,
         lifetime: TimeInterval = 6 * 3600,
         storage: (any ReaderXWebTransactionStoring)? = nil,
         diagnostics: (any ReaderDiagnosticsReporting)? = nil,
@@ -56,6 +66,8 @@ actor ReaderXWebTransactionIDProvider: ReaderXWebTransactionIDProviding {
     ) {
         self.sessions = sessions
         self.transport = transport
+        let trimmedUA = userAgent?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.userAgent = trimmedUA.isEmpty ? Self.defaultUserAgent : trimmedUA
         self.lifetime = lifetime
         self.storage = storage
         self.diagnostics = diagnostics
@@ -181,11 +193,16 @@ actor ReaderXWebTransactionIDProvider: ReaderXWebTransactionIDProviding {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.httpShouldHandleCookies = false
-        request.setValue(Self.defaultUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(
             "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             forHTTPHeaderField: "Accept"
         )
+        request.setValue(Self.acceptLanguageHeader, forHTTPHeaderField: "Accept-Language")
+        request.setValue("document", forHTTPHeaderField: "Sec-Fetch-Dest")
+        request.setValue("navigate", forHTTPHeaderField: "Sec-Fetch-Mode")
+        request.setValue("none", forHTTPHeaderField: "Sec-Fetch-Site")
+        request.setValue("1", forHTTPHeaderField: "Upgrade-Insecure-Requests")
         request.setValue(session.cookieHeader, forHTTPHeaderField: "Cookie")
         do {
             let (data, response): (Data, HTTPURLResponse) = try await {
@@ -200,6 +217,15 @@ actor ReaderXWebTransactionIDProvider: ReaderXWebTransactionIDProviding {
                     return try await transport.send(request)
                 }
             }()
+            let currentNow = now()
+            let responseCookies = ReaderXWebCookieSelection.extractResponseCookies(from: response, now: currentNow)
+            if !responseCookies.isEmpty {
+                await sessions.mergeResponseCookies(responseCookies, forUserID: session.userID)
+                if let rotatedCT0 = responseCookies.last(where: { $0.name == "ct0" && !$0.value.isEmpty && !$0.isExpired(at: currentNow) }),
+                   rotatedCT0.value != session.csrfToken {
+                    await sessions.updateCSRFToken(rotatedCT0.value)
+                }
+            }
             let elapsed = Int(max(0, ProcessInfo.processInfo.systemUptime - started) * 1000)
             if Self.isLoginRedirect(response) {
                 recordFailureBackoff(response: response)
@@ -282,7 +308,12 @@ actor ReaderXWebTransactionIDProvider: ReaderXWebTransactionIDProviding {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.httpShouldHandleCookies = false
-        req.setValue(Self.defaultUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("*/*", forHTTPHeaderField: "Accept")
+        req.setValue("https://x.com/home", forHTTPHeaderField: "Referer")
+        req.setValue("script", forHTTPHeaderField: "Sec-Fetch-Dest")
+        req.setValue("no-cors", forHTTPHeaderField: "Sec-Fetch-Mode")
+        req.setValue("cross-site", forHTTPHeaderField: "Sec-Fetch-Site")
         guard let (data, response) = try? await transport.send(req),
               (200...299).contains(response.statusCode),
               let script = String(data: data, encoding: .utf8) else {

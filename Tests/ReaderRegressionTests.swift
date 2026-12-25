@@ -90,6 +90,7 @@ enum ReaderRegressionTests {
         try await nativeHomeSnapshotCaptureAndBanner()
         try await refreshGapDetectionAvoidsFalsePositives()
         try await crashHardeningAndMemoryBounds()
+        temporaryWebFallbackRoutingAndPolicy()
         try await ReaderResponseTests.run()
         try await ReaderXWebTests.run()
         try await ReaderWriteTests.run()
@@ -1834,5 +1835,55 @@ enum ReaderRegressionTests {
         memStore.choose(.recommended)
         memStore.handleMemoryWarning()
         precondition(memStore.timeline.entries.count <= 200, "Inactive lane should trim to <= 200 entries on memory warning")
+    }
+
+    private static func temporaryWebFallbackRoutingAndPolicy() {
+        // 1. Offline & user cancellation should not offer temporary web fallback; API/auth/schema/timeout errors should.
+        precondition(!ReaderFailure.offline.supportsWebFallback)
+        precondition(!ReaderFailure.cancelled.supportsWebFallback)
+        for recoverable in [
+            ReaderFailure.timedOut, .networkTimeout, .forbidden,
+            .limited, .unavailable, .malformed, .invalidCursor, .sample
+        ] {
+            precondition(recoverable.supportsWebFallback, "Expected web fallback support for \(recoverable)")
+        }
+
+        // 2. Lane / post / handle / section URLs resolve accurately and sanitize invalid handles or IDs.
+        precondition(ReaderWebFallback.url(for: .recommended).absoluteString == "https://x.com/home")
+        precondition(ReaderWebFallback.url(for: .following).absoluteString == "https://x.com/home")
+        precondition(ReaderWebFallback.url(for: .saved).absoluteString == "https://x.com/i/bookmarks")
+
+        let canonicalPermalink = URL(string: "https://x.com/alice/status/1234567890")!
+        precondition(ReaderWebFallback.url(forPostID: "1234567890", permalink: canonicalPermalink) == canonicalPermalink)
+        precondition(ReaderWebFallback.url(forPostID: "1234567890", permalink: URL(string: "https://evil.example/status/1"))
+            .absoluteString == "https://x.com/i/status/1234567890")
+        precondition(ReaderWebFallback.url(forPostID: "bad-id").absoluteString == "https://x.com/home")
+
+        precondition(ReaderWebFallback.url(forHandle: "@Alice_01").absoluteString == "https://x.com/Alice_01")
+        precondition(ReaderWebFallback.url(forHandle: "../bad/path").absoluteString == "https://x.com/home")
+
+        precondition(ReaderWebFallback.url(for: .bookmarks).absoluteString == "https://x.com/i/bookmarks")
+        precondition(ReaderWebFallback.url(for: .notifications).absoluteString == "https://x.com/notifications")
+        precondition(ReaderWebFallback.url(for: .explore).absoluteString == "https://x.com/explore")
+        precondition(ReaderWebFallback.url(for: .list(id: "42", name: "Tech")).absoluteString == "https://x.com/i/lists/42")
+        precondition(ReaderWebFallback.url(for: .list(id: "bad", name: "X")).absoluteString == "https://x.com/i/lists")
+        precondition(ReaderWebFallback.url(for: .profile("alice", tab: .posts)).absoluteString == "https://x.com/alice")
+        precondition(ReaderWebFallback.url(for: .profile("alice", tab: .replies)).absoluteString == "https://x.com/alice/with_replies")
+        precondition(ReaderWebFallback.url(for: .profile("alice", tab: .media)).absoluteString == "https://x.com/alice/media")
+        precondition(ReaderWebFallback.url(for: .profile("alice", tab: .likes)).absoluteString == "https://x.com/alice/likes")
+        precondition(ReaderWebFallback.url(for: .profile(nil, tab: .posts)).absoluteString == "https://x.com/home")
+        precondition(ReaderWebFallback.url(for: .followers(handle: "alice", userID: nil)).absoluteString == "https://x.com/alice/followers")
+        precondition(ReaderWebFallback.url(for: .following(handle: "alice", userID: nil)).absoluteString == "https://x.com/alice/following")
+
+        let latestSearch = ReaderWebFallback.url(for: .search("swift", order: .latest)).absoluteString
+        precondition(latestSearch.contains("https://x.com/search?") && latestSearch.contains("q=swift") && latestSearch.contains("f=live"))
+        let topSearch = ReaderWebFallback.url(for: .search("swift", order: .top)).absoluteString
+        precondition(topSearch.contains("https://x.com/search?") && topSearch.contains("q=swift") && !topSearch.contains("f=live"))
+        let accountSearch = ReaderWebFallback.url(for: .accounts("swift")).absoluteString
+        precondition(accountSearch.contains("https://x.com/search?") && accountSearch.contains("f=user"))
+
+        // 3. Action feedback stores optional fallback URL for failed native mutations.
+        let errFeedback = ReaderActionFeedback(message: "点赞失败", isError: true, fallbackURL: canonicalPermalink)
+        precondition(errFeedback.isError && errFeedback.fallbackURL == canonicalPermalink)
     }
 }

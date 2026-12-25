@@ -487,7 +487,7 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
         guard isEffectivelyActive, let mtkView else { return }
         needsRedraw = true
         if player?.timeControlStatus == .paused {
-            pendingPausedScrubFrames = 6
+            pendingPausedScrubFrames = 24
             mtkView.preferredFramesPerSecond = 30
             mtkView.isPaused = false
         } else {
@@ -818,6 +818,14 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
         }
     }
 
+    private static func isHDRTransferFunction(_ pixelBuffer: CVPixelBuffer) -> Bool {
+        guard let tf = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, nil) as? String else {
+            return false
+        }
+        return tf == (kCVImageBufferTransferFunction_ITU_R_2100_HLG as String)
+            || tf == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String)
+    }
+
     private static func colorSpaceID(for pixelBuffer: CVPixelBuffer, isFullRange: Bool) -> Int32 {
         let matrix = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
         let base: Int32
@@ -866,6 +874,15 @@ final class MetalSuperResolutionOverlay: NSObject, MTKViewDelegate, AVPlayerItem
             let itemTime = output.itemTime(forHostTime: CACurrentMediaTime())
             if output.hasNewPixelBuffer(forItemTime: itemTime),
                let pixelBuffer = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil) {
+                if Self.isHDRTransferFunction(pixelBuffer) {
+                    // Bypass 8-bit SDR shader on HDR/HLG/Dolby Vision content so native AVPlayerLayer
+                    // preserves accurate EDR tone-mapping without washing out highlights.
+                    if !isBypassedForHD {
+                        isBypassedForHD = true
+                        syncActiveState()
+                    }
+                    return
+                }
                 let format = CVPixelBufferGetPixelFormatType(pixelBuffer)
                 let isBiPlanarNV12 = (format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
                     || format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)

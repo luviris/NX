@@ -34,10 +34,22 @@ protocol ReaderSuperResolutionHost: AnyObject {
         player: AVPlayer,
         mode: ReaderSuperResolutionMode,
         videoGravity: AVLayerVideoGravity,
-        suspendedForPiP: Bool
+        suspendedForPiP: Bool,
+        splitCompare: Bool
     )
     func notifyScrubbed()
     func tearDown()
+}
+
+extension ReaderSuperResolutionHost {
+    func configure(
+        player: AVPlayer,
+        mode: ReaderSuperResolutionMode,
+        videoGravity: AVLayerVideoGravity,
+        suspendedForPiP: Bool
+    ) {
+        configure(player: player, mode: mode, videoGravity: videoGravity, suspendedForPiP: suspendedForPiP, splitCompare: false)
+    }
 }
 
 struct ReaderPlaybackOptions: Equatable, Sendable {
@@ -47,6 +59,7 @@ struct ReaderPlaybackOptions: Equatable, Sendable {
     var repeatVideo: Bool = false
     var autoPlayInline: Bool = true
     var autoHideControls: Bool = true
+    var defaultRate: Float = 1.0
     var superResolutionMode: ReaderSuperResolutionMode = .off
 }
 
@@ -83,6 +96,9 @@ final class ReaderPlayback: ObservableObject {
     @Published var videoGravity: AVLayerVideoGravity = .resizeAspect
     @Published var isPictureInPictureActive = false
     @Published var superResolutionMode: ReaderSuperResolutionMode = .off
+    @Published var superResolutionSplitCompare: Bool = false
+    @Published private(set) var srHeatLimited: Bool = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+    @Published private(set) var srPowerSaving: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
     @Published private(set) var srResolutionTag: String? = nil
     @Published private(set) var srBypassedForHD: Bool = false
     @Published private(set) var scrubRevision: Int = 0
@@ -99,6 +115,9 @@ final class ReaderPlayback: ObservableObject {
     private let prewarmHandler: (@MainActor (URL) -> Void)?
     private let externalResumeLookup: (@MainActor (URL, ReaderPost.Media?) -> Double?)?
     private let onProgressSaved: (@MainActor (URL, ReaderPost.Media?, Double, Double, Bool) -> Void)?
+    private let onSuperResolutionModeChanged: (@MainActor (ReaderSuperResolutionMode) -> Void)?
+    private let onPlaybackRateChanged: (@MainActor (Float) -> Void)?
+    private let onRepeatVideoChanged: (@MainActor (Bool) -> Void)?
     private let audioSessionOwner = UUID()
     private var activeItemCancel: (@MainActor () -> Void)?
     private var observations = Set<AnyCancellable>()
@@ -123,7 +142,10 @@ final class ReaderPlayback: ObservableObject {
         superResolutionFactory: (@MainActor () -> any ReaderSuperResolutionHost)? = nil,
         prewarmHandler: (@MainActor (URL) -> Void)? = nil,
         externalResumeLookup: (@MainActor (URL, ReaderPost.Media?) -> Double?)? = nil,
-        onProgressSaved: (@MainActor (URL, ReaderPost.Media?, Double, Double, Bool) -> Void)? = nil
+        onProgressSaved: (@MainActor (URL, ReaderPost.Media?, Double, Double, Bool) -> Void)? = nil,
+        onSuperResolutionModeChanged: (@MainActor (ReaderSuperResolutionMode) -> Void)? = nil,
+        onPlaybackRateChanged: (@MainActor (Float) -> Void)? = nil,
+        onRepeatVideoChanged: (@MainActor (Bool) -> Void)? = nil
     ) {
         self.progress = progress
         self.slowAfter = slowAfter
@@ -131,12 +153,33 @@ final class ReaderPlayback: ObservableObject {
         self.qualityPreference = qualityPreference
         self.options = options
         self.superResolutionMode = options.superResolutionMode
+        self.rate = Self.speeds.contains(options.defaultRate) ? options.defaultRate : 1.0
         self.itemFactory = itemFactory
         self.superResolutionFactory = superResolutionFactory
         self.prewarmHandler = prewarmHandler
         self.externalResumeLookup = externalResumeLookup
         self.onProgressSaved = onProgressSaved
+        self.onSuperResolutionModeChanged = onSuperResolutionModeChanged
+        self.onPlaybackRateChanged = onPlaybackRateChanged
+        self.onRepeatVideoChanged = onRepeatVideoChanged
         observeAudioSystemEvents()
+    }
+
+    var effectiveSuperResolutionMode: ReaderSuperResolutionMode {
+        (srHeatLimited || srPowerSaving) ? .off : superResolutionMode
+    }
+
+    func setSuperResolutionMode(_ mode: ReaderSuperResolutionMode) {
+        superResolutionMode = mode
+        if mode == .off { superResolutionSplitCompare = false }
+        onSuperResolutionModeChanged?(mode)
+    }
+
+    func setRepeatVideo(_ enabled: Bool) {
+        guard options.repeatVideo != enabled else { return }
+        options.repeatVideo = enabled
+        syncLoopAction()
+        onRepeatVideoChanged?(enabled)
     }
 
     deinit {
@@ -189,6 +232,20 @@ final class ReaderPlayback: ObservableObject {
                     self.player?.pause()
                     self.checkpoint()
                 }
+            }
+            .store(in: &sessionObservers)
+
+        NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.srHeatLimited = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+            }
+            .store(in: &sessionObservers)
+
+        NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.srPowerSaving = ProcessInfo.processInfo.isLowPowerModeEnabled
             }
             .store(in: &sessionObservers)
     }
@@ -315,6 +372,7 @@ final class ReaderPlayback: ObservableObject {
     func setRate(_ next: Float) {
         let clamped = Self.speeds.contains(next) ? next : 1.0
         rate = clamped
+        onPlaybackRateChanged?(clamped)
         guard let player, !isBoosted else { return }
         player.defaultRate = clamped
         if player.timeControlStatus == .playing {
@@ -509,10 +567,11 @@ final class ReaderPlayback: ObservableObject {
             ready()
         } else {
             let time = CMTime(seconds: seconds, preferredTimescale: 600)
-            player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] done in
+            let tolerance = CMTime(seconds: 0.25, preferredTimescale: 600)
+            player.seek(to: time, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self, weak item] _ in
                 Task { @MainActor in
                     guard let self, let item, item === self.player?.currentItem else { return }
-                    if done { self.ready() } else { self.fail() }
+                    self.ready()
                 }
             }
         }
@@ -548,7 +607,7 @@ final class ReaderPlayback: ObservableObject {
                 self?.slow = true
                 if remaining > .zero { try await Task.sleep(for: remaining) }
             } catch { return }
-            self?.fail()
+            self?.handleVariantFailure()
         }
     }
 
@@ -708,7 +767,11 @@ struct ReaderSuperResolutionMenu: View {
             Menu {
                 Section("Metal GPU 实时超分") {
                     if playback.superResolutionMode != .off {
-                        if playback.srBypassedForHD {
+                        if playback.srHeatLimited {
+                            Text("设备温度较高，已自动暂停超分")
+                        } else if playback.srPowerSaving {
+                            Text("低电量模式下已自动暂停超分")
+                        } else if playback.srBypassedForHD {
                             Text("原画 ≥1080p，自动旁路省电")
                         } else if let tag = playback.srResolutionTag, !tag.isEmpty {
                             Text("实时超分：\(tag)")
@@ -716,7 +779,7 @@ struct ReaderSuperResolutionMenu: View {
                     }
                     ForEach(ReaderSuperResolutionMode.allCases, id: \.self) { mode in
                         Button {
-                            playback.superResolutionMode = mode
+                            playback.setSuperResolutionMode(mode)
                         } label: {
                             if playback.superResolutionMode == mode {
                                 Label(mode.label, systemImage: "checkmark")
@@ -725,17 +788,35 @@ struct ReaderSuperResolutionMenu: View {
                             }
                         }
                     }
+                    if playback.effectiveSuperResolutionMode != .off && !playback.srBypassedForHD {
+                        Divider()
+                        Button {
+                            playback.superResolutionSplitCompare.toggle()
+                        } label: {
+                            if playback.superResolutionSplitCompare {
+                                Label("50/50 分屏对比（已开启）", systemImage: "checkmark")
+                            } else {
+                                Label("50/50 分屏对比", systemImage: "rectangle.split.2x1")
+                            }
+                        }
+                    }
                 }
             } label: {
+                let badgeText: String = {
+                    if playback.superResolutionMode == .off { return "SR" }
+                    if playback.srHeatLimited { return nxL("温控暂停") }
+                    if playback.srPowerSaving { return nxL("省电暂停") }
+                    return playback.srResolutionTag ?? playback.superResolutionMode.shortLabel
+                }()
                 HStack(spacing: 4) {
-                    Image(systemName: playback.superResolutionMode == .off ? "sparkles" : "wand.and.stars")
+                    Image(systemName: playback.effectiveSuperResolutionMode == .off ? "sparkles" : "wand.and.stars")
                         .font(.caption2.bold())
-                    Text(playback.superResolutionMode == .off ? "SR" : (playback.srResolutionTag ?? playback.superResolutionMode.shortLabel))
+                    Text(badgeText)
                 }
                 .font(.caption.bold()).monospacedDigit().lineLimit(1)
                 .padding(.horizontal, 10).padding(.vertical, 7)
                 .background(
-                    (playback.superResolutionMode == .off ? Color.black.opacity(0.65) : Color.accentColor.opacity(0.85)),
+                    (playback.effectiveSuperResolutionMode == .off ? Color.black.opacity(0.65) : Color.accentColor.opacity(0.85)),
                     in: Capsule()
                 )
                 .overlay(Capsule().strokeBorder(.white.opacity(0.35), lineWidth: 1))
@@ -775,6 +856,17 @@ struct ReaderSpeedMenu: View {
                             } else {
                                 Text(label(for: speed))
                             }
+                        }
+                    }
+                }
+                Section("播放选项") {
+                    Button {
+                        playback.setRepeatVideo(!playback.options.repeatVideo)
+                    } label: {
+                        if playback.options.repeatVideo {
+                            Label("单段循环（已开启）", systemImage: "checkmark")
+                        } else {
+                            Label("单段循环", systemImage: "repeat")
                         }
                     }
                 }
@@ -920,6 +1012,7 @@ struct ReaderMovie: View {
     @ObservedObject var playback: ReaderPlayback
     var onSingleTap: (() -> Void)? = nil
     var onPullDown: ((CGFloat, Bool) -> Void)? = nil
+    var onOpenWebFallback: (() -> Void)? = nil
     @State private var hudText: String? = nil
     @State private var hudTask: Task<Void, Never>? = nil
     @State private var brightnessDim: Double = 0
@@ -948,7 +1041,8 @@ struct ReaderMovie: View {
                     seekStep: playback.options.seekStep,
                     scrubEnabled: playback.options.scrub,
                     isGIF: playback.media?.isAnimatedGIF == true,
-                    superResolutionMode: playback.superResolutionMode,
+                    superResolutionMode: playback.effectiveSuperResolutionMode,
+                    superResolutionSplitCompare: playback.superResolutionSplitCompare,
                     superResolutionFactory: playback.superResolutionFactory,
                     scrubRevision: playback.scrubRevision,
                     isPictureInPictureActive: playback.isPictureInPictureActive,
@@ -1023,7 +1117,7 @@ struct ReaderMovie: View {
                     .allowsHitTesting(false)
             }
 
-            ReaderMovieStatus(playback: playback)
+            ReaderMovieStatus(playback: playback, onOpenWebFallback: onOpenWebFallback)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onDisappear { hudTask?.cancel() }
@@ -1037,6 +1131,7 @@ private struct ReaderAVPlayerRepresentable: UIViewControllerRepresentable {
     let scrubEnabled: Bool
     let isGIF: Bool
     let superResolutionMode: ReaderSuperResolutionMode
+    var superResolutionSplitCompare: Bool = false
     let superResolutionFactory: (@MainActor () -> any ReaderSuperResolutionHost)?
     let scrubRevision: Int
     let isPictureInPictureActive: Bool
@@ -1063,6 +1158,7 @@ private struct ReaderAVPlayerRepresentable: UIViewControllerRepresentable {
         controller.canStartPictureInPictureAutomaticallyFromInline = !isGIF
         controller.entersFullScreenWhenPlaybackBegins = false
         controller.exitsFullScreenWhenPlaybackEnds = false
+        controller.updatesNowPlayingInfoCenter = false
         // Keep AVKit's native PiP/Mute overlay cleanly below our floating top bar.
         controller.additionalSafeAreaInsets = UIEdgeInsets(top: 52, left: 0, bottom: 0, right: 0)
         controller.delegate = context.coordinator
@@ -1122,13 +1218,9 @@ private struct ReaderAVPlayerRepresentable: UIViewControllerRepresentable {
 
     static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: Coordinator) {
         coordinator.releaseSuperResolution()
-        if coordinator.parent.isPictureInPictureActive {
-            let onPiPChanged = coordinator.parent.onPiPChanged
-            DispatchQueue.main.async {
-                onPiPChanged(false)
-            }
+        if !coordinator.parent.isPictureInPictureActive {
+            uiViewController.delegate = nil
         }
-        uiViewController.delegate = nil
     }
 
     final class Coordinator: NSObject, AVPlayerViewControllerDelegate, UIGestureRecognizerDelegate {
@@ -1173,7 +1265,8 @@ private struct ReaderAVPlayerRepresentable: UIViewControllerRepresentable {
                 player: parent.player,
                 mode: parent.superResolutionMode,
                 videoGravity: parent.videoGravity,
-                suspendedForPiP: parent.isPictureInPictureActive
+                suspendedForPiP: parent.isPictureInPictureActive,
+                splitCompare: parent.superResolutionSplitCompare
             )
         }
 
@@ -1273,6 +1366,7 @@ private struct ReaderAVPlayerRepresentable: UIViewControllerRepresentable {
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            if UIAccessibility.isVoiceOverRunning { return false }
             guard let view = gestureRecognizer.view else { return true }
             let loc = touch.location(in: view)
             // Keep bottom AVKit transport scrubber & top chrome buttons untouched.
@@ -1339,6 +1433,7 @@ private struct ReaderAVPlayerRepresentable: UIViewControllerRepresentable {
 private struct ReaderMovieStatus: View {
     @ObservedObject var playback: ReaderPlayback
     var allowsQualitySwitch = true
+    var onOpenWebFallback: (() -> Void)? = nil
 
     var body: some View {
         switch playback.phase {
@@ -1353,12 +1448,23 @@ private struct ReaderMovieStatus: View {
             .padding(10).background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 14))
             .allowsHitTesting(false)
         case .failed:
-            VStack(spacing: 4) {
+            VStack(spacing: 8) {
                 Text("视频加载失败").font(.subheadline)
                 Button("重试", action: playback.retry)
                     .buttonStyle(.bordered).tint(.white)
                     .accessibilityIdentifier("reader.retryMovie")
-            }.foregroundStyle(.white)
+                if let onOpenWebFallback {
+                    Button(action: onOpenWebFallback) {
+                        Label("临时在网页版播放", systemImage: "safari")
+                            .font(.footnote.weight(.medium))
+                    }
+                    .buttonStyle(.bordered).tint(.white)
+                    .accessibilityIdentifier("reader.movie.webFallback")
+                }
+            }
+            .foregroundStyle(.white)
+            .padding(14)
+            .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 16))
         case .ready: EmptyView()
         }
     }

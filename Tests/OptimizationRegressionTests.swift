@@ -72,6 +72,10 @@ enum OptimizationRegressionTests {
         precondition(NXSetting.search("后台下载").contains(.transfers))
         precondition(NXRecordPolicy.canPersist("https://x.com/alice/status/1234567890"))
         precondition(NXSetting.search("  ").isEmpty)
+        precondition(!NXSetting.search("正文快捷键", readerMode: true).contains(.shortcut))
+        precondition(!NXSetting.search("发现页中文标题", readerMode: true).contains(.explore))
+        precondition(!NXSetting.search("原生视频与图片浏览器", readerMode: true).contains(.viewer))
+        precondition(NXSetting.search("画质", readerMode: true).contains(.quality))
     }
 
     private static func playerGestures() {
@@ -356,6 +360,11 @@ enum OptimizationRegressionTests {
         let choices = VideoSaveChoice.choices(for: request)
         precondition(choices.map(\.url) == [full, hd])
         precondition(choices.map(\.quality) == [.fixed(1080), .fixed(720)])
+        let choicesWithHLS = VideoSaveChoice.choices(for: request, includeHLS: true)
+        precondition(choicesWithHLS.map(\.url) == [full, hd, hls])
+        precondition(choicesWithHLS.map(\.quality) == [.fixed(1080), .fixed(720), .hls])
+        let explicitHLS = TransferPolicy.downloadCandidates(for: request, overrideURL: hls, quality: .hls)
+        precondition(explicitHLS.map(\.url) == [hls] && explicitHLS[0].isHLS)
         let identity = NXClip.identity(stream: hls.absoluteString, hint: "")
         let saved = VideoSaveChoice.replayOptions(options, for: identity)
         precondition(saved?.map(\.url) == [hls, hd, full])
@@ -1082,5 +1091,12 @@ enum OptimizationRegressionTests {
         precondition(NXSetting.search("super resolution").contains(.superResolution))
         precondition(NXSetting.search("translation").contains(.translation))
         precondition(NXSetting.search("theme").contains(.appearance))
+
+        // 5. Native tab customization filters out web-only routes and guarantees .home retention.
+        let filteredTabs = XTabRoute.nativeTabs(from: [.messages, .bookmarks, .lists, .profile, .settings])
+        precondition(filteredTabs == [.home, .bookmarks, .profile], "Native tabs must retain .home and drop web-only routes")
+        let orderedTabs = XTabRoute.nativeTabs(from: [.profile, .home, .notifications, .explore, .bookmarks])
+        precondition(orderedTabs == [.profile, .home, .notifications, .explore, .bookmarks])
+        precondition(BrowsingEnhancements().preferFollowingTab == false, "Default home lane should be For You (recommended)")
     }
 }

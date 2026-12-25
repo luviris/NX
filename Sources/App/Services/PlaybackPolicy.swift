@@ -61,7 +61,7 @@ struct VideoSaveChoice: Identifiable, Equatable {
 
     // A fixed choice must refer to a real downloadable file for this clip.
     // An adaptive playlist cannot promise the resolution currently on screen.
-    static func choices(for request: VideoPlaybackRequest) -> [Self] {
+    static func choices(for request: VideoPlaybackRequest, includeHLS: Bool = false) -> [Self] {
         let playback = PlaybackRecovery.candidates(for: request)
         let identity = NXClip.identity(stream: request.url.absoluteString, hint: "")
         var urls = [URL]()
@@ -83,12 +83,18 @@ struct VideoSaveChoice: Identifiable, Equatable {
                 original = original ?? url
             }
         }
+        var results: [Self] = []
         if !fixed.isEmpty {
-            return fixed.sorted { $0.key > $1.key }.map { Self(url: $0.value, quality: .fixed($0.key)) }
+            results = fixed.sorted { $0.key > $1.key }.map { Self(url: $0.value, quality: .fixed($0.key)) }
+        } else if let original {
+            results = [Self(url: original, quality: .original)]
         }
-        if let original { return [Self(url: original, quality: .original)] }
-        if let playlist { return [Self(url: playlist, quality: .hls)] }
-        return []
+        if let playlist {
+            if results.isEmpty || (includeHLS && !results.contains(where: { $0.url == playlist })) {
+                results.append(Self(url: playlist, quality: .hls))
+            }
+        }
+        return results
     }
 
     private static func shortEdge(_ url: URL, label: String?) -> Int? {

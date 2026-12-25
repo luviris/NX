@@ -98,7 +98,7 @@ struct NativeVideoPlayerView: View {
         let candidates = PlaybackRecovery.candidates(for: request)
         self.candidateURLs = candidates
         self.qualityOptions = request.qualityOptions.filter { candidates.contains($0.url) }
-        self.saveChoices = VideoSaveChoice.choices(for: request).filter { $0.quality != .hls }
+        self.saveChoices = VideoSaveChoice.choices(for: request, includeHLS: true)
         self.settings = settings
         let saved = settings.enhancements.lastPlaybackRate
         let clamped = (saved >= 0.5 && saved <= 2.5) ? saved : 1.0
@@ -233,6 +233,9 @@ struct NativeVideoPlayerView: View {
                         },
                         onPiPChanged: { active in
                             isPiPActive = active
+                        },
+                        onPiPStoppedAfterDismiss: {
+                            tearDownPlayer()
                         }
                     )
                     .ignoresSafeArea(edges: .bottom)
@@ -845,7 +848,8 @@ struct NativeVideoPlayerView: View {
         seekingSince = start
         player.currentItem?.cancelPendingSeeks()
         let target = CMTime(seconds: min(max(0, value), duration), preferredTimescale: 600)
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { done in
+        let tolerance = CMTime(seconds: 0.25, preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance) { done in
             Task { @MainActor in
                 guard self.player === player, seekingSince == start else { return }
                 seekingSince = nil
@@ -1330,6 +1334,7 @@ private struct AVPlayerContainer: UIViewControllerRepresentable {
     let onLongPressBoostChanged: (Bool) -> Void
     let onSingleTap: () -> Void
     var onPiPChanged: ((Bool) -> Void)? = nil
+    var onPiPStoppedAfterDismiss: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -1337,7 +1342,8 @@ private struct AVPlayerContainer: UIViewControllerRepresentable {
             onResolutionInfoChanged: onResolutionInfoChanged,
             onLongPressBoostChanged: onLongPressBoostChanged,
             onSingleTap: onSingleTap,
-            onPiPChanged: onPiPChanged
+            onPiPChanged: onPiPChanged,
+            onPiPStoppedAfterDismiss: onPiPStoppedAfterDismiss
         )
     }
 
@@ -1350,6 +1356,7 @@ private struct AVPlayerContainer: UIViewControllerRepresentable {
         controller.canStartPictureInPictureAutomaticallyFromInline = true
         controller.entersFullScreenWhenPlaybackBegins = false
         controller.exitsFullScreenWhenPlaybackEnds = false
+        controller.updatesNowPlayingInfoCenter = false
         // Keep AVPlayerViewController's native PiP/Mute overlay cleanly below our floating top bar
         controller.additionalSafeAreaInsets = UIEdgeInsets(top: 52, left: 0, bottom: 0, right: 0)
 
@@ -1420,6 +1427,10 @@ private struct AVPlayerContainer: UIViewControllerRepresentable {
         coordinator.actions = nil
         coordinator.displayObservation?.invalidate()
         coordinator.releaseSuperResolution()
+        coordinator.isDismissed = true
+        if !coordinator.isUsingPictureInPicture {
+            uiViewController.delegate = nil
+        }
     }
 
     @MainActor
@@ -1429,7 +1440,9 @@ private struct AVPlayerContainer: UIViewControllerRepresentable {
         var onLongPressBoostChanged: (Bool) -> Void
         var onSingleTap: () -> Void
         var onPiPChanged: ((Bool) -> Void)?
+        var onPiPStoppedAfterDismiss: (() -> Void)?
         var displayObservation: NSKeyValueObservation?
+        var isDismissed = false
 
         func watchDisplay(_ controller: AVPlayerViewController, player: AVPlayer, ready: @escaping () -> Void) {
             displayObservation?.invalidate()
@@ -1442,20 +1455,22 @@ private struct AVPlayerContainer: UIViewControllerRepresentable {
         }
 
         private var srOverlay: MetalSuperResolutionOverlay?
-        private var isUsingPictureInPicture = false
+        fileprivate var isUsingPictureInPicture = false
 
         init(
             onBypassStateChanged: @escaping (Bool) -> Void,
             onResolutionInfoChanged: @escaping (SRResolutionInfo?) -> Void,
             onLongPressBoostChanged: @escaping (Bool) -> Void,
             onSingleTap: @escaping () -> Void,
-            onPiPChanged: ((Bool) -> Void)? = nil
+            onPiPChanged: ((Bool) -> Void)? = nil,
+            onPiPStoppedAfterDismiss: (() -> Void)? = nil
         ) {
             self.onBypassStateChanged = onBypassStateChanged
             self.onResolutionInfoChanged = onResolutionInfoChanged
             self.onLongPressBoostChanged = onLongPressBoostChanged
             self.onSingleTap = onSingleTap
             self.onPiPChanged = onPiPChanged
+            self.onPiPStoppedAfterDismiss = onPiPStoppedAfterDismiss
         }
 
         func configureSuperResolution(
@@ -1613,6 +1628,10 @@ private struct AVPlayerContainer: UIViewControllerRepresentable {
                 self.isUsingPictureInPicture = false
                 self.srOverlay?.isSuspendedForPiP = false
                 self.onPiPChanged?(false)
+                if self.isDismissed {
+                    playerViewController.delegate = nil
+                    self.onPiPStoppedAfterDismiss?()
+                }
             }
         }
 

@@ -18,7 +18,12 @@ final class ReaderXWebLiveModel: ObservableObject {
     let playbackOptions = 0
     let contentFilter = 0
     let autoTranslateConfig = 0
-    let activeTransfer = 0
+    let transferBanner = 0
+    let defaultLane = 0
+    let rememberPosition = true
+    let nativeTabOrder: [Int] = []
+    let showTabBarLabels = true
+    let autoHideHeaderOnScroll = true
     let accountSwitchToken = UUID()
     let clipboardDetectionEnabled = false
     let accountSummaries: [Int] = []
@@ -47,7 +52,7 @@ final class ReaderXWebLiveModel: ObservableObject {
     func isWatchLater(_ postID: String) -> Bool { false }
     func authorNote(for handle: String) -> String { "" }
     func saveAuthorNote(_ text: String, for handle: String) {}
-    func settingsSheet(exit: @escaping () -> Void) -> Int { 0 }
+    func settingsSheet() -> Int { 0 }
     func librarySheet(onOpenURL: @escaping @MainActor (URL) -> Void) -> Int { 0 }
     func historySheet(onOpenURL: @escaping @MainActor (URL) -> Void) -> Int { 0 }
     func snapshotsSheet(currentEntries: [Int], onOpenURL: @escaping @MainActor (URL) -> Void) -> Int { 0 }
@@ -56,6 +61,11 @@ final class ReaderXWebLiveModel: ObservableObject {
     func reconcileTransfers(active: Bool) async {}
     func scheduleBackgroundMaintenance() {}
     func cancelActiveTransfer() {}
+    func updateFeedKind(_ kind: Int) {}
+    func consumeAutoTranslateQuota() -> Bool { true }
+    func updateSuperResolutionMode(_ mode: Int) {}
+    func updatePlaybackRate(_ rate: Float) {}
+    func updateRepeatVideo(_ repeatVideo: Bool) {}
 }
 
 private struct ReaderCancelActiveTransferKey: EnvironmentKey {
@@ -82,7 +92,7 @@ struct ExternalVideoBrowserView: View {
 }
 
 struct ReaderPreview: View {
-    let exit: () -> Void
+    var openWebFallback: ((URL, String?) -> Void)? = nil
     let source: Int
     var translator: Int = 0
     var mediaSaver: Int = 0
@@ -97,7 +107,17 @@ struct ReaderPreview: View {
     var playbackOptions: Int = 0
     var contentFilter: Int = 0
     var autoTranslateConfig: Int = 0
-    var activeTransfer: Int = 0
+    var transferBanner: Int = 0
+    var defaultLane: Int = 0
+    var rememberPosition: Bool = true
+    var tabOrder: [Int]? = nil
+    var showTabBarLabels: Bool = true
+    var autoHideHeaderOnScroll: Bool = true
+    var onFeedKindChanged: ((Int) -> Void)? = nil
+    var onAutoTranslateConsume: (() -> Bool)? = nil
+    var onSuperResolutionModeChanged: ((Int) -> Void)? = nil
+    var onPlaybackRateChanged: ((Float) -> Void)? = nil
+    var onRepeatVideoChanged: ((Bool) -> Void)? = nil
     var accountSwitchToken: UUID = UUID()
     var accounts: [Int] = []
     var onSwitchAccount: ((String) -> Void)? = nil
@@ -127,7 +147,7 @@ struct PreviewLifetimeTest: App {
     var body: some Scene {
         WindowGroup {
             VStack {
-                LiveReaderPreview(exit: {}).id(mount)
+                LiveReaderPreview().id(mount)
                 Text("本地设置版本 \(revision) · 刷新 \(tick)")
             }
             .task {

@@ -477,22 +477,55 @@ enum GoogleDriveService {
             throw GoogleDriveError.uploadFailed(errDetail, status: initHTTP.statusCode)
         }
 
-        // Step 2: Stream file directly from disk via true background URLSession so uploads keep running even when app is backgrounded
+        // Step 2: Stream file directly from disk via background URLSession, with resumable offset recovery on drop.
         var putReq = URLRequest(url: uploadURL)
         putReq.httpMethod = "PUT"
         putReq.setValue(mimeType, forHTTPHeaderField: "Content-Type")
         putReq.setValue(String(fileSize), forHTTPHeaderField: "Content-Length")
 
         onBeforeUpload?()
-        let (uploadData, uploadResp) = try await BackgroundTransferManager.shared.uploadFile(
-            request: putReq,
-            fromFile: fileURL,
-            proxySettings: settings.proxy,
-            proxyPassword: settings.proxyPassword,
-            recovery: recovery,
-            preferForeground: settings.enhancements.preferForegroundTransfer
-        ) { update in
-            onProgress?(update)
+        let uploadData: Data
+        let uploadResp: URLResponse
+        do {
+            (uploadData, uploadResp) = try await BackgroundTransferManager.shared.uploadFile(
+                request: putReq,
+                fromFile: fileURL,
+                proxySettings: settings.proxy,
+                proxyPassword: settings.proxyPassword,
+                recovery: recovery,
+                preferForeground: settings.enhancements.preferForegroundTransfer
+            ) { update in
+                onProgress?(update)
+            }
+        } catch {
+            try Task.checkCancellation()
+            guard let offset = await queryResumableOffset(uploadURL: uploadURL, totalSize: fileSize, settings: settings),
+                  offset > 0, offset < fileSize else {
+                throw error
+            }
+            let remainingLength = fileSize - offset
+            let tailURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("nx_drive_resume_\(UUID().uuidString)")
+                .appendingPathExtension("part")
+            defer { try? FileManager.default.removeItem(at: tailURL) }
+            try Self.copyFileTail(from: fileURL, offset: offset, to: tailURL)
+            var resumeReq = URLRequest(url: uploadURL)
+            resumeReq.httpMethod = "PUT"
+            resumeReq.setValue(mimeType, forHTTPHeaderField: "Content-Type")
+            resumeReq.setValue(String(remainingLength), forHTTPHeaderField: "Content-Length")
+            resumeReq.setValue("bytes \(offset)-\(fileSize - 1)/\(fileSize)", forHTTPHeaderField: "Content-Range")
+            (uploadData, uploadResp) = try await BackgroundTransferManager.shared.uploadFile(
+                request: resumeReq,
+                fromFile: tailURL,
+                proxySettings: settings.proxy,
+                proxyPassword: settings.proxyPassword,
+                recovery: recovery,
+                preferForeground: true
+            ) { update in
+                let totalDone = min(fileSize, offset + update.bytesCompleted)
+                let frac = fileSize > 0 ? min(0.99, Double(totalDone) / Double(fileSize)) : update.fraction
+                onProgress?(TransferProgressUpdate(fraction: frac, bytesCompleted: totalDone, bytesExpected: fileSize))
+            }
         }
         try Task.checkCancellation()
         guard let uploadHTTP = uploadResp as? HTTPURLResponse else {
@@ -530,6 +563,19 @@ enum GoogleDriveService {
         let hash: String?
     }
 
+    nonisolated private static func copyFileTail(from source: URL, offset: Int64, to destination: URL) throws {
+        let reader = try FileHandle(forReadingFrom: source)
+        defer { try? reader.close() }
+        try reader.seek(toOffset: UInt64(offset))
+        FileManager.default.createFile(atPath: destination.path, contents: nil)
+        let writer = try FileHandle(forWritingTo: destination)
+        defer { try? writer.close() }
+        while let chunk = try reader.read(upToCount: 512 * 1024), !chunk.isEmpty {
+            try Task.checkCancellation()
+            try writer.write(contentsOf: chunk)
+        }
+    }
+
     nonisolated private static func fileDigest(_ url: URL) async throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
@@ -553,6 +599,8 @@ enum GoogleDriveService {
         var candidates = [DriveCandidate]()
         var token: String?
         var pages = Set<String>()
+        var activeToken = accessToken
+        var didRefreshToken = false
         repeat {
             try Task.checkCancellation()
             guard pages.count < 10, pages.insert(token ?? "").inserted else { throw GoogleDriveError.uncertainDuplicate }
@@ -566,8 +614,14 @@ enum GoogleDriveService {
             parts.queryItems = query
             guard let url = parts.url else { throw GoogleDriveError.invalidResponse }
             var req = URLRequest(url: url, timeoutInterval: 15)
-            req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-            let (data, response) = try await session.data(for: req)
+            req.setValue("Bearer \(activeToken)", forHTTPHeaderField: "Authorization")
+            var (data, response) = try await session.data(for: req)
+            if let http = response as? HTTPURLResponse, http.statusCode == 401, !didRefreshToken {
+                didRefreshToken = true
+                activeToken = try await validAccessToken(settings: settings, forceRefresh: true)
+                req.setValue("Bearer \(activeToken)", forHTTPHeaderField: "Authorization")
+                (data, response) = try await session.data(for: req)
+            }
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
                   let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   let files = json["files"] as? [[String: Any]] else { throw GoogleDriveError.invalidResponse }

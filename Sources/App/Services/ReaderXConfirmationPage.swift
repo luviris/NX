@@ -6,24 +6,57 @@ struct ReaderXConfirmationPage: UIViewRepresentable {
     @EnvironmentObject private var settings: AppSettingsStore
     let url: URL
 
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = settings.activeWebsiteDataStore()
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
         let view = WKWebView(frame: .zero, configuration: config)
+        var agent = XWebUserAgent(
+            systemVersion: UIDevice.current.systemVersion,
+            isPad: UIDevice.current.userInterfaceIdiom == .pad
+        )
+        view.customUserAgent = agent.value(for: url)
         view.allowsBackForwardNavigationGestures = true
-        if url.scheme == "https", url.host == "x.com" {
+        view.navigationDelegate = context.coordinator
+        view.uiDelegate = context.coordinator
+        if url.scheme == "https", let host = url.host?.lowercased(),
+           host == "x.com" || host.hasSuffix(".x.com") || host == "twitter.com" || host.hasSuffix(".twitter.com") {
             view.load(URLRequest(url: url))
         }
         return view
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.stopLoading()
+        uiView.navigationDelegate = nil
+        uiView.uiDelegate = nil
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if navigationAction.targetFrame == nil, let target = navigationAction.request.url,
+               target.scheme?.lowercased() == "https" {
+                webView.load(navigationAction.request)
+            }
+            return nil
+        }
+    }
 }
 
 /// Determines whether X session cookies already exist before mounting the login/verification WebView.
 struct ReaderXLoginHost: View {
     let dataStore: WKWebsiteDataStore
     var verifySession: (@MainActor () async -> Bool)? = nil
+    var prepareAuthenticated: (@MainActor () async -> Void)? = nil
     let onAuthenticated: @MainActor () -> Void
     @State private var hasExistingSession: Bool?
 
@@ -34,15 +67,24 @@ struct ReaderXLoginHost: View {
                     dataStore: dataStore,
                     hasExistingSession: hasExistingSession,
                     verifySession: verifySession,
+                    prepareAuthenticated: prepareAuthenticated,
                     onAuthenticated: onAuthenticated
                 )
             } else {
                 ProgressView("正在检查登录状态")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .task {
-                        let cookies = await withCheckedContinuation { continuation in
+                        var cookies = await withCheckedContinuation { continuation in
                             dataStore.httpCookieStore.getAllCookies { items in
                                 continuation.resume(returning: items)
+                            }
+                        }
+                        if cookies.isEmpty {
+                            try? await Task.sleep(nanoseconds: 120_000_000)
+                            cookies = await withCheckedContinuation { continuation in
+                                dataStore.httpCookieStore.getAllCookies { items in
+                                    continuation.resume(returning: items)
+                                }
                             }
                         }
                         hasExistingSession = ReaderXWebCookieSelection.sessionCookies(from: cookies) != nil
@@ -58,6 +100,7 @@ struct ReaderXLoginSheet: View {
     let dataStore: WKWebsiteDataStore
     let hasExistingSession: Bool
     var verifySession: (@MainActor () async -> Bool)? = nil
+    var prepareAuthenticated: (@MainActor () async -> Void)? = nil
     let onAuthenticated: @MainActor () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -169,7 +212,7 @@ struct ReaderXLoginSheet: View {
         sessionDetected = valid
         if valid { statusHint = nil }
         guard !hasExistingSession, valid, Self.isAuthenticatedHome(url) else { return }
-        finishAuthenticated()
+        await finishAuthenticated()
     }
 
     @MainActor
@@ -188,13 +231,14 @@ struct ReaderXLoginSheet: View {
                 return
             }
         }
-        finishAuthenticated()
+        await finishAuthenticated()
     }
 
     @MainActor
-    private func finishAuthenticated() {
+    private func finishAuthenticated() async {
         guard !completed else { return }
         completed = true
+        await prepareAuthenticated?()
         onAuthenticated()
         dismiss()
     }
@@ -244,6 +288,7 @@ private struct ReaderXLoginWebView: UIViewRepresentable {
         view.customUserAgent = agent.value(for: initialURL)
         view.allowsBackForwardNavigationGestures = true
         view.navigationDelegate = context.coordinator
+        view.uiDelegate = context.coordinator
         context.coordinator.lastReloadToken = reloadToken
         view.load(URLRequest(url: initialURL))
         return view
@@ -259,10 +304,11 @@ private struct ReaderXLoginWebView: UIViewRepresentable {
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
         uiView.stopLoading()
         uiView.navigationDelegate = nil
+        uiView.uiDelegate = nil
         uiView.loadHTMLString("", baseURL: nil)
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         @Binding var isLoading: Bool
         let onPageFinished: (URL?) -> Void
         let onLoadFailed: ((String) -> Void)?
@@ -273,6 +319,19 @@ private struct ReaderXLoginWebView: UIViewRepresentable {
             self._isLoading = isLoading
             self.onPageFinished = onPageFinished
             self.onLoadFailed = onLoadFailed
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if navigationAction.targetFrame == nil, let url = navigationAction.request.url,
+               let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "about" {
+                webView.load(navigationAction.request)
+            }
+            return nil
         }
 
         func webView(

@@ -5,6 +5,8 @@ struct ContentView: View {
     @ObservedObject var settings: AppSettingsStore
     @StateObject private var webController: XWebViewController
     @ObservedObject private var transferManager = TransferManager.shared
+    let fallbackReason: String?
+    let onReturnToNative: (() -> Void)?
 
     @State private var showSettings: Bool = false
     @State private var pendingDetailAction: (XWebViewController.DetailMedia, String)?
@@ -25,17 +27,41 @@ struct ContentView: View {
     @Environment(\.horizontalSizeClass) private var widthClass
     @Environment(\.scenePhase) private var scenePhase
 
-    init(settings: AppSettingsStore) {
+    init(
+        settings: AppSettingsStore,
+        initialURL: URL? = nil,
+        fallbackReason: String? = nil,
+        onReturnToNative: (() -> Void)? = nil
+    ) {
         self.settings = settings
-        _webController = StateObject(wrappedValue: XWebViewController(settings: settings))
+        self.fallbackReason = fallbackReason
+        self.onReturnToNative = onReturnToNative
+        _webController = StateObject(wrappedValue: XWebViewController(settings: settings, initialURL: initialURL))
     }
 
     private var accentColor: Color {
         settings.enhancements.themeAccent.color
     }
 
+    private var onAccentColor: Color {
+        settings.enhancements.themeAccent == .monochrome ? Color(.systemBackground) : .white
+    }
+
+    private func requestReturnToNative() {
+        guard let onReturnToNative else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        webController.leavePage {
+            onReturnToNative()
+        }
+    }
+
     var body: some View {
-        webEngineBody
+        VStack(spacing: 0) {
+            if onReturnToNative != nil {
+                temporaryFallbackHeader
+            }
+            webEngineBody
+        }
         .overlay(alignment: .top) {
             if settings.enhancements.enableClipboardDetection && hasClipboardWebURL &&
                 webController.loadErrorMessage == nil &&
@@ -94,7 +120,8 @@ struct ContentView: View {
                 },
                 onOpenHomeSnapshots: {
                     snapshotsAfterSettings = true
-                }
+                },
+                onReturnToNative: onReturnToNative
             )
             .nxPresentationCornerRadius(24)
         }
@@ -216,6 +243,45 @@ struct ContentView: View {
         Button {
             if let url = URL(string: link.address) { webController.load(url: url) }
         } label: { Label(link.title,systemImage:link.icon).lineLimit(2) }
+    }
+
+    private var temporaryFallbackHeader: some View {
+        let trimmedReason = fallbackReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return HStack(spacing: 10) {
+            Image(systemName: "safari.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(trimmedReason.isEmpty ? accentColor : .orange)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(trimmedReason.isEmpty ? "网页模式（临时）" : "临时网页兜底")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if !trimmedReason.isEmpty {
+                    Text(trimmedReason)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 6)
+            Button {
+                requestReturnToNative()
+            } label: {
+                Label("返回原生", systemImage: "rectangle.stack")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(accentColor, in: Capsule())
+                    .foregroundStyle(onAccentColor)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("webFallback.returnToNative")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.bar)
+        .overlay(alignment: .bottom) { Divider() }
     }
 
     private var webEngineBody: some View {
@@ -557,6 +623,12 @@ struct ContentView: View {
                 }
 
                 Menu {
+                    if onReturnToNative != nil {
+                        Button { requestReturnToNative() } label: {
+                            Label("返回原生模式", systemImage: "rectangle.stack")
+                        }
+                        Divider()
+                    }
                     Button { showLibrary = true } label: {
                         Label("媒体中心与稍后看", systemImage: "square.grid.2x2")
                     }
@@ -708,6 +780,11 @@ struct ContentView: View {
             VStack(alignment: .trailing, spacing: 10) {
                 if isDockExpanded {
                     VStack(spacing: 4) {
+                        if onReturnToNative != nil {
+                            dockMenuRow(title: "返回原生模式", icon: "rectangle.stack") {
+                                requestReturnToNative()
+                            }
+                        }
                         Button {
                             isDockExpanded = false
                             openRefreshRecovery()
@@ -880,6 +957,11 @@ struct ContentView: View {
 
     private var sleekBottomBar: some View {
         HStack(spacing: 0) {
+            if onReturnToNative != nil {
+                barIconButton("rectangle.stack") {
+                    requestReturnToNative()
+                }
+            }
             barIconButton("chevron.backward", disabled: !webController.canGoBack) {
                 webController.goBack()
             }

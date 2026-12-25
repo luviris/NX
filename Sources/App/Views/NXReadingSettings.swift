@@ -16,19 +16,28 @@ private struct NXJSON: FileDocument {
 
 struct NXReadingSettings: View {
     @ObservedObject var settings: AppSettingsStore
+    var readerMode: Bool = false
 
     var body: some View {
         Form {
-            Section("所有账号共用") {
-                Toggle("首页默认切换到“正在关注”", isOn: $settings.enhancements.preferFollowingTab)
+            Section {
+                Picker("首页默认分栏", selection: $settings.enhancements.preferFollowingTab) {
+                    Text("为你推荐").tag(false)
+                    Text("正在关注").tag(true)
+                }
+                .pickerStyle(.segmented)
+            } header: {
+                Text("所有账号共用")
+            } footer: {
+                Text("默认打开「为你推荐」，也可切换为启动时默认进入「正在关注」。")
             }
 
             Section {
-                if UIDevice.current.userInterfaceIdiom == .pad {
+                if !readerMode && UIDevice.current.userInterfaceIdiom == .pad {
                     Toggle("宽屏显示稍后看侧栏", isOn: $settings.reader.iPadSidebar)
                 }
                 Picker("首页筛选", selection: $settings.reader.feed) {
-                    ForEach(NXFeed.allCases, id: \.self) { Text($0.label).tag($0) }
+                    ForEach(NXFeed.allCases, id: \.self) { Text(nxL($0.label)).tag($0) }
                 }
                 .id(NXSetting.feed)
                 Picker("正文语言", selection: $settings.reader.language) {
@@ -59,20 +68,24 @@ struct NXReadingSettings: View {
 
             Section {
                 Toggle("保留分栏阅读位置", isOn: $settings.reader.rememberPosition)
-                    .disabled(!settings.enhancements.recordHomeSnapshots)
+                    .disabled(!readerMode && !settings.enhancements.recordHomeSnapshots)
                     .nxOnChange(of: settings.reader.rememberPosition) { _, on in if !on { settings.forgetSpots() } }
                     .id(NXSetting.position)
-                Picker("正文快捷键", selection: $settings.reader.quickAction) {
-                    Text("关闭").tag("off")
-                    Text("加入或移出稍后看").tag("later")
-                    Text("复制链接").tag("copy")
-                    Text("翻译").tag("translate")
+                if !readerMode {
+                    Picker("正文快捷键", selection: $settings.reader.quickAction) {
+                        Text("关闭").tag("off")
+                        Text("加入或移出稍后看").tag("later")
+                        Text("复制链接").tag("copy")
+                        Text("翻译").tag("translate")
+                    }
+                    .id(NXSetting.shortcut)
                 }
-                .id(NXSetting.shortcut)
             } header: {
                 Text("阅读习惯 · 当前账号")
             } footer: {
-                if !settings.enhancements.recordHomeSnapshots {
+                if readerMode {
+                    Text("原生模式下按分栏独立保存阅读位置，重启或返回时自动回到上次阅读处。")
+                } else if !settings.enhancements.recordHomeSnapshots {
                     Text("开启“历史与快照”中的首页快照，才能保留阅读位置。")
                 }
             }

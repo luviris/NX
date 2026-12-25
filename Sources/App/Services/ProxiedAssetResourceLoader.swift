@@ -215,13 +215,35 @@ final class ProxiedAssetResourceLoader: NSObject, AVAssetResourceLoaderDelegate 
         }
     }
 
+    private static func allowsRefererSharing(entryURL: URL, targetURL: URL) -> Bool {
+        if MediaRequestCredentials.sameOrigin(entryURL, targetURL) { return true }
+        guard entryURL.scheme?.lowercased() == targetURL.scheme?.lowercased(),
+              let h1 = entryURL.host?.lowercased(),
+              let h2 = targetURL.host?.lowercased() else {
+            return false
+        }
+        let r1 = PublicSuffixHelper.registrableDomain(of: h1)
+        let r2 = PublicSuffixHelper.registrableDomain(of: h2)
+        return !r1.isEmpty && r1 == r2
+    }
+
+    private static func isPlaylistURLHint(_ url: URL) -> Bool {
+        if url.pathExtension.lowercased() == "m3u8" { return true }
+        let lowerPath = url.path.lowercased()
+        if lowerPath.contains(".m3u8") { return true }
+        if let query = url.query?.lowercased(), query.contains("m3u8") { return true }
+        return false
+    }
+
     fileprivate func requestForRedirect(_ request: URLRequest) -> URLRequest? {
         guard let url = request.url, ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
               url.user == nil, url.password == nil else { return nil }
         var redirected = request
         redirected.setValue(mediaCredentials?.cookieHeader(for: url), forHTTPHeaderField: "Cookie")
-        if !MediaRequestCredentials.sameOrigin(entryURL, url) {
+        if !Self.allowsRefererSharing(entryURL: entryURL, targetURL: url) {
             redirected.setValue(nil, forHTTPHeaderField: "Referer")
+        }
+        if !MediaRequestCredentials.sameOrigin(entryURL, url) {
             redirected.setValue(nil, forHTTPHeaderField: "Authorization")
             redirected.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
         }
@@ -249,13 +271,13 @@ final class ProxiedAssetResourceLoader: NSObject, AVAssetResourceLoaderDelegate 
         var urlRequest = URLRequest(url: targetURL)
         urlRequest.cachePolicy = .reloadIgnoringLocalCacheData
         for (k, v) in customHeaders {
-            if k.caseInsensitiveCompare("Referer") != .orderedSame || MediaRequestCredentials.sameOrigin(entryURL, targetURL) {
+            if k.caseInsensitiveCompare("Referer") != .orderedSame || Self.allowsRefererSharing(entryURL: entryURL, targetURL: targetURL) {
                 urlRequest.setValue(v, forHTTPHeaderField: k)
             }
         }
         urlRequest.setValue(mediaCredentials?.cookieHeader(for: targetURL), forHTTPHeaderField: "Cookie")
 
-        let isPlaylistHint = targetURL.pathExtension.lowercased() == "m3u8"
+        let isPlaylistHint = Self.isPlaylistURLHint(targetURL)
         if !isPlaylistHint, let dataReq = loadingRequest.dataRequest {
             let start = dataReq.requestedOffset
             if dataReq.requestsAllDataToEndOfResource {

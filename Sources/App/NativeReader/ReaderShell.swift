@@ -2,8 +2,16 @@ import SwiftUI
 import Network
 import UniformTypeIdentifiers
 
+struct ReaderSettingsSheetCallbacks {
+    let onOpenURL: @MainActor (URL) -> Void
+    let onOpenHomeSnapshots: @MainActor () -> Void
+    let onEnterWebMode: (() -> Void)?
+}
+
+typealias ReaderSettingsSheetBuilder = @MainActor (ReaderSettingsSheetCallbacks) -> AnyView
+
 private struct ReaderSettingsSheetKey: EnvironmentKey {
-    static let defaultValue: (@MainActor (@escaping @MainActor (URL) -> Void, @escaping @MainActor () -> Void) -> AnyView)? = nil
+    static let defaultValue: ReaderSettingsSheetBuilder? = nil
 }
 
 private struct ReaderLibrarySheetKey: EnvironmentKey {
@@ -35,7 +43,7 @@ private struct ReaderClipboardEnabledKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-    var readerSettingsSheet: (@MainActor (@escaping @MainActor (URL) -> Void, @escaping @MainActor () -> Void) -> AnyView)? {
+    var readerSettingsSheet: ReaderSettingsSheetBuilder? {
         get { self[ReaderSettingsSheetKey.self] }
         set { self[ReaderSettingsSheetKey.self] = newValue }
     }
@@ -133,6 +141,7 @@ struct ReaderActions {
     var openAuthor: ((String) -> Void)? = nil
     var openSearch: ((String) -> Void)? = nil
     var openExternalURL: ((URL) -> Void)? = nil
+    var openWebFallback: ((URL, String?) -> Void)? = nil
     var onVisitPost: ((ReaderPost) -> Void)? = nil
     var toggleWatchLater: ((ReaderPost) -> Void)? = nil
     var isWatchLater: ((String) -> Bool)? = nil
@@ -166,6 +175,48 @@ struct ReaderActions {
     }
 }
 
+@MainActor
+final class ReaderTransferBannerModel: ObservableObject {
+    @Published var activeTransfer: ReaderActiveTransferBanner? = nil
+}
+
+@MainActor
+final class ReaderPendingDeepLink {
+    static let shared = ReaderPendingDeepLink()
+    var pendingURL: URL?
+
+    func enqueue(_ url: URL) {
+        pendingURL = url
+    }
+
+    func consume() -> URL? {
+        let next = pendingURL
+        pendingURL = nil
+        return next
+    }
+}
+
+struct ReaderObservedTransferPill: View {
+    @ObservedObject var model: ReaderTransferBannerModel
+    let fallback: ReaderActiveTransferBanner?
+    let accent: Color
+    var onDarkOverlay: Bool = false
+    var onTap: (() -> Void)? = nil
+    var onCancel: (() -> Void)? = nil
+
+    var body: some View {
+        if let banner = model.activeTransfer ?? fallback {
+            ReaderActiveTransferPill(
+                banner: banner,
+                accent: accent,
+                onDarkOverlay: onDarkOverlay,
+                onTap: onTap,
+                onCancel: onCancel
+            )
+        }
+    }
+}
+
 struct ReaderActiveTransferPill: View {
     let banner: ReaderActiveTransferBanner
     let accent: Color
@@ -175,6 +226,8 @@ struct ReaderActiveTransferPill: View {
 
     private var isUpload: Bool {
         banner.stageLabel.contains("上传") || banner.stageLabel.contains("云盘")
+            || banner.stageLabel.localizedCaseInsensitiveContains("upload")
+            || banner.stageLabel.localizedCaseInsensitiveContains("drive")
     }
 
     private var clampedProgress: Double {
@@ -185,7 +238,7 @@ struct ReaderActiveTransferPill: View {
         banner.progress > 0
     }
 
-    private var content: some View {
+    private var detailsContent: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Image(systemName: isUpload ? "icloud.and.arrow.up.fill" : "arrow.down.circle.fill")
@@ -222,17 +275,6 @@ struct ReaderActiveTransferPill: View {
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(onDarkOverlay ? Color.white.opacity(0.65) : Color.secondary)
                 }
-                if let onCancel {
-                    Button(action: onCancel) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.subheadline)
-                            .foregroundStyle(onDarkOverlay ? Color.white.opacity(0.8) : Color.secondary)
-                            .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("取消当前传输")
-                }
             }
             if hasDeterminateProgress {
                 ProgressView(value: clampedProgress)
@@ -250,8 +292,35 @@ struct ReaderActiveTransferPill: View {
                     .lineLimit(1)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .contentShape(Rectangle())
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if let onTap {
+                Button(action: onTap) {
+                    detailsContent
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("查看下载与传输进度")
+            } else {
+                detailsContent
+            }
+            if let onCancel {
+                Button(action: onCancel) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.body)
+                        .foregroundStyle(onDarkOverlay ? Color.white.opacity(0.84) : Color.secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("取消当前传输")
+            }
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, onCancel == nil ? 14 : 6)
+        .padding(.vertical, 8)
         .frame(maxWidth: 420)
         .background {
             if onDarkOverlay {
@@ -267,26 +336,13 @@ struct ReaderActiveTransferPill: View {
                 .strokeBorder(onDarkOverlay ? Color.white.opacity(0.22) : Color.primary.opacity(0.08), lineWidth: 0.5)
         )
         .shadow(color: .black.opacity(onDarkOverlay ? 0.28 : 0.14), radius: 8, y: 3)
-        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-    }
-
-    var body: some View {
-        if let onTap {
-            Button(action: onTap) {
-                content
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("reader.activeTransferBanner")
-            .accessibilityHint("查看下载与传输进度")
-        } else {
-            content
-                .accessibilityIdentifier("reader.activeTransferBanner")
-        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("reader.activeTransferBanner")
     }
 }
 
 struct ReaderPreview: View {
-    let exit: () -> Void
+    var openWebFallback: ((URL, String?) -> Void)? = nil
     var source: (any ReaderSource)? = nil
     var translator: (any ReaderTranslator)? = nil
     var mediaSaver: (any ReaderMediaSaver)? = nil
@@ -302,6 +358,17 @@ struct ReaderPreview: View {
     var contentFilter: ReaderContentFilter = ReaderContentFilter()
     var autoTranslateConfig: ReaderAutoTranslateConfig = ReaderAutoTranslateConfig()
     var activeTransfer: ReaderActiveTransferBanner? = nil
+    var transferBanner: ReaderTransferBannerModel? = nil
+    var defaultLane: ReaderLane = .recommended
+    var rememberPosition: Bool = true
+    var tabOrder: [ReaderTab]? = nil
+    var showTabBarLabels: Bool = true
+    var autoHideHeaderOnScroll: Bool = true
+    var onFeedKindChanged: ((ReaderContentFilter.FeedKind) -> Void)? = nil
+    var onAutoTranslateConsume: (() -> Bool)? = nil
+    var onSuperResolutionModeChanged: ((ReaderSuperResolutionMode) -> Void)? = nil
+    var onPlaybackRateChanged: ((Float) -> Void)? = nil
+    var onRepeatVideoChanged: ((Bool) -> Void)? = nil
     var accountSwitchToken: UUID = UUID()
     var accounts: [ReaderAccountSummary] = []
     var onSwitchAccount: ((String) -> Void)? = nil
@@ -313,7 +380,7 @@ struct ReaderPreview: View {
     var isWatchLater: ((String) -> Bool)? = nil
     var authorNote: ((String) -> String)? = nil
     var saveAuthorNote: ((String, String) -> Void)? = nil
-    var settingsSheet: (@MainActor (@escaping @MainActor (URL) -> Void, @escaping @MainActor () -> Void) -> AnyView)? = nil
+    var settingsSheet: ReaderSettingsSheetBuilder? = nil
     var librarySheet: (@MainActor (@escaping @MainActor (URL) -> Void) -> AnyView)? = nil
     var historySheet: (@MainActor (@escaping @MainActor (URL) -> Void) -> AnyView)? = nil
     var snapshotsSheet: (@MainActor ([ReaderHomeSnapshotEntry], @escaping @MainActor (URL) -> Void) -> AnyView)? = nil
@@ -331,7 +398,7 @@ struct ReaderPreview: View {
     }
 
     var body: some View {
-        ReaderShell(exit: exit, reset: { session = UUID() }, source: source, translator: translator,
+        ReaderShell(openWebFallback: openWebFallback, reset: { session = UUID() }, source: source, translator: translator,
                     mediaSaver: mediaSaver,
                     cachedViewerID: cachedViewerID, onViewerIDResolved: onViewerIDResolved,
                     playerItemFactory: playerItemFactory,
@@ -341,7 +408,15 @@ struct ReaderPreview: View {
                     onProgressSaved: onProgressSaved,
                     videoQuality: videoQuality, playbackOptions: playbackOptions,
                     contentFilter: contentFilter, autoTranslateConfig: autoTranslateConfig,
-                    activeTransfer: activeTransfer,
+                    activeTransfer: activeTransfer, transferBanner: transferBanner,
+                    defaultLane: defaultLane, rememberPosition: rememberPosition,
+                    tabOrder: tabOrder, showTabBarLabels: showTabBarLabels,
+                    autoHideHeaderOnScroll: autoHideHeaderOnScroll,
+                    onFeedKindChanged: onFeedKindChanged,
+                    onAutoTranslateConsume: onAutoTranslateConsume,
+                    onSuperResolutionModeChanged: onSuperResolutionModeChanged,
+                    onPlaybackRateChanged: onPlaybackRateChanged,
+                    onRepeatVideoChanged: onRepeatVideoChanged,
                     accounts: accounts, onSwitchAccount: onSwitchAccount, onSignOut: onSignOut,
                     openExternalURL: openExternalURL,
                     onVisitPost: onVisitPost,
@@ -367,9 +442,10 @@ extension Notification.Name {
     static let nxNetworkRestored = Notification.Name("NX.reader.networkRestored")
     static let nxTabReselected = Notification.Name("NX.reader.tabReselected")
     static let nxKeyboardCommand = Notification.Name("NX.reader.keyboardCommand")
+    static let nxWebFallbackDismissed = Notification.Name("NX.reader.webFallbackDismissed")
 }
 
-private enum ReaderTab: String, CaseIterable {
+enum ReaderTab: String, CaseIterable, Hashable {
     case home = "首页", search = "搜索", notifications = "通知", bookmarks = "书签", profile = "我的"
 
     var localizedTitle: String { nxL(rawValue) }
@@ -391,7 +467,7 @@ private enum NXKeyboardShortcutAction: String {
 
 @MainActor
 private struct ReaderShell: View {
-    let exit: () -> Void
+    let openWebFallback: ((URL, String?) -> Void)?
     let reset: () -> Void
     let translator: (any ReaderTranslator)?
     let mediaSaver: (any ReaderMediaSaver)?
@@ -400,6 +476,17 @@ private struct ReaderShell: View {
     let contentFilter: ReaderContentFilter
     let autoTranslateConfig: ReaderAutoTranslateConfig
     let activeTransfer: ReaderActiveTransferBanner?
+    let transferBanner: ReaderTransferBannerModel
+    let defaultLane: ReaderLane
+    let rememberPosition: Bool
+    let tabOrder: [ReaderTab]?
+    let showTabBarLabels: Bool
+    let autoHideHeaderOnScroll: Bool
+    let onFeedKindChanged: ((ReaderContentFilter.FeedKind) -> Void)?
+    let onAutoTranslateConsume: (() -> Bool)?
+    let onSuperResolutionModeChanged: ((ReaderSuperResolutionMode) -> Void)?
+    let onPlaybackRateChanged: ((Float) -> Void)?
+    let onRepeatVideoChanged: ((Bool) -> Void)?
     let accounts: [ReaderAccountSummary]
     let onSwitchAccount: ((String) -> Void)?
     let onSignOut: (() -> Void)?
@@ -423,6 +510,7 @@ private struct ReaderShell: View {
     @State private var showPadHistory = false
     @State private var showPadSnapshots = false
     @State private var padSnapshotsAfterSettings = false
+    @State private var padWebModeAfterSettings = false
     @State private var showPadAppearance = false
     @State private var padSidebarNav: ReaderTab? = .home
     @State private var hasClipboardLink = false
@@ -451,7 +539,7 @@ private struct ReaderShell: View {
     @Environment(\.readerSnapshotsSheet) private var snapshotsSheet
     @Environment(\.readerClipboardDetectionEnabled) private var clipboardDetectionEnabled
 
-    init(exit: @escaping () -> Void, reset: @escaping () -> Void, source: (any ReaderSource)? = nil,
+    init(openWebFallback: ((URL, String?) -> Void)? = nil, reset: @escaping () -> Void, source: (any ReaderSource)? = nil,
          translator: (any ReaderTranslator)? = nil, mediaSaver: (any ReaderMediaSaver)? = nil,
          cachedViewerID: String? = nil,
          onViewerIDResolved: ((String) -> Void)? = nil,
@@ -465,6 +553,17 @@ private struct ReaderShell: View {
          contentFilter: ReaderContentFilter = ReaderContentFilter(),
          autoTranslateConfig: ReaderAutoTranslateConfig = ReaderAutoTranslateConfig(),
          activeTransfer: ReaderActiveTransferBanner? = nil,
+         transferBanner: ReaderTransferBannerModel? = nil,
+         defaultLane: ReaderLane = .recommended,
+         rememberPosition: Bool = true,
+         tabOrder: [ReaderTab]? = nil,
+         showTabBarLabels: Bool = true,
+         autoHideHeaderOnScroll: Bool = true,
+         onFeedKindChanged: ((ReaderContentFilter.FeedKind) -> Void)? = nil,
+         onAutoTranslateConsume: (() -> Bool)? = nil,
+         onSuperResolutionModeChanged: ((ReaderSuperResolutionMode) -> Void)? = nil,
+         onPlaybackRateChanged: ((Float) -> Void)? = nil,
+         onRepeatVideoChanged: ((Bool) -> Void)? = nil,
          accounts: [ReaderAccountSummary] = [],
          onSwitchAccount: ((String) -> Void)? = nil,
          onSignOut: (() -> Void)? = nil,
@@ -475,7 +574,7 @@ private struct ReaderShell: View {
          isWatchLater: ((String) -> Bool)? = nil,
          authorNote: ((String) -> String)? = nil,
          saveAuthorNote: ((String, String) -> Void)? = nil) {
-        self.exit = exit
+        self.openWebFallback = openWebFallback
         self.reset = reset
         self.translator = translator
         self.mediaSaver = mediaSaver
@@ -484,6 +583,17 @@ private struct ReaderShell: View {
         self.contentFilter = contentFilter
         self.autoTranslateConfig = autoTranslateConfig
         self.activeTransfer = activeTransfer
+        self.transferBanner = transferBanner ?? ReaderTransferBannerModel()
+        self.defaultLane = defaultLane
+        self.rememberPosition = rememberPosition
+        self.tabOrder = tabOrder
+        self.showTabBarLabels = showTabBarLabels
+        self.autoHideHeaderOnScroll = autoHideHeaderOnScroll
+        self.onFeedKindChanged = onFeedKindChanged
+        self.onAutoTranslateConsume = onAutoTranslateConsume
+        self.onSuperResolutionModeChanged = onSuperResolutionModeChanged
+        self.onPlaybackRateChanged = onPlaybackRateChanged
+        self.onRepeatVideoChanged = onRepeatVideoChanged
         self.accounts = accounts
         self.onSwitchAccount = onSwitchAccount
         self.onSignOut = onSignOut
@@ -499,6 +609,9 @@ private struct ReaderShell: View {
                                     cachedViewerID: cachedViewerID,
                                     onViewerIDResolved: onViewerIDResolved,
                                     refreshPolicy: .liveConservative,
+                                    initialLane: defaultLane,
+                                    rememberPosition: rememberPosition,
+                                    onAutoTranslateConsume: onAutoTranslateConsume,
                                     onHomeSnapshotCaptured: onHomeSnapshotCaptured)
             store.updateContentFilter(contentFilter)
             store.autoTranslateConfig = autoTranslateConfig
@@ -511,10 +624,15 @@ private struct ReaderShell: View {
                 superResolutionFactory: superResolutionFactory,
                 prewarmHandler: prewarmVideo,
                 externalResumeLookup: externalResumeLookup,
-                onProgressSaved: onProgressSaved
+                onProgressSaved: onProgressSaved,
+                onSuperResolutionModeChanged: onSuperResolutionModeChanged,
+                onPlaybackRateChanged: onPlaybackRateChanged,
+                onRepeatVideoChanged: onRepeatVideoChanged
             ))
         } else {
             let store = ReaderStore.offline()
+            store.setRememberPosition(rememberPosition)
+            store.onAutoTranslateConsume = onAutoTranslateConsume
             store.updateContentFilter(contentFilter)
             store.autoTranslateConfig = autoTranslateConfig
             _store = StateObject(wrappedValue: store)
@@ -526,13 +644,39 @@ private struct ReaderShell: View {
                 superResolutionFactory: superResolutionFactory,
                 prewarmHandler: prewarmVideo,
                 externalResumeLookup: externalResumeLookup,
-                onProgressSaved: onProgressSaved
+                onProgressSaved: onProgressSaved,
+                onSuperResolutionModeChanged: onSuperResolutionModeChanged,
+                onPlaybackRateChanged: onPlaybackRateChanged,
+                onRepeatVideoChanged: onRepeatVideoChanged
             ))
         }
     }
 
     private var activeTabs: [ReaderTab] {
-        store.canBrowse ? [.home, .search, .notifications, .bookmarks, .profile] : [.home, .search, .notifications, .profile]
+        let supported: [ReaderTab] = store.canBrowse
+            ? [.home, .search, .notifications, .bookmarks, .profile]
+            : [.home, .search, .notifications, .profile]
+        guard let tabOrder, !tabOrder.isEmpty else { return supported }
+        var filtered = [ReaderTab]()
+        for item in tabOrder where supported.contains(item) && !filtered.contains(item) {
+            filtered.append(item)
+        }
+        if !filtered.contains(.home) {
+            filtered.insert(.home, at: 0)
+        }
+        return filtered.isEmpty ? supported : filtered
+    }
+
+    private var appDisplayName: String {
+        let raw = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? "NX"
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "NX" : trimmed
+    }
+
+    private var usePadSplitLayout: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad && horizontalSizeClass == .regular
     }
 
     private var style: ReaderStyle {
@@ -572,15 +716,17 @@ private struct ReaderShell: View {
     var body: some View {
         let currentStyle = style
         Group {
-            if horizontalSizeClass == .regular {
+            if usePadSplitLayout {
                 iPadSplitShell(style: currentStyle)
             } else {
                 TabView(selection: tabSelectionBinding) {
                     ForEach(activeTabs, id: \.self) { item in
                         ReaderStack(tab: item, isSelectedTab: item == tab, store: store, style: currentStyle,
-                                    translator: translator, exit: exit, reset: reset,
+                                    translator: translator, openWebFallback: openWebFallback, reset: reset,
                                     playback: playback, mediaSaver: mediaSaver,
-                                    activeTransfer: activeTransfer,
+                                    activeTransfer: activeTransfer, transferBanner: transferBanner,
+                                    autoHideHeaderOnScroll: autoHideHeaderOnScroll,
+                                    onFeedKindChanged: onFeedKindChanged,
                                     accounts: accounts, onSwitchAccount: onSwitchAccount, onSignOut: onSignOut,
                                     openExternalURL: openExternalURL, onVisitPost: onVisitPost,
                                     toggleWatchLater: toggleWatchLater, isWatchLater: isWatchLater,
@@ -594,14 +740,31 @@ private struct ReaderShell: View {
                             )
                             .toolbarBackground(currentStyle.surface == .auto ? .automatic : .visible, for: .tabBar)
                             .tabItem {
-                                Label(item.localizedTitle, systemImage: item.symbol)
-                                    .environment(\.symbolVariants, item == tab ? .fill : .none)
+                                if showTabBarLabels {
+                                    Label(item.localizedTitle, systemImage: item.symbol)
+                                        .environment(\.symbolVariants, item == tab ? .fill : .none)
+                                } else {
+                                    Image(systemName: item.symbol)
+                                        .environment(\.symbolVariants, item == tab ? .fill : .none)
+                                        .accessibilityLabel(item.localizedTitle)
+                                }
                             }
                             .badge(badgeCount(for: item))
                             .tag(item)
                     }
                 }
             }
+        }
+        .nxOnChange(of: activeTabs) { _, tabs in
+            if !tabs.contains(tab), let first = tabs.first {
+                tab = first
+            }
+            if let current = padSidebarNav, !tabs.contains(current), let first = tabs.first {
+                padSidebarNav = first
+            }
+        }
+        .nxOnChange(of: rememberPosition) { _, enabled in
+            store.setRememberPosition(enabled)
         }
         .background(keyboardShortcutsLayer)
         .tint(currentStyle.tint)
@@ -612,6 +775,16 @@ private struct ReaderShell: View {
         .onReceive(NotificationCenter.default.publisher(for: .nxNetworkRestored)) { _ in
             Task { await store.handleNetworkRestored() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .nxWebFallbackDismissed)) { _ in
+            guard store.isLive else { return }
+            let needsAuthRecovery = store.timeline.failure?.needsSignIn == true
+                || store.recommendedTimeline.failure?.needsSignIn == true
+                || store.sections.values.contains(where: { $0.failure?.needsSignIn == true })
+                || store.threadErrors.values.contains(where: { $0.needsSignIn })
+            if needsAuthRecovery {
+                Task { await store.recoverAfterSignIn() }
+            }
+        }
         .nxOnChange(of: videoQuality) { _, next in playback.updateQualityPreference(next) }
         .nxOnChange(of: playbackOptions) { _, next in playback.updateOptions(next) }
         .nxOnChange(of: tab) { _, _ in playback.stopInline() }
@@ -621,10 +794,15 @@ private struct ReaderShell: View {
             padSelectedList = nil
         }
         .nxOnChange(of: scenePhase) { _, phase in
-            playback.setActive(phase == .active)
             if phase == .active {
+                playback.setActive(true)
                 detectClipboardLinkOnLaunchIfNeeded()
             } else {
+                // Never pause playback during `.inactive` (Control Center, Notification Center,
+                // or the home-swipe window where iOS starts automatic Picture-in-Picture).
+                if phase == .background {
+                    playback.setActive(false)
+                }
                 clipboardTask?.cancel()
                 clipboardTask = nil
                 hasClipboardLink = false
@@ -906,13 +1084,15 @@ private struct ReaderShell: View {
                     }
                 }
             }
-            .navigationTitle("NX")
+            .navigationTitle(appDisplayName)
         } content: {
             if let pinnedList = padSelectedList {
                 ReaderStack(tab: .home, isSelectedTab: true, store: store, style: style,
-                            translator: translator, exit: exit, reset: reset,
+                            translator: translator, openWebFallback: openWebFallback, reset: reset,
                             playback: playback, mediaSaver: mediaSaver,
-                            activeTransfer: activeTransfer,
+                            activeTransfer: activeTransfer, transferBanner: transferBanner,
+                            autoHideHeaderOnScroll: autoHideHeaderOnScroll,
+                            onFeedKindChanged: onFeedKindChanged,
                             accounts: accounts, onSwitchAccount: onSwitchAccount, onSignOut: onSignOut,
                             openExternalURL: openExternalURL, onVisitPost: onVisitPost,
                             toggleWatchLater: toggleWatchLater, isWatchLater: isWatchLater,
@@ -921,50 +1101,43 @@ private struct ReaderShell: View {
                             onSelectDetailPost: { padSelectedPostID = $0 })
                     .id("list-\(pinnedList.id)-\(store.generation)")
             } else {
-                ReaderStack(tab: padSidebarNav ?? .home, isSelectedTab: true, store: store, style: style,
-                            translator: translator, exit: exit, reset: reset,
+                let selectedSidebar = padSidebarNav ?? .home
+                ZStack {
+                    ForEach(activeTabs, id: \.self) { item in
+                        let active = item == selectedSidebar
+                        ReaderStack(tab: item, isSelectedTab: active, store: store, style: style,
+                                    translator: translator, openWebFallback: openWebFallback, reset: reset,
+                                    playback: playback, mediaSaver: mediaSaver,
+                                    activeTransfer: activeTransfer, transferBanner: transferBanner,
+                                    autoHideHeaderOnScroll: autoHideHeaderOnScroll,
+                                    onFeedKindChanged: onFeedKindChanged,
+                                    accounts: accounts, onSwitchAccount: onSwitchAccount, onSignOut: onSignOut,
+                                    openExternalURL: openExternalURL, onVisitPost: onVisitPost,
+                                    toggleWatchLater: toggleWatchLater, isWatchLater: isWatchLater,
+                                    authorNote: authorNote, saveAuthorNote: saveAuthorNote,
+                                    onSelectDetailPost: { padSelectedPostID = $0 })
+                            .id("pad-\(item.rawValue)-\(store.generation)")
+                            .opacity(active ? 1 : 0)
+                            .allowsHitTesting(active)
+                            .accessibilityHidden(!active)
+                    }
+                }
+            }
+        } detail: {
+            if let postID = padSelectedPostID {
+                ReaderStack(tab: .home, isSelectedTab: false, store: store, style: style,
+                            translator: translator, openWebFallback: openWebFallback, reset: reset,
                             playback: playback, mediaSaver: mediaSaver,
-                            activeTransfer: activeTransfer,
+                            activeTransfer: activeTransfer, transferBanner: transferBanner,
+                            autoHideHeaderOnScroll: autoHideHeaderOnScroll,
+                            onFeedKindChanged: onFeedKindChanged,
                             accounts: accounts, onSwitchAccount: onSwitchAccount, onSignOut: onSignOut,
                             openExternalURL: openExternalURL, onVisitPost: onVisitPost,
                             toggleWatchLater: toggleWatchLater, isWatchLater: isWatchLater,
                             authorNote: authorNote, saveAuthorNote: saveAuthorNote,
+                            overridePostID: postID,
                             onSelectDetailPost: { padSelectedPostID = $0 })
-                    .id("tab-\((padSidebarNav ?? .home).rawValue)-\(store.generation)")
-            }
-        } detail: {
-            if let postID = padSelectedPostID {
-                NavigationStack {
-                    ReaderDetail(
-                        store: store,
-                        id: postID,
-                        actions: ReaderActions(
-                            style: style,
-                            open: { padSelectedPostID = $0 },
-                            profile: { _ in },
-                            media: { _, _ in },
-                            save: store.toggleSaved,
-                            interact: store.writer == nil ? nil : { post, kind in
-                                Task {
-                                    switch kind {
-                                    case .like: _ = await store.toggleLikeOptimistic(post)
-                                    case .repost: _ = await store.toggleRepostOptimistic(post)
-                                    case .bookmark: _ = await store.toggleBookmarkOptimistic(post)
-                                    case .reply, .quote: showPadCompose = true
-                                    }
-                                }
-                            },
-                            openExternalURL: openExternalURL,
-                            onVisitPost: onVisitPost,
-                            translate: store.canTranslate ? { store.toggleTranslation(for: $0) } : nil,
-                            cancelTranslate: store.canTranslate ? { store.cancelTranslation($0) } : nil,
-                            playback: playback,
-                            votePoll: { post, choice in Task { _ = await store.votePollOptimistic(post, choice: choice) } },
-                            shouldOfferTranslation: { store.shouldOfferTranslation(for: $0) }
-                        )
-                    )
-                }
-                .id(postID)
+                    .id("detail-\(postID)-\(store.generation)")
             } else {
                 VStack(spacing: 14) {
                     Image(systemName: "text.book.closed")
@@ -1009,17 +1182,13 @@ private struct ReaderShell: View {
             if padSnapshotsAfterSettings {
                 padSnapshotsAfterSettings = false
                 showPadSnapshots = true
+            } else if padWebModeAfterSettings {
+                padWebModeAfterSettings = false
+                playback.stopInline()
+                openWebFallback?(ReaderWebFallback.homeURL, nil)
             }
         }) {
-            if let settingsSheet {
-                settingsSheet({ url in
-                    showPadSettings = false
-                    NotificationCenter.default.post(name: .nxRouteURL, object: url)
-                }, {
-                    padSnapshotsAfterSettings = true
-                })
-                .nxPresentationCornerRadius(24)
-            }
+            padSettingsSheetContent
         }
         .sheet(isPresented: $showPadLibrary) {
             if let librarySheet {
@@ -1051,6 +1220,33 @@ private struct ReaderShell: View {
         }
     }
 
+    private func makePadSettingsCallbacks() -> ReaderSettingsSheetCallbacks {
+        let enterWebMode: (() -> Void)?
+        if openWebFallback != nil {
+            enterWebMode = { padWebModeAfterSettings = true }
+        } else {
+            enterWebMode = nil
+        }
+        return ReaderSettingsSheetCallbacks(
+            onOpenURL: { url in
+                showPadSettings = false
+                NotificationCenter.default.post(name: .nxRouteURL, object: url)
+            },
+            onOpenHomeSnapshots: {
+                padSnapshotsAfterSettings = true
+            },
+            onEnterWebMode: enterWebMode
+        )
+    }
+
+    @ViewBuilder
+    private var padSettingsSheetContent: some View {
+        if let settingsSheet {
+            settingsSheet(makePadSettingsCallbacks())
+                .nxPresentationCornerRadius(24)
+        }
+    }
+
     private var keyboardShortcutsLayer: some View {
         ZStack {
             Button("") { NotificationCenter.default.post(name: .nxKeyboardCommand, object: NXKeyboardShortcutAction.nextPost.rawValue) }
@@ -1075,7 +1271,11 @@ private struct ReaderShell: View {
                 padSelectedList = nil
             }
             .keyboardShortcut("f", modifiers: .command)
-            Button("") { playback.togglePlay() }
+            Button("") {
+                if playback.inlineID != nil {
+                    playback.togglePlay()
+                }
+            }
                 .keyboardShortcut(.space, modifiers: [])
             Button("") {
                 padSelectedPostID = nil
@@ -1105,11 +1305,14 @@ private struct ReaderStack: View {
     @ObservedObject var store: ReaderStore
     let style: ReaderStyle
     let translator: (any ReaderTranslator)?
-    let exit: () -> Void
+    let openWebFallback: ((URL, String?) -> Void)?
     let reset: () -> Void
-    @ObservedObject var playback: ReaderPlayback
+    let playback: ReaderPlayback
     let mediaSaver: (any ReaderMediaSaver)?
     let activeTransfer: ReaderActiveTransferBanner?
+    let transferBanner: ReaderTransferBannerModel
+    let autoHideHeaderOnScroll: Bool
+    let onFeedKindChanged: ((ReaderContentFilter.FeedKind) -> Void)?
     let accounts: [ReaderAccountSummary]
     let onSwitchAccount: ((String) -> Void)?
     let onSignOut: (() -> Void)?
@@ -1120,6 +1323,7 @@ private struct ReaderStack: View {
     let authorNote: ((String) -> String)?
     let saveAuthorNote: ((String, String) -> Void)?
     var overrideList: ReaderListSummary? = nil
+    var overridePostID: String? = nil
     var onSelectDetailPost: ((String) -> Void)? = nil
     @Environment(\.readerSettingsSheet) private var settingsSheet
     @Environment(\.readerLibrarySheet) private var librarySheet
@@ -1136,6 +1340,7 @@ private struct ReaderStack: View {
     @State private var showHistory = false
     @State private var showSnapshots = false
     @State private var snapshotsAfterSettings = false
+    @State private var webModeAfterSettings = false
     @State private var showSignIn = false
     @State private var recoverAfterSignIn = false
     @State private var showTransfers = false
@@ -1145,6 +1350,7 @@ private struct ReaderStack: View {
     @State private var shareCardPayload: (post: ReaderPost, quoted: ReaderPost?)? = nil
     @State private var aiTextTask: NXTextAITask? = nil
     @State private var pendingAITextTaskAfterGallery: NXTextAITask? = nil
+    @State private var pendingWebFallbackAfterGallery: (url: URL, reason: String?)? = nil
     @State private var pendingDeletePost: ReaderPost? = nil
     @State private var savingImages = false
     @State private var saveToast: ReaderMediaSaveFeedback?
@@ -1152,10 +1358,13 @@ private struct ReaderStack: View {
 
     init(tab: ReaderTab, isSelectedTab: Bool, store: ReaderStore, style: ReaderStyle,
          translator: (any ReaderTranslator)? = nil,
-         exit: @escaping () -> Void,
+         openWebFallback: ((URL, String?) -> Void)? = nil,
          reset: @escaping () -> Void, playback: ReaderPlayback,
          mediaSaver: (any ReaderMediaSaver)? = nil,
          activeTransfer: ReaderActiveTransferBanner? = nil,
+         transferBanner: ReaderTransferBannerModel? = nil,
+         autoHideHeaderOnScroll: Bool = true,
+         onFeedKindChanged: ((ReaderContentFilter.FeedKind) -> Void)? = nil,
          accounts: [ReaderAccountSummary] = [],
          onSwitchAccount: ((String) -> Void)? = nil,
          onSignOut: (() -> Void)? = nil,
@@ -1166,17 +1375,21 @@ private struct ReaderStack: View {
          authorNote: ((String) -> String)? = nil,
          saveAuthorNote: ((String, String) -> Void)? = nil,
          overrideList: ReaderListSummary? = nil,
+         overridePostID: String? = nil,
          onSelectDetailPost: ((String) -> Void)? = nil) {
         self.tab = tab
         self.isSelectedTab = isSelectedTab
         self.store = store
         self.style = style
         self.translator = translator
-        self.exit = exit
+        self.openWebFallback = openWebFallback
         self.reset = reset
         self.playback = playback
         self.mediaSaver = mediaSaver
         self.activeTransfer = activeTransfer
+        self.transferBanner = transferBanner ?? ReaderTransferBannerModel()
+        self.autoHideHeaderOnScroll = autoHideHeaderOnScroll
+        self.onFeedKindChanged = onFeedKindChanged
         self.accounts = accounts
         self.onSwitchAccount = onSwitchAccount
         self.onSignOut = onSignOut
@@ -1187,13 +1400,19 @@ private struct ReaderStack: View {
         self.authorNote = authorNote
         self.saveAuthorNote = saveAuthorNote
         self.overrideList = overrideList
+        self.overridePostID = overridePostID
         self.onSelectDetailPost = onSelectDetailPost
     }
 
     private func routeURL(_ url: URL) {
         if let xRoute = ReaderXRoute.parse(url) {
             switch xRoute {
-            case .post(let id): path.append(.post(id))
+            case .post(let id):
+                if let onSelectDetailPost, overridePostID == nil {
+                    onSelectDetailPost(id)
+                } else {
+                    path.append(.post(id))
+                }
             case .author(let handle): path.append(.author(handle, false))
             case .search(let query): path.append(.search(query))
             }
@@ -1254,6 +1473,12 @@ private struct ReaderStack: View {
                       openAuthor: { path.append(.author($0, false)) },
                       openSearch: { path.append(.search($0)) },
                       openExternalURL: openExternalURL,
+                      openWebFallback: openWebFallback.map { trigger in
+                          { url, reason in
+                              playback.stopInline()
+                              trigger(url, reason)
+                          }
+                      },
                       onVisitPost: onVisitPost,
                       toggleWatchLater: toggleWatchLater.map { toggle in
                           { post in
@@ -1326,7 +1551,7 @@ private struct ReaderStack: View {
             Image(systemName: systemImage)
                 .font(.system(size: 16, weight: .medium))
                 .imageScale(.medium)
-                .frame(width: 32, height: 32, alignment: .center)
+                .frame(minWidth: 36, minHeight: 44, alignment: .center)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
@@ -1337,7 +1562,9 @@ private struct ReaderStack: View {
     var body: some View {
         NavigationStack(path: $path) {
             Group {
-                if let list = overrideList {
+                if let postID = overridePostID {
+                    ReaderDetail(store: store, id: postID, actions: actions)
+                } else if let list = overrideList {
                     ReaderLivePage(store: store, actions: actions, section: .list(id: list.id, name: list.name))
                         .navigationTitle(list.name)
                 } else {
@@ -1349,9 +1576,11 @@ private struct ReaderStack: View {
                             && !showSignIn && !showTransfers && !showDM
                             && peekedAuthor == nil && selectedTextPost == nil
                             && shareCardPayload == nil && aiTextTask == nil
-                        ReaderHome(store: store, actions: actions, exit: exit, reset: reset,
+                        ReaderHome(store: store, actions: actions, reset: reset,
                                    appearance: { path.append(.appearance) },
                                    isVisibleRoot: isHomeRootVisible,
+                                   autoHideHeaderOnScroll: autoHideHeaderOnScroll,
+                                   onFeedKindChanged: onFeedKindChanged,
                                    accounts: accounts, onSwitchAccount: onSwitchAccount, onSignOut: onSignOut,
                                    openSettings: settingsSheet == nil ? nil : { showAppSettings = true },
                                    openLibrary: librarySheet == nil ? nil : { showLibrary = true },
@@ -1434,8 +1663,14 @@ private struct ReaderStack: View {
                 path.removeAll()
             }
         }
+        .onAppear {
+            if isSelectedTab, let pending = ReaderPendingDeepLink.shared.consume() {
+                routeURL(pending)
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .nxRouteURL)) { note in
             guard isSelectedTab, let url = note.object as? URL else { return }
+            _ = ReaderPendingDeepLink.shared.consume()
             showAppSettings = false
             showLibrary = false
             showHistory = false
@@ -1458,38 +1693,56 @@ private struct ReaderStack: View {
         }
         .overlay(alignment: .bottom) {
             let activeFeedback = store.actionFeedback
-            if saveToast != nil || activeFeedback != nil || activeTransfer != nil {
-                VStack(spacing: 8) {
-                    if let saveToast {
-                        Label(saveToast.message, systemImage: saveToast.success ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 14).padding(.vertical, 9)
-                            .background(.regularMaterial, in: Capsule())
-                            .shadow(color: .black.opacity(0.14), radius: 6, y: 2)
-                            .accessibilityIdentifier("reader.saveToast")
-                            .transition(.opacity)
-                    } else if let feedback = activeFeedback {
+            VStack(spacing: 8) {
+                if let saveToast {
+                    Label(saveToast.message, systemImage: saveToast.success ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 14).padding(.vertical, 9)
+                        .background(.regularMaterial, in: Capsule())
+                        .shadow(color: .black.opacity(0.14), radius: 6, y: 2)
+                        .accessibilityIdentifier("reader.saveToast")
+                        .transition(.opacity)
+                } else if let feedback = activeFeedback {
+                    HStack(spacing: 8) {
                         Label(feedback.message, systemImage: feedback.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                             .font(.footnote.weight(.medium))
                             .foregroundStyle(feedback.isError ? .red : .primary)
-                            .padding(.horizontal, 14).padding(.vertical, 9)
-                            .background(.regularMaterial, in: Capsule())
-                            .shadow(color: .black.opacity(0.14), radius: 6, y: 2)
-                            .transition(.opacity)
+                            .lineLimit(2)
+                        if feedback.isError,
+                           let fallbackURL = feedback.fallbackURL,
+                           let fallbackAction = actions.openWebFallback {
+                            Button {
+                                store.actionFeedback = nil
+                                fallbackAction(fallbackURL, feedback.message)
+                            } label: {
+                                Text("网页处理")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(style.onTint)
+                                    .padding(.horizontal, 9).padding(.vertical, 4)
+                                    .background(style.tint, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("reader.feedbackWebFallback")
+                        }
                     }
-                    if let activeTransfer {
-                        ReaderActiveTransferPill(
-                            banner: activeTransfer,
-                            accent: style.tint,
-                            onDarkOverlay: false,
-                            onTap: transfersSheet == nil ? nil : { showTransfers = true },
-                            onCancel: cancelActiveTransfer
-                        )
-                    }
+                    .padding(.horizontal, 14).padding(.vertical, 9)
+                    .background(.regularMaterial, in: Capsule())
+                    .shadow(color: .black.opacity(0.14), radius: 6, y: 2)
+                    .transition(.opacity)
                 }
-                .padding(.horizontal, 16).padding(.bottom, 14)
+                if overridePostID == nil {
+                    ReaderObservedTransferPill(
+                        model: transferBanner,
+                        fallback: activeTransfer,
+                        accent: style.tint,
+                        onDarkOverlay: false,
+                        onTap: transfersSheet == nil ? nil : { showTransfers = true },
+                        onCancel: cancelActiveTransfer
+                    )
+                }
             }
+            .padding(.horizontal, 16).padding(.bottom, 14)
         }
         .modifier(ReaderInteractionPresenter(store: store, request: $request, open: actions.open))
         .fullScreenCover(item: $gallery, onDismiss: {
@@ -1497,18 +1750,26 @@ private struct ReaderStack: View {
                 pendingAITextTaskAfterGallery = nil
                 aiTextTask = pending
             }
+            if let fallback = pendingWebFallbackAfterGallery {
+                pendingWebFallbackAfterGallery = nil
+                actions.openWebFallback?(fallback.url, fallback.reason)
+            }
         }) {
             ReaderGallery(
                 selection: $0,
                 playback: playback,
                 mediaSaver: mediaSaver,
                 activeTransfer: activeTransfer,
+                transferBanner: transferBanner,
                 transfersSheet: transfersSheet,
                 onTranslateText: translator == nil ? nil : { text in
                     pendingAITextTaskAfterGallery = NXTextAITask(text: text, mode: .translate)
                 },
                 onSummarizeText: translator == nil ? nil : { text in
                     pendingAITextTaskAfterGallery = NXTextAITask(text: text, mode: .summarize)
+                },
+                onOpenWebFallback: actions.openWebFallback == nil ? nil : { url, reason in
+                    pendingWebFallbackAfterGallery = (url, reason)
                 }
             )
         }
@@ -1550,17 +1811,12 @@ private struct ReaderStack: View {
             if snapshotsAfterSettings {
                 snapshotsAfterSettings = false
                 showSnapshots = true
+            } else if webModeAfterSettings {
+                webModeAfterSettings = false
+                actions.openWebFallback?(ReaderWebFallback.homeURL, nil)
             }
         }) {
-            if let settingsSheet {
-                settingsSheet({ url in
-                    showAppSettings = false
-                    routeURL(url)
-                }, {
-                    snapshotsAfterSettings = true
-                })
-                .nxPresentationCornerRadius(24)
-            }
+            appSettingsSheetContent
         }
         .sheet(isPresented: $showLibrary) {
             if let librarySheet {
@@ -1615,15 +1871,43 @@ private struct ReaderStack: View {
         .nxOnChange(of: request != nil || showAppSettings || showLibrary || showHistory || showSnapshots || showSignIn || showTransfers) { _, showing in if showing { playback.stopInline() } }
         .onDisappear { playback.stopInline() }
     }
+
+    private func makeAppSettingsCallbacks() -> ReaderSettingsSheetCallbacks {
+        let enterWebMode: (() -> Void)?
+        if actions.openWebFallback != nil {
+            enterWebMode = { webModeAfterSettings = true }
+        } else {
+            enterWebMode = nil
+        }
+        return ReaderSettingsSheetCallbacks(
+            onOpenURL: { url in
+                showAppSettings = false
+                routeURL(url)
+            },
+            onOpenHomeSnapshots: {
+                snapshotsAfterSettings = true
+            },
+            onEnterWebMode: enterWebMode
+        )
+    }
+
+    @ViewBuilder
+    private var appSettingsSheetContent: some View {
+        if let settingsSheet {
+            settingsSheet(makeAppSettingsCallbacks())
+                .nxPresentationCornerRadius(24)
+        }
+    }
 }
 
 private struct ReaderHome: View {
     @ObservedObject var store: ReaderStore
     let actions: ReaderActions
-    let exit: () -> Void
     let reset: () -> Void
     let appearance: () -> Void
     var isVisibleRoot: Bool = true
+    var autoHideHeaderOnScroll: Bool = true
+    var onFeedKindChanged: ((ReaderContentFilter.FeedKind) -> Void)? = nil
     var accounts: [ReaderAccountSummary] = []
     var onSwitchAccount: ((String) -> Void)? = nil
     var onSignOut: (() -> Void)? = nil
@@ -1636,13 +1920,13 @@ private struct ReaderHome: View {
     @State private var scrollRequests = [ReaderLane: Int]()
     @State private var scrollTargetIDs = [ReaderLane: String?]()
     @State private var headerCollapsed = false
-    @State private var confirmExit = false
     @State private var confirmSignOut = false
     @State private var composing = false
     @State private var composeOpenPhotos = false
     @State private var composeStartThread = false
     @State private var showListManager = false
     @State private var keyboardCursorIndex: Int = 0
+    @State private var keyboardFocusedEntryID: String? = nil
     @State private var confirmReset = false
     @State private var confirmClear = false
     @State private var failureArmed = false
@@ -1650,6 +1934,7 @@ private struct ReaderHome: View {
     @State private var importing = false
     @State private var showDiagnostics = false
     @State private var openSettingsAfterDiagnostics = false
+    @State private var pendingWebFallbackAfterDiagnostics: (url: URL, reason: String?)? = nil
     @State private var bootstrapStatus: ReaderBootstrapStatus?
     @State private var imageCacheStats: (files: Int, bytes: Int64) = (0, 0)
     @State private var showingErrorPill = false
@@ -1733,23 +2018,31 @@ private struct ReaderHome: View {
     }
 
     private func handleKeyboardCommand(_ raw: String) {
+        guard isVisibleRoot, !showDiagnostics, !composing, !showListManager else { return }
         guard let cmd = NXKeyboardShortcutAction(rawValue: raw) else { return }
         let visibleEntries = store.filteredEntries(in: store.lane)
         switch cmd {
         case .nextPost:
             guard !visibleEntries.isEmpty else { return }
-            keyboardCursorIndex = min(visibleEntries.count - 1, keyboardCursorIndex + 1)
+            if keyboardFocusedEntryID == nil {
+                keyboardCursorIndex = 0
+            } else {
+                keyboardCursorIndex = min(visibleEntries.count - 1, keyboardCursorIndex + 1)
+            }
             let entry = visibleEntries[keyboardCursorIndex].entry
+            keyboardFocusedEntryID = entry.id
             scrollTargetIDs[store.lane] = entry.id
             scrollRequests[store.lane, default: 0] += 1
         case .prevPost:
             guard !visibleEntries.isEmpty else { return }
             keyboardCursorIndex = min(visibleEntries.count - 1, max(0, keyboardCursorIndex - 1))
             let entry = visibleEntries[keyboardCursorIndex].entry
+            keyboardFocusedEntryID = entry.id
             scrollTargetIDs[store.lane] = entry.id
             scrollRequests[store.lane, default: 0] += 1
         case .like, .reply, .repost, .bookmark:
-            guard visibleEntries.indices.contains(keyboardCursorIndex),
+            guard keyboardFocusedEntryID != nil,
+                  visibleEntries.indices.contains(keyboardCursorIndex),
                   let post = store.post(visibleEntries[keyboardCursorIndex].entry.postID) else { return }
             let kind: ReaderInteraction = cmd == .like ? .like : (cmd == .reply ? .reply : (cmd == .repost ? .repost : .bookmark))
             actions.interact?(post, kind)
@@ -1763,7 +2056,9 @@ private struct ReaderHome: View {
             if isNetworkLane {
                 Task { await store.refresh(store.lane) }
             }
-        case .search, .togglePlay, .dismiss:
+        case .dismiss:
+            keyboardFocusedEntryID = nil
+        case .search, .togglePlay:
             break
         }
     }
@@ -1919,6 +2214,9 @@ private struct ReaderHome: View {
             if openSettingsAfterDiagnostics {
                 openSettingsAfterDiagnostics = false
                 openSettings?()
+            } else if let fallback = pendingWebFallbackAfterDiagnostics {
+                pendingWebFallbackAfterDiagnostics = nil
+                actions.openWebFallback?(fallback.url, fallback.reason)
             }
         }) { diagnostics }
         .sheet(isPresented: $showListManager) {
@@ -1938,13 +2236,6 @@ private struct ReaderHome: View {
         }
         .nxOnChange(of: currentState.failure) { _, failure in
             if failure == .sample { failureArmed = false }
-        }
-        .alert("切换到网页版（兜底）？", isPresented: $confirmExit) {
-            Button("切换到网页版", action: exit)
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text(store.isLive ? "将加载增强网页兜底模式，可随时在「设置 → 返回原生模式」切回。已识别账号的阅读位置和视频进度保留在本机。" :
-                "将加载增强网页兜底模式。本地收藏和阅读进度保留在本机。")
         }
         .alert("退出当前 X 登录？", isPresented: $confirmSignOut) {
             Button("退出登录", role: .destructive) { onSignOut?() }
@@ -1972,6 +2263,14 @@ private struct ReaderHome: View {
                     }
                     Button("重试") { Task { await store.retry(column) } }
                         .accessibilityIdentifier("reader.\(column.rawValue).retry")
+                    if store.isLive, failure.supportsWebFallback, let openWebFallback = actions.openWebFallback {
+                        Button {
+                            openWebFallback(ReaderWebFallback.url(for: column), failure.message)
+                        } label: {
+                            Label("临时用网页版打开", systemImage: "safari")
+                        }
+                        .accessibilityIdentifier("reader.\(column.rawValue).webFallback")
+                    }
                     if let openSnapshots {
                         Button("查看首页快照", action: openSnapshots)
                             .accessibilityIdentifier("reader.\(column.rawValue).snapshots")
@@ -1993,7 +2292,17 @@ private struct ReaderHome: View {
                 ScrollView {
                     NXUnavailableView {
                         Label("暂时没有帖子", systemImage: "text.bubble")
-                    } actions: { Button("刷新") { Task { await store.refresh(column) } } }
+                    } actions: {
+                        Button("刷新") { Task { await store.refresh(column) } }
+                        if store.isLive, let openWebFallback = actions.openWebFallback {
+                            Button {
+                                openWebFallback(ReaderWebFallback.url(for: column), nxL("当前时间线暂无帖子"))
+                            } label: {
+                                Label("临时用网页版查看", systemImage: "safari")
+                            }
+                            .accessibilityIdentifier("reader.\(column.rawValue).emptyWebFallback")
+                        }
+                    }
                     .padding(.top, 80)
                 }
                 .refreshable { await Task { await store.refresh(column) }.value }
@@ -2025,14 +2334,26 @@ private struct ReaderHome: View {
                 column: column,
                 scrollRequest: scrollRequests[column] ?? 0,
                 scrollTargetID: scrollTargetIDs[column] ?? nil,
+                keyboardFocusedEntryID: column == store.lane ? keyboardFocusedEntryID : nil,
+                onUserScrollBegan: {
+                    if keyboardFocusedEntryID != nil { keyboardFocusedEntryID = nil }
+                },
                 onScrollCollapse: { collapsed in
-                    if headerCollapsed != collapsed {
+                    let effective = autoHideHeaderOnScroll ? collapsed : false
+                    if headerCollapsed != effective {
                         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                            headerCollapsed = collapsed
+                            headerCollapsed = effective
                         }
                     }
                 }
             )
+            .nxOnChange(of: autoHideHeaderOnScroll) { _, enabled in
+                if !enabled && headerCollapsed {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                        headerCollapsed = false
+                    }
+                }
+            }
         }
     }
 
@@ -2057,8 +2378,10 @@ private struct ReaderHome: View {
                     Image(systemName: "plus")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(actions.style.tint)
-                        .frame(width: 26, height: 26)
+                        .frame(width: 28, height: 28)
                         .background(actions.style.tint.opacity(0.12), in: Circle())
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("管理固定列表")
@@ -2189,7 +2512,6 @@ private struct ReaderHome: View {
                 }
                 Divider()
                 Button { showDiagnostics = true } label: { Label("阅读诊断", systemImage: "waveform.path.ecg") }
-                Button { confirmExit = true } label: { Label("网页版（兜底）", systemImage: "safari") }
             } label: {
                 HStack(spacing: 3) {
                     NXBrandMarkView()
@@ -2241,6 +2563,7 @@ private struct ReaderHome: View {
                             var next = store.contentFilter
                             next.feedKind = kind
                             store.updateContentFilter(next)
+                            onFeedKindChanged?(kind)
                         } label: {
                             if store.contentFilter.feedKind == kind {
                                 Label(kind.label, systemImage: "checkmark")
@@ -2304,22 +2627,34 @@ private struct ReaderHome: View {
         if isNetworkLane && !currentState.entries.isEmpty {
             Group {
                 if let error = currentState.failure {
-                    if error.needsSignIn, let openSignIn = actions.openSignIn {
-                        Button(action: openSignIn) {
-                            Label("会话已失效 · 重新登录", systemImage: "person.crop.circle.badge.checkmark")
-                                .foregroundStyle(actions.style.onTint)
-                                .padding(.horizontal, 14).padding(.vertical, 9)
-                                .background(actions.style.tint, in: Capsule())
+                    HStack(spacing: 6) {
+                        if error.needsSignIn, let openSignIn = actions.openSignIn {
+                            Button(action: openSignIn) {
+                                Label("会话已失效 · 重新登录", systemImage: "person.crop.circle.badge.checkmark")
+                                    .foregroundStyle(actions.style.onTint)
+                                    .padding(.horizontal, 14).padding(.vertical, 9)
+                                    .background(actions.style.tint, in: Capsule())
+                            }
+                            .accessibilityIdentifier("reader.pillSignIn")
+                        } else {
+                            Button {
+                                let lane = store.lane
+                                Task { await store.retry(lane) }
+                            } label: {
+                                Label(error.message + " · 重试", systemImage: "arrow.clockwise")
+                                    .padding(.horizontal, 14).padding(.vertical, 9)
+                                    .background(.regularMaterial, in: Capsule())
+                            }
                         }
-                        .accessibilityIdentifier("reader.pillSignIn")
-                    } else {
-                        Button {
-                            let lane = store.lane
-                            Task { await store.retry(lane) }
-                        } label: {
-                            Label(error.message + " · 重试", systemImage: "arrow.clockwise")
-                                .padding(.horizontal, 14).padding(.vertical, 9)
-                                .background(.regularMaterial, in: Capsule())
+                        if store.isLive, error.supportsWebFallback, let openWebFallback = actions.openWebFallback {
+                            Button {
+                                openWebFallback(ReaderWebFallback.url(for: store.lane), error.message)
+                            } label: {
+                                Label("网页兜底", systemImage: "safari")
+                                    .padding(.horizontal, 12).padding(.vertical, 9)
+                                    .background(.regularMaterial, in: Capsule())
+                            }
+                            .accessibilityIdentifier("reader.pillWebFallback")
                         }
                     }
                 } else if currentState.newCount > 0 {
@@ -2398,6 +2733,24 @@ private struct ReaderHome: View {
                             }
                             .accessibilityIdentifier("reader.openDiagnosticsSettings")
                         }
+                    }
+                }
+                if store.isLive, actions.openWebFallback != nil {
+                    Section {
+                        Button {
+                            pendingWebFallbackAfterDiagnostics = (
+                                ReaderWebFallback.url(for: store.lane),
+                                nxL("从阅读诊断临时启动")
+                            )
+                            showDiagnostics = false
+                        } label: {
+                            Label("临时用网页版兜底打开", systemImage: "safari")
+                        }
+                        .accessibilityIdentifier("reader.diagnostics.webFallback")
+                    } header: {
+                        Text("异常应急兜底")
+                    } footer: {
+                        Text("仅当原生模式报错或遇到无法解决的问题时临时使用；关闭或重启后自动回到原生模式。")
                     }
                 }
                 Section("本机图片缓存") {

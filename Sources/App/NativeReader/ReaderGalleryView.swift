@@ -6,9 +6,11 @@ struct ReaderGallery: View {
     let selection: GallerySelection
     let mediaSaver: (any ReaderMediaSaver)?
     let activeTransfer: ReaderActiveTransferBanner?
+    let transferBanner: ReaderTransferBannerModel?
     let transfersSheet: (@MainActor () -> AnyView)?
     var onTranslateText: ((String) -> Void)? = nil
     var onSummarizeText: ((String) -> Void)? = nil
+    var onOpenWebFallback: ((URL, String?) -> Void)? = nil
     var chromeAutoHideDelay: Duration = VideoChromeAutoHidePolicy.defaultDelay
     var onChromeChanged: ((Bool) -> Void)? = nil
     @State private var page: Int
@@ -35,17 +37,21 @@ struct ReaderGallery: View {
     init(selection: GallerySelection, playback: ReaderPlayback? = nil,
          mediaSaver: (any ReaderMediaSaver)? = nil,
          activeTransfer: ReaderActiveTransferBanner? = nil,
+         transferBanner: ReaderTransferBannerModel? = nil,
          transfersSheet: (@MainActor () -> AnyView)? = nil,
          onTranslateText: ((String) -> Void)? = nil,
          onSummarizeText: ((String) -> Void)? = nil,
+         onOpenWebFallback: ((URL, String?) -> Void)? = nil,
          chromeAutoHideDelay: Duration = VideoChromeAutoHidePolicy.defaultDelay,
          onChromeChanged: ((Bool) -> Void)? = nil) {
         self.selection = selection
         self.mediaSaver = mediaSaver
         self.activeTransfer = activeTransfer
+        self.transferBanner = transferBanner
         self.transfersSheet = transfersSheet
         self.onTranslateText = onTranslateText
         self.onSummarizeText = onSummarizeText
+        self.onOpenWebFallback = onOpenWebFallback
         self.chromeAutoHideDelay = chromeAutoHideDelay
         self.onChromeChanged = onChromeChanged
         _page = State(initialValue: selection.index)
@@ -94,25 +100,41 @@ struct ReaderGallery: View {
         selection.media.compactMap { $0.movie == nil ? $0.remoteArtworkURL : nil }
     }
 
-    private var mp4SaveVariants: [ReaderPost.Media.Variant] {
+    private var saveVariants: [ReaderPost.Media.Variant] {
         guard let item = current, item.movieURL != nil else { return [] }
-        let mp4s = item.mp4Variants
-        if !mp4s.isEmpty { return mp4s }
-        if let url = item.movieURL,
+        var result = item.mp4Variants
+        if result.isEmpty,
+           let url = item.movieURL,
            url.scheme?.lowercased() == "https",
            url.pathExtension.lowercased() != "m3u8" {
-            return [ReaderPost.Media.Variant(url: url, bitrate: nil, adaptive: false)]
+            result.append(ReaderPost.Media.Variant(url: url, bitrate: nil, adaptive: false))
         }
-        return []
+        if let hls = item.variants.first(where: { $0.adaptive || $0.url.pathExtension.lowercased() == "m3u8" }),
+           !result.contains(where: { $0.url == hls.url }) {
+            result.append(hls)
+        } else if result.isEmpty,
+                  let url = item.movieURL,
+                  url.scheme?.lowercased() == "https",
+                  url.pathExtension.lowercased() == "m3u8" {
+            result.append(ReaderPost.Media.Variant(url: url, bitrate: nil, adaptive: true))
+        }
+        return result
     }
 
-    private var activeMP4SaveVariant: ReaderPost.Media.Variant? {
-        let mp4s = mp4SaveVariants
-        guard !mp4s.isEmpty else { return nil }
-        if let url = playback.url, let matched = mp4s.first(where: { $0.url == url }) {
+    private var primarySaveVariant: ReaderPost.Media.Variant? {
+        let variants = saveVariants
+        guard !variants.isEmpty else { return nil }
+        if let url = playback.url, let matched = variants.first(where: { $0.url == url }) {
             return matched
         }
-        return mp4s.first
+        return variants.first(where: { !$0.adaptive && $0.url.pathExtension.lowercased() != "m3u8" }) ?? variants.first
+    }
+
+    private func saveVariantMenuLabel(_ variant: ReaderPost.Media.Variant) -> String {
+        if variant.adaptive || variant.url.pathExtension.lowercased() == "m3u8" {
+            return nxL("HLS 原画")
+        }
+        return variant.label
     }
 
     private func showSaveBanner(_ feedback: ReaderMediaSaveFeedback) {
@@ -200,33 +222,34 @@ struct ReaderGallery: View {
 
     @ViewBuilder private var saveControl: some View {
         if mediaSaver != nil, let item = current {
-            if let activeVariant = activeMP4SaveVariant {
-                let mp4Variants = mp4SaveVariants
+            if let activeVariant = primarySaveVariant {
+                let allVariants = saveVariants
+                let activeLabel = saveVariantMenuLabel(activeVariant)
                 Menu {
                     Button {
                         requestVideoSave(media: item, variant: activeVariant, destination: .photoLibrary)
                     } label: {
-                        Label("下载到相册（\(activeVariant.label)）", systemImage: "photo.on.rectangle.angled")
+                        Label("下载到相册（\(activeLabel)）", systemImage: "photo.on.rectangle.angled")
                     }
                     Button {
                         requestVideoSave(media: item, variant: activeVariant, destination: .googleDrive)
                     } label: {
-                        Label("上传到 Google Drive（\(activeVariant.label)）", systemImage: "icloud.and.arrow.up")
+                        Label("上传到 Google Drive（\(activeLabel)）", systemImage: "icloud.and.arrow.up")
                     }
-                    if mp4Variants.count > 1 {
+                    if allVariants.count > 1 {
                         Divider()
-                        Menu("选择其他画质到相册") {
-                            ForEach(mp4Variants.indices, id: \.self) { index in
-                                let option = mp4Variants[index]
-                                Button(option.label) {
+                        Menu("选择画质到相册") {
+                            ForEach(allVariants.indices, id: \.self) { index in
+                                let option = allVariants[index]
+                                Button(saveVariantMenuLabel(option)) {
                                     requestVideoSave(media: item, variant: option, destination: .photoLibrary)
                                 }
                             }
                         }
-                        Menu("选择其他画质到云盘") {
-                            ForEach(mp4Variants.indices, id: \.self) { index in
-                                let option = mp4Variants[index]
-                                Button(option.label) {
+                        Menu("选择画质到云盘") {
+                            ForEach(allVariants.indices, id: \.self) { index in
+                                let option = allVariants[index]
+                                Button(saveVariantMenuLabel(option)) {
                                     requestVideoSave(media: item, variant: option, destination: .googleDrive)
                                 }
                             }
@@ -305,7 +328,13 @@ struct ReaderGallery: View {
                                             chrome.toggle()
                                         }
                                     },
-                                    onPullDown: pullDown
+                                    onPullDown: pullDown,
+                                    onOpenWebFallback: (selection.sourcePermalink != nil && onOpenWebFallback != nil) ? {
+                                        if let permalink = selection.sourcePermalink {
+                                            onOpenWebFallback?(permalink, nxL("视频加载失败"))
+                                            dismiss()
+                                        }
+                                    } : nil
                                 )
                             } else {
                                 ReaderArtwork(item: item, fitVideo: true)
@@ -318,7 +347,13 @@ struct ReaderGallery: View {
                                 selected: index == page, preload: abs(index - page) <= 1,
                                 onSingleTap: { chrome.toggle() },
                                 onPullDown: pullDown,
-                                onImageLoaded: { loaded in loadedPhotos[index] = loaded }
+                                onImageLoaded: { loaded in loadedPhotos[index] = loaded },
+                                onOpenWebFallback: (selection.sourcePermalink != nil && onOpenWebFallback != nil) ? {
+                                    if let permalink = selection.sourcePermalink {
+                                        onOpenWebFallback?(permalink, nxL("大图加载失败"))
+                                        dismiss()
+                                    }
+                                } : nil
                             )
                         } else if let image = UIImage(named: item.artwork + ".jpg") {
                             ZoomableImageScrollView(image: image, onZoomChanged: { _ in },
@@ -408,6 +443,16 @@ struct ReaderGallery: View {
                     .padding(.horizontal, 16).padding(.bottom, 28)
                     .accessibilityIdentifier("reader.saveBanner")
                     .transition(.opacity)
+            } else if let transferBanner {
+                ReaderObservedTransferPill(
+                    model: transferBanner,
+                    fallback: activeTransfer,
+                    accent: .white,
+                    onDarkOverlay: true,
+                    onTap: transfersSheet == nil ? nil : { showTransfers = true },
+                    onCancel: cancelActiveTransfer
+                )
+                .padding(.horizontal, 16).padding(.bottom, 28)
             } else if let activeTransfer {
                 ReaderActiveTransferPill(
                     banner: activeTransfer,
@@ -561,7 +606,16 @@ struct ReaderGallery: View {
         .nxOnChange(of: playback.rate) { _, _ in resetChromeAutoHideTimer() }
         .nxOnChange(of: playback.superResolutionMode) { _, _ in resetChromeAutoHideTimer() }
         .nxOnChange(of: playback.sleepTimerMinutes) { _, _ in resetChromeAutoHideTimer() }
-        .nxOnChange(of: scenePhase) { _, phase in playback.setActive(phase == .active) }
+        .nxOnChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                playback.setActive(true)
+            } else if phase == .background {
+                playback.setActive(false)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            loadedPhotos = loadedPhotos.filter { $0.key == page }
+        }
         .onDisappear {
             pendingVideoSave = nil
             if !playback.isPictureInPictureActive {
@@ -580,6 +634,7 @@ private struct ReaderRemoteGalleryImage: View {
     let onSingleTap: () -> Void
     let onPullDown: (CGFloat, Bool) -> Void
     var onImageLoaded: ((UIImage?) -> Void)? = nil
+    var onOpenWebFallback: (() -> Void)? = nil
     @State private var image: UIImage?
     @State private var failed = false
     @State private var retry = 0
@@ -602,6 +657,14 @@ private struct ReaderRemoteGalleryImage: View {
                             Text("大图加载失败").font(.subheadline)
                             Button("重试") { retry += 1 }.buttonStyle(.bordered).tint(.white)
                                 .accessibilityIdentifier("reader.retryImage")
+                            if let onOpenWebFallback {
+                                Button(action: onOpenWebFallback) {
+                                    Label("临时在网页版查看", systemImage: "safari")
+                                        .font(.footnote.weight(.medium))
+                                }
+                                .buttonStyle(.bordered).tint(.white)
+                                .accessibilityIdentifier("reader.image.webFallback")
+                            }
                         }
                         .padding().background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 14))
                     } else if selected {

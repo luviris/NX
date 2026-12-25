@@ -473,6 +473,18 @@ enum ReadingChecks {
         }
         out["brandMarkRendersAquaRibbon"] = hasTopRightAqua && hasDeepBlue
         out["brandMenuAccessibility"] = hasAccessibilityElement(in: vc.view, identifier: "reader.options", label: "NX 菜单")
+        let normalEdge = ImageMemoryCache.adaptiveThumbnailMaxPixelSize(
+            sourceWidth: 4000, sourceHeight: 3000, requestedMaxPixelSize: 2560
+        )
+        let longScreenshotEdge = ImageMemoryCache.adaptiveThumbnailMaxPixelSize(
+            sourceWidth: 1080, sourceHeight: 7500, requestedMaxPixelSize: 2560
+        )
+        let extremeLongEdge = ImageMemoryCache.adaptiveThumbnailMaxPixelSize(
+            sourceWidth: 1080, sourceHeight: 24000, requestedMaxPixelSize: 2560
+        )
+        out["adaptiveLongImageSizing"] = (normalEdge == 2560)
+            && (longScreenshotEdge == 7500)
+            && (extremeLongEdge > 2560 && extremeLongEdge < 24000)
         return out
     }
 

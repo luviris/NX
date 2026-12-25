@@ -8,6 +8,8 @@ struct ReaderList: UIViewControllerRepresentable {
     let column: ReaderLane
     let scrollRequest: Int
     var scrollTargetID: String? = nil
+    var keyboardFocusedEntryID: String? = nil
+    var onUserScrollBegan: (() -> Void)? = nil
     var onScrollCollapse: ((Bool) -> Void)? = nil
 
     func makeUIViewController(context: Context) -> Controller {
@@ -19,6 +21,8 @@ struct ReaderList: UIViewControllerRepresentable {
 
     func updateUIViewController(_ controller: Controller, context: Context) {
         controller.onScrollCollapse = onScrollCollapse
+        controller.onUserScrollBegan = onUserScrollBegan
+        controller.keyboardFocusedEntryID = keyboardFocusedEntryID
         controller.scheduleUpdateFromSwiftUI(store, actions: actions, scrollRequest: scrollRequest, scrollTargetID: scrollTargetID)
     }
 
@@ -63,12 +67,16 @@ struct ReaderList: UIViewControllerRepresentable {
             let collapsedReason: String?
             let hasGap: Bool
             let loadingGap: Bool
+            let keyboardFocused: Bool
         }
         private static let maxCachedHeights = 400
         private static let readableColumnMaxWidth: CGFloat = 720
 
         fileprivate var column = ReaderLane.following
         fileprivate var onScrollCollapse: ((Bool) -> Void)?
+        fileprivate var onUserScrollBegan: (() -> Void)?
+        fileprivate var keyboardFocusedEntryID: String?
+        private var appliedFocusedEntryID: String?
         private var rows = [Row]()
         private var heights = [String: CGFloat]()
         private var lastWidth: CGFloat = 0
@@ -86,6 +94,8 @@ struct ReaderList: UIViewControllerRepresentable {
         private var actions: ReaderActions?
         private var appliedStyle: ReaderStyle?
         private let footer = UIButton(type: .system)
+        private let footerFallbackButton = UIButton(type: .system)
+        private let footerContainer = UIStackView()
         private var displayingNewRows = false
         private var displayedSession: UUID?
         private var appliedRevision: UInt64?
@@ -123,12 +133,25 @@ struct ReaderList: UIViewControllerRepresentable {
             guard isNetworkLane else { return }
             refreshControl = UIRefreshControl()
             refreshControl?.addTarget(self, action: #selector(refresh), for: .valueChanged)
-            footer.frame = CGRect(x: 0, y: 0, width: tableView.bounds.width, height: 62)
             footer.accessibilityIdentifier = "reader.footer"
             footer.titleLabel?.font = .preferredFont(forTextStyle: .subheadline)
             footer.titleLabel?.adjustsFontForContentSizeCategory = true
             footer.addTarget(self, action: #selector(loadMore), for: .touchUpInside)
-            tableView.tableFooterView = footer
+
+            footerFallbackButton.accessibilityIdentifier = "reader.footer.webFallback"
+            footerFallbackButton.titleLabel?.font = .preferredFont(forTextStyle: .footnote)
+            footerFallbackButton.titleLabel?.adjustsFontForContentSizeCategory = true
+            footerFallbackButton.setTitle(nxL("临时用网页版打开"), for: .normal)
+            footerFallbackButton.addTarget(self, action: #selector(openFooterWebFallback), for: .touchUpInside)
+            footerFallbackButton.isHidden = true
+
+            footerContainer.axis = .vertical
+            footerContainer.alignment = .center
+            footerContainer.distribution = .fillEqually
+            footerContainer.frame = CGRect(x: 0, y: 0, width: tableView.bounds.width, height: 62)
+            footerContainer.addArrangedSubview(footer)
+            footerContainer.addArrangedSubview(footerFallbackButton)
+            tableView.tableFooterView = footerContainer
         }
 
         @objc private func handleMemoryWarning() {
@@ -411,6 +434,9 @@ struct ReaderList: UIViewControllerRepresentable {
             moving = true
             lastDragOffsetY = scrollView.contentOffset.y
             store?.setScrolling(true, in: column)
+            if let onUserScrollBegan {
+                DispatchQueue.main.async { onUserScrollBegan() }
+            }
             // A manual scroll supersedes a cold-start restore that is still paging.
             if store?.position(in: column) != appliedStorePosition { rememberPosition(manual: true) }
         }
@@ -495,22 +521,24 @@ struct ReaderList: UIViewControllerRepresentable {
             // Busy indicators, timers, read counts and navigation do not change card content.
             let next: [Row]
             let timelineState = isNetworkLane ? store.state(for: column) : nil
-            let hasPendingGaps = !(timelineState?.gaps.isEmpty ?? true)
-            if isNetworkLane, !hasPendingGaps, appliedRevision == store.listRevision { next = rows }
+            let focusChanged = appliedFocusedEntryID != keyboardFocusedEntryID
+            if isNetworkLane, !focusChanged, appliedRevision == store.listRevision { next = rows }
             else {
-                let bookmarks = Set(store.saved)
+                let focusedID = keyboardFocusedEntryID
                 next = store.filteredEntries(in: column).compactMap { item -> Row? in
                     let entry = item.entry
                     guard let post = store.post(entry.postID) else { return nil }
                     return Row(entry: entry, post: post, quoted: post.quotedID.flatMap(store.post),
-                               saved: bookmarks.contains(post.id),
+                               saved: store.isSaved(post.id),
                                translation: store.translations[post.id],
                                translationHidden: store.hiddenTranslations.contains(post.id),
                                collapsedReason: item.collapsedReason,
                                hasGap: timelineState?.gaps[entry.id] != nil,
-                               loadingGap: timelineState?.loadingGaps.contains(entry.id) == true)
+                               loadingGap: timelineState?.loadingGaps.contains(entry.id) == true,
+                               keyboardFocused: focusedID != nil && focusedID == entry.id)
                 }
                 appliedRevision = store.listRevision
+                appliedFocusedEntryID = focusedID
             }
             if styleChanged || rows != next {
                 let previous = rows
@@ -541,6 +569,7 @@ struct ReaderList: UIViewControllerRepresentable {
                         updateSeparatorInsets()
                         refreshControl?.tintColor = UIColor(style.tint)
                         footer.tintColor = UIColor(style.tint)
+                        footerFallbackButton.tintColor = UIColor(style.tint)
                         // Sync UIKit row count before trait updates so data-source queries never see stale indices.
                         tableView.reloadData()
                         // Page-style tabs can retain the traits from when this table was first hosted.
@@ -627,6 +656,24 @@ struct ReaderList: UIViewControllerRepresentable {
             else { label = state.next == nil ? (live ? nxL("已经读完") : nxL("已读完本组样本")) : nxL("加载更多") }
             footer.setTitle(label, for: .normal)
             footer.isEnabled = state.pending == nil && (state.next != nil || state.failure != nil)
+
+            let showFallback = live
+                && state.pending == nil
+                && state.failure?.supportsWebFallback == true
+                && actions?.openWebFallback != nil
+            if footerFallbackButton.isHidden == showFallback {
+                footerFallbackButton.isHidden = !showFallback
+                let targetHeight: CGFloat = showFallback ? 98 : 62
+                if abs(footerContainer.frame.height - targetHeight) > 0.5 {
+                    footerContainer.frame.size.height = targetHeight
+                    tableView.tableFooterView = footerContainer
+                }
+            }
+        }
+
+        @objc private func openFooterWebFallback() {
+            guard let store, let failure = store.state(for: column).failure, failure.supportsWebFallback else { return }
+            actions?.openWebFallback?(ReaderWebFallback.url(for: column), failure.message)
         }
 
         @objc private func refresh() {
@@ -792,6 +839,14 @@ struct ReaderList: UIViewControllerRepresentable {
                         }
                     }
                     .background(actions.style.surface.canvasBackground)
+                    .overlay(alignment: .leading) {
+                        if row.keyboardFocused {
+                            Rectangle()
+                                .fill(actions.style.tint)
+                                .frame(width: 3)
+                        }
+                    }
+                    .background(row.keyboardFocused ? actions.style.tint.opacity(0.06) : Color.clear)
                 }.margins(.all, 0)
             }
             return cell

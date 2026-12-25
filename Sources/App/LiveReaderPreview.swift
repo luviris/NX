@@ -6,11 +6,11 @@ struct LiveReaderPreview: View {
     // even when those writes cause the parent to rebuild this view.
     @StateObject private var model = ReaderXWebLiveModel()
     @Environment(\.scenePhase) private var scenePhase
-    let exit: () -> Void
+    var openWebFallback: ((URL, String?) -> Void)? = nil
 
     var body: some View {
         ReaderPreview(
-            exit: exit,
+            openWebFallback: openWebFallback,
             source: model.source,
             translator: model.translator,
             mediaSaver: model.mediaSaver,
@@ -27,7 +27,17 @@ struct LiveReaderPreview: View {
             playbackOptions: model.playbackOptions,
             contentFilter: model.contentFilter,
             autoTranslateConfig: model.autoTranslateConfig,
-            activeTransfer: model.activeTransfer,
+            transferBanner: model.transferBanner,
+            defaultLane: model.defaultLane,
+            rememberPosition: model.rememberPosition,
+            tabOrder: model.nativeTabOrder,
+            showTabBarLabels: model.showTabBarLabels,
+            autoHideHeaderOnScroll: model.autoHideHeaderOnScroll,
+            onFeedKindChanged: { model.updateFeedKind($0) },
+            onAutoTranslateConsume: { model.consumeAutoTranslateQuota() },
+            onSuperResolutionModeChanged: { model.updateSuperResolutionMode($0) },
+            onPlaybackRateChanged: { model.updatePlaybackRate($0) },
+            onRepeatVideoChanged: { model.updateRepeatVideo($0) },
             accountSwitchToken: model.accountSwitchToken,
             accounts: model.accountSummaries,
             onSwitchAccount: { model.switchAccount(idString: $0) },
@@ -39,7 +49,7 @@ struct LiveReaderPreview: View {
             isWatchLater: { model.isWatchLater($0) },
             authorNote: { model.authorNote(for: $0) },
             saveAuthorNote: { handle, text in model.saveAuthorNote(text, for: handle) },
-            settingsSheet: model.settingsSheet(exit: exit),
+            settingsSheet: model.settingsSheet(),
             librarySheet: { onOpenURL in model.librarySheet(onOpenURL: onOpenURL) },
             historySheet: { onOpenURL in model.historySheet(onOpenURL: onOpenURL) },
             snapshotsSheet: { entries, onOpenURL in

@@ -5,15 +5,354 @@ struct ReaderXWebSession: Sendable {
     let cookieHeader: String
     let csrfToken: String
     let userID: String?
+
+    var authToken: String? {
+        Self.cookieValue(named: "auth_token", in: cookieHeader)
+    }
+
+    static func cookieValue(named name: String, in cookieHeader: String) -> String? {
+        for rawPart in cookieHeader.split(separator: ";") {
+            let trimmed = rawPart.trimmingCharacters(in: .whitespaces)
+            guard let eq = trimmed.firstIndex(of: "=") else { continue }
+            let key = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+            guard key == name else { continue }
+            let val = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            return val.isEmpty ? nil : val
+        }
+        return nil
+    }
+
+    static func userID(fromTWID twid: String?) -> String? {
+        guard let twid, !twid.isEmpty else { return nil }
+        let decoded = twid.removingPercentEncoding ?? twid
+        guard let range = decoded.range(of: #"\d{4,}"#, options: .regularExpression) else { return nil }
+        return String(decoded[range])
+    }
+}
+
+/// Serializable representation of a single X web cookie for Keychain backup and WebKit sync.
+struct ReaderXWebStoredCookie: Codable, Equatable, Sendable {
+    let name: String
+    let value: String
+    let domain: String
+    let path: String
+    let expiresAt: Date?
+    let isSecure: Bool
+    let isHTTPOnly: Bool
+    let updatedAt: Date
+
+    func isExpired(at now: Date = Date()) -> Bool {
+        expiresAt.map { $0 <= now } ?? false
+    }
+
+    init(
+        name: String,
+        value: String,
+        domain: String,
+        path: String = "/",
+        expiresAt: Date? = nil,
+        isSecure: Bool = true,
+        isHTTPOnly: Bool = false,
+        updatedAt: Date = Date()
+    ) {
+        self.name = name
+        self.value = value
+        self.domain = domain
+        self.path = path.isEmpty ? "/" : path
+        self.expiresAt = expiresAt
+        self.isSecure = isSecure
+        self.isHTTPOnly = isHTTPOnly
+        self.updatedAt = updatedAt
+    }
+
+    init(cookie: HTTPCookie, normalizedDomain: String? = nil, updatedAt: Date = Date()) {
+        self.name = cookie.name
+        self.value = cookie.value
+        self.domain = normalizedDomain ?? cookie.domain
+        self.path = cookie.path.isEmpty ? "/" : cookie.path
+        self.expiresAt = cookie.expiresDate
+        self.isSecure = cookie.isSecure
+        self.isHTTPOnly = cookie.isHTTPOnly
+        self.updatedAt = updatedAt
+    }
+
+    func toHTTPCookie() -> HTTPCookie? {
+        var props: [HTTPCookiePropertyKey: Any] = [
+            .name: name,
+            .value: value,
+            .domain: domain,
+            .path: path
+        ]
+        if let expiresAt {
+            props[.expires] = expiresAt
+        }
+        if isSecure {
+            props[.secure] = "TRUE"
+        }
+        if isHTTPOnly {
+            props[HTTPCookiePropertyKey("HttpOnly")] = "TRUE"
+        }
+        return HTTPCookie(properties: props)
+    }
+}
+
+/// Per-account persistent cookie vault reconciled via 3-way merge with WKHTTPCookieStore.
+/// Prevents unexpected logouts when WebKit's dormant cookie store returns empty on cold start
+/// or when native URLSession requests rotate `auth_token`, `ct0`, `kdt`, `att` or `__cf_bm`.
+struct ReaderXWebCookieVault: Codable, Equatable, Sendable {
+    static let currentSchemaVersion = 1
+
+    struct MergeDelta: Sendable {
+        let changed: Bool
+        let upserted: [ReaderXWebStoredCookie]
+        let deletedNames: [String]
+    }
+
+    struct ReconciliationResult: Sendable {
+        let vault: ReaderXWebCookieVault?
+        let needsPersistence: Bool
+        let cookiesToPushToWebKit: [ReaderXWebStoredCookie]
+    }
+
+    var version: Int = ReaderXWebCookieVault.currentSchemaVersion
+    var originHost: String
+    var cookies: [String: ReaderXWebStoredCookie]
+    /// Values last directly observed from `WKHTTPCookieStore.getAllCookies` (never speculatively
+    /// overwritten on push) so a 3-way merge can distinguish a genuine WebView update from an
+    /// unflushed stale WebKit cookie after a native `Set-Cookie` rotation.
+    var lastObservedWebKitValues: [String: String]
+    var updatedAt: Date
+
+    init(
+        originHost: String,
+        cookies: [String: ReaderXWebStoredCookie],
+        lastObservedWebKitValues: [String: String] = [:],
+        updatedAt: Date = Date()
+    ) {
+        self.originHost = originHost
+        self.cookies = cookies
+        self.lastObservedWebKitValues = lastObservedWebKitValues
+        self.updatedAt = updatedAt
+    }
+
+    func authToken(at now: Date = Date()) -> String? {
+        guard let cookie = cookies["auth_token"], !cookie.value.isEmpty, !cookie.isExpired(at: now) else {
+            return nil
+        }
+        return cookie.value
+    }
+
+    func csrfToken(at now: Date = Date()) -> String? {
+        guard let cookie = cookies["ct0"], !cookie.value.isEmpty, !cookie.isExpired(at: now) else {
+            return nil
+        }
+        return cookie.value
+    }
+
+    func userID(at now: Date = Date()) -> String? {
+        guard let cookie = cookies["twid"], !cookie.isExpired(at: now) else { return nil }
+        return ReaderXWebSession.userID(fromTWID: cookie.value)
+    }
+
+    func isValid(at now: Date = Date()) -> Bool {
+        authToken(at: now) != nil && csrfToken(at: now) != nil
+    }
+
+    func session(at now: Date = Date()) -> ReaderXWebSession? {
+        guard authToken(at: now) != nil, let ct0 = csrfToken(at: now) else { return nil }
+        let active = cookies.values
+            .filter { !$0.value.isEmpty && !$0.isExpired(at: now) }
+            .sorted { $0.name < $1.name }
+        let header = active.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        return ReaderXWebSession(cookieHeader: header, csrfToken: ct0, userID: userID(at: now))
+    }
+
+    mutating func pruneExpired(at now: Date = Date()) {
+        cookies = cookies.filter { !$0.value.value.isEmpty && !$0.value.isExpired(at: now) }
+    }
+
+    mutating func merge(_ incoming: [ReaderXWebStoredCookie], at now: Date = Date()) -> MergeDelta {
+        var changed = false
+        var upserted: [ReaderXWebStoredCookie] = []
+        var deletedNames: [String] = []
+        let canonicalDomain = ".\(originHost)"
+
+        for raw in incoming {
+            let trimmedHost = raw.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard trimmedHost == originHost else { continue }
+            if raw.value.isEmpty || raw.isExpired(at: now) {
+                if cookies.removeValue(forKey: raw.name) != nil {
+                    changed = true
+                    deletedNames.append(raw.name)
+                }
+                continue
+            }
+            let stored = ReaderXWebStoredCookie(
+                name: raw.name,
+                value: raw.value,
+                domain: raw.domain.hasPrefix(".") ? raw.domain.lowercased() : canonicalDomain,
+                path: raw.path,
+                expiresAt: raw.expiresAt,
+                isSecure: raw.isSecure,
+                isHTTPOnly: raw.isHTTPOnly,
+                updatedAt: now
+            )
+            if let existing = cookies[raw.name] {
+                let expiryChanged: Bool = {
+                    switch (existing.expiresAt, stored.expiresAt) {
+                    case (nil, nil): return false
+                    case (let lhs?, let rhs?): return abs(lhs.timeIntervalSince(rhs)) > 60
+                    default: return true
+                    }
+                }()
+                if existing.value != stored.value || existing.domain != stored.domain || expiryChanged {
+                    cookies[raw.name] = stored
+                    changed = true
+                    upserted.append(stored)
+                }
+            } else {
+                cookies[raw.name] = stored
+                changed = true
+                upserted.append(stored)
+            }
+        }
+        if changed {
+            updatedAt = now
+        }
+        return MergeDelta(changed: changed, upserted: upserted, deletedNames: deletedNames)
+    }
+
+    static func snapshotFromWebKit(
+        _ webKitCookies: [HTTPCookie],
+        now: Date = Date()
+    ) -> ReaderXWebCookieVault? {
+        guard let selected = ReaderXWebCookieSelection.sessionCookies(from: webKitCookies, now: now),
+              let authCookie = selected["auth_token"] else {
+            return nil
+        }
+        let originHost = authCookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        let canonicalHost = originHost == "twitter.com" ? "twitter.com" : "x.com"
+        let canonicalDomain = ".\(canonicalHost)"
+        var stored: [String: ReaderXWebStoredCookie] = [:]
+        var observed: [String: String] = [:]
+        for (name, cookie) in selected {
+            let domain = cookie.domain.hasPrefix(".") ? cookie.domain.lowercased() : canonicalDomain
+            stored[name] = ReaderXWebStoredCookie(cookie: cookie, normalizedDomain: domain, updatedAt: now)
+            observed[name] = cookie.value
+        }
+        return ReaderXWebCookieVault(
+            originHost: canonicalHost,
+            cookies: stored,
+            lastObservedWebKitValues: observed,
+            updatedAt: now
+        )
+    }
+
+    static func reconcile(
+        webKitCookies: [HTTPCookie],
+        vault existingVault: ReaderXWebCookieVault?,
+        now: Date = Date()
+    ) -> ReconciliationResult {
+        let wkSelected = ReaderXWebCookieSelection.sessionCookies(from: webKitCookies, now: now)
+        var prunedVault = existingVault
+        prunedVault?.pruneExpired(at: now)
+        let validVault: ReaderXWebCookieVault? = (prunedVault?.isValid(at: now) == true) ? prunedVault : nil
+
+        // Case A: WebKit has a valid session, no valid vault exists yet -> seed vault from WebKit.
+        guard let vault = validVault else {
+            guard let fresh = snapshotFromWebKit(webKitCookies, now: now) else {
+                return ReconciliationResult(vault: nil, needsPersistence: false, cookiesToPushToWebKit: [])
+            }
+            return ReconciliationResult(vault: fresh, needsPersistence: true, cookiesToPushToWebKit: [])
+        }
+
+        // Case B: WebKit returned empty or incomplete cookies (cold start / purge) -> rescue from vault and rehydrate WebKit.
+        guard let wkSelected, let wkAuthCookie = wkSelected["auth_token"] else {
+            let toPush = vault.cookies.values.sorted { $0.name < $1.name }
+            return ReconciliationResult(
+                vault: vault,
+                needsPersistence: vault != existingVault,
+                cookiesToPushToWebKit: toPush
+            )
+        }
+
+        // Case C: Both WebKit and vault have valid sessions.
+        let wkHostRaw = wkAuthCookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        let wkOriginHost = wkHostRaw == "twitter.com" ? "twitter.com" : "x.com"
+        let wkAuth = wkAuthCookie.value
+        let vaultAuth = vault.authToken(at: now) ?? ""
+        let observedAuth = vault.lastObservedWebKitValues["auth_token"]
+
+        // Subcase C1: User logged into a different session/origin via WebView -> WebKit replaces vault.
+        if wkOriginHost != vault.originHost || (wkAuth != vaultAuth && wkAuth != observedAuth) {
+            if let fresh = snapshotFromWebKit(webKitCookies, now: now) {
+                return ReconciliationResult(vault: fresh, needsPersistence: true, cookiesToPushToWebKit: [])
+            }
+        }
+
+        // Subcase C2: Same session -> 3-way merge preserving native rotations while adopting fresh WebView updates.
+        var merged = vault
+        let canonicalDomain = ".\(vault.originHost)"
+        var toPush: [ReaderXWebStoredCookie] = []
+        var updatedObserved = vault.lastObservedWebKitValues
+        var mutated = (vault != existingVault)
+
+        for (name, wkCookie) in wkSelected {
+            let prevObserved = vault.lastObservedWebKitValues[name]
+            updatedObserved[name] = wkCookie.value
+            let wkDomain = wkCookie.domain.hasPrefix(".") ? wkCookie.domain.lowercased() : canonicalDomain
+            let wkStored = ReaderXWebStoredCookie(cookie: wkCookie, normalizedDomain: wkDomain, updatedAt: now)
+
+            if let vaultCookie = merged.cookies[name], !vaultCookie.isExpired(at: now) {
+                if wkCookie.value == vaultCookie.value {
+                    if let wkExp = wkCookie.expiresDate,
+                       vaultCookie.expiresAt.map({ wkExp > $0.addingTimeInterval(60) }) ?? true {
+                        merged.cookies[name] = wkStored
+                        mutated = true
+                    }
+                } else if prevObserved == nil || wkCookie.value != prevObserved {
+                    // WebKit genuinely changed this cookie since our last observation (e.g. WebView browse/re-verify).
+                    merged.cookies[name] = wkStored
+                    mutated = true
+                } else {
+                    // WebKit still holds the stale value we saw earlier; keep the natively rotated vault cookie and push it.
+                    toPush.append(vaultCookie)
+                }
+            } else {
+                merged.cookies[name] = wkStored
+                mutated = true
+            }
+        }
+
+        for (name, vaultCookie) in merged.cookies where wkSelected[name] == nil && !vaultCookie.isExpired(at: now) {
+            toPush.append(vaultCookie)
+        }
+
+        if updatedObserved != merged.lastObservedWebKitValues {
+            merged.lastObservedWebKitValues = updatedObserved
+            mutated = true
+        }
+        if mutated {
+            merged.updatedAt = now
+        }
+        toPush.sort { $0.name < $1.name }
+        return ReconciliationResult(vault: merged, needsPersistence: mutated, cookiesToPushToWebKit: toPush)
+    }
 }
 
 protocol ReaderXWebSessionProviding: Sendable {
     func session() async -> ReaderXWebSession?
     func updateCSRFToken(_ token: String) async
+    func mergeResponseCookies(_ cookies: [ReaderXWebStoredCookie], forUserID userID: String?) async
+    func forceReloadFromStore() async -> ReaderXWebSession?
+    func invalidateAuthSession(matchingAuthToken authToken: String?) async
 }
 
 extension ReaderXWebSessionProviding {
     func updateCSRFToken(_ token: String) async {}
+    func mergeResponseCookies(_ cookies: [ReaderXWebStoredCookie], forUserID userID: String?) async {}
+    func forceReloadFromStore() async -> ReaderXWebSession? { await session() }
+    func invalidateAuthSession(matchingAuthToken authToken: String?) async {}
 }
 
 protocol ReaderXWebTransport: Sendable {
@@ -64,6 +403,44 @@ enum ReaderXWebCookieSelection {
             if selected["auth_token"] != nil, selected["ct0"] != nil { return selected }
         }
         return nil
+    }
+
+    private static let promotedSubdomainCookieNames: Set<String> = [
+        "auth_token", "ct0", "kdt", "twid", "att", "__cf_bm",
+        "guest_id", "guest_id_ads", "guest_id_marketing", "personalization_id", "lang"
+    ]
+
+    /// Parses all `Set-Cookie` headers from an X / Twitter HTTP response, including cookie deletions
+    /// (empty value or past expiration date) so persistent vaults stay synchronized with server rotations.
+    static func extractResponseCookies(from response: HTTPURLResponse, now: Date = Date()) -> [ReaderXWebStoredCookie] {
+        guard let url = response.url else { return [] }
+        var headers: [String: String] = [:]
+        for (rawKey, rawValue) in response.allHeaderFields {
+            guard let key = rawKey as? String, let value = rawValue as? String else { continue }
+            headers[key] = value
+        }
+        let parsed = HTTPCookie.cookies(withResponseHeaderFields: headers, for: url)
+        guard !parsed.isEmpty else { return [] }
+        var result: [ReaderXWebStoredCookie] = []
+        result.reserveCapacity(parsed.count)
+        for cookie in parsed {
+            let trimmed = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            let canonicalDomain: String?
+            if trimmed == "x.com" {
+                canonicalDomain = ".x.com"
+            } else if trimmed == "twitter.com" {
+                canonicalDomain = ".twitter.com"
+            } else if trimmed.hasSuffix(".x.com"), Self.promotedSubdomainCookieNames.contains(cookie.name) {
+                canonicalDomain = ".x.com"
+            } else if trimmed.hasSuffix(".twitter.com"), Self.promotedSubdomainCookieNames.contains(cookie.name) {
+                canonicalDomain = ".twitter.com"
+            } else {
+                canonicalDomain = nil
+            }
+            guard let domain = canonicalDomain else { continue }
+            result.append(ReaderXWebStoredCookie(cookie: cookie, normalizedDomain: domain, updatedAt: now))
+        }
+        return result
     }
 
     private static func shouldPrefer(_ candidate: HTTPCookie, over existing: HTTPCookie) -> Bool {
@@ -502,6 +879,8 @@ struct ReaderXWebRequestPolicy: Sendable {
     var bootstrapScanBudget: TimeInterval = 8.0
     /// Delay before the single transient transport retry on `GET https://x.com/home` (e.g. proxy TLS reset).
     var bootstrapRetryDelay: TimeInterval = 0.25
+    /// Minimum cooldown between silent `/home` session recovery probes triggered by 401/403 responses.
+    var sessionRecoveryCooldown: TimeInterval = 30
 
     static let live = ReaderXWebRequestPolicy(
         maxConcurrentRequests: 2,
@@ -517,7 +896,8 @@ struct ReaderXWebRequestPolicy: Sendable {
         hard429MaxDelay: 900,
         bootstrapScriptConcurrency: 6,
         bootstrapScanBudget: 8.0,
-        bootstrapRetryDelay: 0.25
+        bootstrapRetryDelay: 0.25,
+        sessionRecoveryCooldown: 30
     )
 
     static let testing = ReaderXWebRequestPolicy(
@@ -534,6 +914,7 @@ struct ReaderXWebRequestPolicy: Sendable {
         hard429MaxDelay: 900,
         bootstrapScriptConcurrency: 6,
         bootstrapScanBudget: 0,
-        bootstrapRetryDelay: 0
+        bootstrapRetryDelay: 0,
+        sessionRecoveryCooldown: 0
     )
 }

@@ -117,53 +117,74 @@ final class NXAppDelegate: NSObject, UIApplicationDelegate {
 
     func applicationDidEnterBackground(_ application: UIApplication) {
         Task { @MainActor in
+            NXDiagnostics.shared.flushPersistedEvents()
             Self.scheduleTransferRefreshIfNeeded()
         }
     }
 }
 
+private struct TemporaryWebFallbackSession: Identifiable, Equatable {
+    let id = UUID()
+    let url: URL
+    let reason: String?
+}
+
 @main
 struct NXApp: App {
     @UIApplicationDelegateAdaptor(NXAppDelegate.self) private var appDelegate
-    @AppStorage("nx.nativeMode") private var nativePreview = true
-    @AppStorage("nx.readerLive") private var readerLive = true
+    @State private var temporaryWebFallback: TemporaryWebFallbackSession?
 
     #if DEBUG
-    init() {
-        if CommandLine.arguments.contains("--web-fallback") { nativePreview = false }
-        if CommandLine.arguments.contains("--reader-preview") { nativePreview = true }
-        if CommandLine.arguments.contains("--reader-live") { readerLive = true }
-    }
+    private let useOfflineSamples: Bool = CommandLine.arguments.contains("--reader-samples")
     #endif
 
     var body: some Scene {
         WindowGroup {
             Group {
-                if nativePreview {
-                    if readerLive {
-                        LiveReaderPreview { nativePreview = false }
-                            .environment(\.readerXPage, { url in AnyView(ReaderXConfirmationPage(url: url)) })
-                    } else {
-                        #if DEBUG
-                        ReaderPreview { nativePreview = false }
-                        #else
-                        LiveReaderPreview { nativePreview = false }
-                            .environment(\.readerXPage, { url in AnyView(ReaderXConfirmationPage(url: url)) })
-                        #endif
-                    }
+                #if DEBUG
+                if useOfflineSamples {
+                    ReaderPreview(openWebFallback: { url, reason in
+                        temporaryWebFallback = TemporaryWebFallbackSession(url: url, reason: reason)
+                    })
                 } else {
-                    WebRoot()
+                    LiveReaderPreview(openWebFallback: { url, reason in
+                        temporaryWebFallback = TemporaryWebFallbackSession(url: url, reason: reason)
+                    })
+                    .environment(\.readerXPage, { url in AnyView(ReaderXConfirmationPage(url: url)) })
+                }
+                #else
+                LiveReaderPreview(openWebFallback: { url, reason in
+                    temporaryWebFallback = TemporaryWebFallbackSession(url: url, reason: reason)
+                })
+                .environment(\.readerXPage, { url in AnyView(ReaderXConfirmationPage(url: url)) })
+                #endif
+            }
+            .fullScreenCover(item: $temporaryWebFallback, onDismiss: {
+                NotificationCenter.default.post(name: .nxWebFallbackDismissed, object: nil)
+            }) { session in
+                TemporaryWebFallbackRoot(session: session) {
+                    temporaryWebFallback = nil
                 }
             }
             .onOpenURL { url in
-                guard nativePreview, let target = NXDeepLink.resolve(url) else { return }
+                guard let target = NXDeepLink.resolve(url) else { return }
+                if temporaryWebFallback != nil {
+                    if AppSettingsStore.shared.hasWebDraft {
+                        NotificationCenter.default.post(name: .nxOpenPost, object: target)
+                        return
+                    }
+                    temporaryWebFallback = nil
+                }
+                ReaderPendingDeepLink.shared.enqueue(target)
                 NotificationCenter.default.post(name: .nxRouteURL, object: target)
             }
         }
     }
 }
 
-private struct WebRoot: View {
+private struct TemporaryWebFallbackRoot: View {
+    let session: TemporaryWebFallbackSession
+    let onReturnToNative: () -> Void
     @ObservedObject private var settings = AppSettingsStore.shared
     @Environment(\.scenePhase) private var scenePhase
 
@@ -175,20 +196,26 @@ private struct WebRoot: View {
     }
 
     var body: some View {
-        ContentView(settings: settings)
-            .tint(settings.enhancements.themeAccent.color)
-            .preferredColorScheme(settings.enhancements.colorSchemePreference.colorScheme)
-            .task { await reconcileTransfers() }
-            .nxOnChange(of: scenePhase) { _, phase in
-                if phase == .active {
-                    Task { await reconcileTransfers() }
-                } else if phase == .background {
-                    settings.flushPendingHistorySave()
-                    NXAppDelegate.scheduleTransferRefreshIfNeeded()
-                }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: BackgroundTransferManager.recoveryDidChange)) { _ in
+        ContentView(
+            settings: settings,
+            initialURL: session.url,
+            fallbackReason: session.reason,
+            onReturnToNative: onReturnToNative
+        )
+        .tint(settings.enhancements.themeAccent.color)
+        .preferredColorScheme(settings.enhancements.colorSchemePreference.colorScheme)
+        .task { await reconcileTransfers() }
+        .nxOnChange(of: scenePhase) { _, phase in
+            if phase == .active {
                 Task { await reconcileTransfers() }
+            } else if phase == .background {
+                settings.flushPendingHistorySave()
+                NXDiagnostics.shared.flushPersistedEvents()
+                NXAppDelegate.scheduleTransferRefreshIfNeeded()
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: BackgroundTransferManager.recoveryDidChange)) { _ in
+            Task { await reconcileTransfers() }
+        }
     }
 }

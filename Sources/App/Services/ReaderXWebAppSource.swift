@@ -6,65 +6,258 @@ import SwiftUI
 import WebKit
 
 actor ReaderXWebAppSessionProvider: ReaderXWebSessionProviding {
+    private static let webKitSyncTTL: TimeInterval = 15
+
     private let settings: AppSettingsStore
+    private var cachedAccountID: UUID?
+    private var cachedVault: ReaderXWebCookieVault?
+    private var lastWebKitSyncAt: Date?
+    private var didColdRetryForAccountID: UUID?
+
+    nonisolated static func vaultKey(for accountID: UUID) -> String {
+        "nx.xsession.v1.\(accountID.uuidString)"
+    }
 
     init(settings: AppSettingsStore) {
         self.settings = settings
     }
 
     func session() async -> ReaderXWebSession? {
-        guard let selected = await Self.loadSessionCookies(from: settings),
-              let ct0 = selected["ct0"] else { return nil }
-        let header = selected.values.sorted { $0.name < $1.name }
-            .map { "\($0.name)=\($0.value)" }
-            .joined(separator: "; ")
-        var userID: String?
-        if let twid = selected["twid"]?.value {
-            let decoded = twid.removingPercentEncoding ?? twid
-            if let range = decoded.range(of: #"\d{4,}"#, options: .regularExpression) {
-                userID = String(decoded[range])
-            }
-        }
-        return ReaderXWebSession(cookieHeader: header, csrfToken: ct0.value, userID: userID)
+        await loadAndReconcile(forceWebKitRead: false)
+    }
+
+    func forceReloadFromStore() async -> ReaderXWebSession? {
+        await loadAndReconcile(forceWebKitRead: true)
     }
 
     func updateCSRFToken(_ token: String) async {
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        await Self.storeCSRFCookie(trimmed, in: settings)
+        let originHost = cachedVault?.originHost ?? "x.com"
+        let cookie = ReaderXWebStoredCookie(
+            name: "ct0",
+            value: trimmed,
+            domain: ".\(originHost)",
+            path: "/",
+            expiresAt: Date().addingTimeInterval(365 * 24 * 3600),
+            isSecure: true,
+            isHTTPOnly: false,
+            updatedAt: Date()
+        )
+        await mergeResponseCookies([cookie], forUserID: cachedVault?.userID())
+    }
+
+    func mergeResponseCookies(_ cookies: [ReaderXWebStoredCookie], forUserID userID: String?) async {
+        guard !cookies.isEmpty else { return }
+        let accountID: UUID
+        if let existing = cachedAccountID {
+            accountID = existing
+        } else {
+            let active = await MainActor.run { settings.activeAccountID }
+            cachedAccountID = active
+            cachedVault = Self.loadVaultFromKeychain(accountID: active)
+            accountID = active
+        }
+        guard var vault = cachedVault ?? Self.loadVaultFromKeychain(accountID: accountID) else {
+            return
+        }
+        let now = Date()
+        let delta = vault.merge(cookies, at: now)
+        guard delta.changed else { return }
+        if vault.isValid(at: now) {
+            cachedVault = vault
+            Self.saveVaultToKeychain(vault, accountID: accountID)
+        } else {
+            cachedVault = nil
+            _ = KeychainStore.delete(forKey: Self.vaultKey(for: accountID))
+        }
+        await Self.applyCookieDeltaToWebKit(
+            upserted: delta.upserted,
+            deletedNames: delta.deletedNames,
+            originHost: vault.originHost,
+            expectedAccountID: accountID,
+            in: settings
+        )
+    }
+
+    func invalidateAuthSession(matchingAuthToken authToken: String?) async {
+        guard let accountID = cachedAccountID else { return }
+        let now = Date()
+        if let expected = authToken, !expected.isEmpty,
+           let current = cachedVault?.authToken(at: now),
+           current != expected {
+            return
+        }
+        cachedVault = nil
+        lastWebKitSyncAt = nil
+        _ = KeychainStore.delete(forKey: Self.vaultKey(for: accountID))
+    }
+
+    @discardableResult
+    func snapshotFromWebKitNow() async -> ReaderXWebSession? {
+        let accountID = await MainActor.run { settings.activeAccountID }
+        let cookies = await Self.readWebKitCookies(from: settings, expectedAccountID: accountID)
+        let now = Date()
+        guard let fresh = ReaderXWebCookieVault.snapshotFromWebKit(cookies, now: now) else {
+            return await loadAndReconcile(forceWebKitRead: true)
+        }
+        let currentID = await MainActor.run { settings.activeAccountID }
+        guard currentID == accountID else { return nil }
+        cachedAccountID = accountID
+        cachedVault = fresh
+        lastWebKitSyncAt = now
+        didColdRetryForAccountID = accountID
+        Self.saveVaultToKeychain(fresh, accountID: accountID)
+        return fresh.session(at: now)
+    }
+
+    func clearVault(for accountID: UUID) {
+        if cachedAccountID == accountID {
+            cachedVault = nil
+            lastWebKitSyncAt = nil
+            didColdRetryForAccountID = nil
+        }
+        _ = KeychainStore.delete(forKey: Self.vaultKey(for: accountID))
+    }
+
+    func invalidateMemoryCache() {
+        cachedAccountID = nil
+        cachedVault = nil
+        lastWebKitSyncAt = nil
+        didColdRetryForAccountID = nil
+    }
+
+    func markWebKitSyncStale() {
+        lastWebKitSyncAt = nil
+    }
+
+    private func loadAndReconcile(forceWebKitRead: Bool) async -> ReaderXWebSession? {
+        let accountID = await MainActor.run { settings.activeAccountID }
+        if cachedAccountID != accountID {
+            cachedAccountID = accountID
+            cachedVault = Self.loadVaultFromKeychain(accountID: accountID)
+            lastWebKitSyncAt = nil
+            didColdRetryForAccountID = nil
+        }
+
+        let now = Date()
+        if !forceWebKitRead,
+           let vault = cachedVault,
+           let session = vault.session(at: now),
+           let syncedAt = lastWebKitSyncAt,
+           now.timeIntervalSince(syncedAt) < Self.webKitSyncTTL {
+            return session
+        }
+
+        var wkCookies = await Self.readWebKitCookies(from: settings, expectedAccountID: accountID)
+        // Dormant WKWebsiteDataStore XPC daemons frequently return [] on the very first cold read
+        // before SQLite cookies finish hydrating; wait briefly and probe once before giving up.
+        if wkCookies.isEmpty && cachedVault == nil && didColdRetryForAccountID != accountID {
+            didColdRetryForAccountID = accountID
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            wkCookies = await Self.readWebKitCookies(from: settings, expectedAccountID: accountID)
+        }
+
+        let currentID = await MainActor.run { settings.activeAccountID }
+        guard currentID == accountID else { return nil }
+
+        let reconciledAt = Date()
+        let result = ReaderXWebCookieVault.reconcile(
+            webKitCookies: wkCookies,
+            vault: cachedVault,
+            now: reconciledAt
+        )
+        cachedVault = result.vault
+        lastWebKitSyncAt = reconciledAt
+
+        if result.needsPersistence {
+            if let vault = result.vault {
+                Self.saveVaultToKeychain(vault, accountID: accountID)
+            } else {
+                _ = KeychainStore.delete(forKey: Self.vaultKey(for: accountID))
+            }
+        }
+
+        if !result.cookiesToPushToWebKit.isEmpty {
+            await Self.applyCookieDeltaToWebKit(
+                upserted: result.cookiesToPushToWebKit,
+                deletedNames: [],
+                originHost: result.vault?.originHost ?? "x.com",
+                expectedAccountID: accountID,
+                in: settings
+            )
+        }
+
+        return result.vault?.session(at: reconciledAt)
+    }
+
+    private static func loadVaultFromKeychain(accountID: UUID) -> ReaderXWebCookieVault? {
+        let raw = KeychainStore.load(forKey: vaultKey(for: accountID))
+        guard !raw.isEmpty, let data = raw.data(using: .utf8) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let vault = try? decoder.decode(ReaderXWebCookieVault.self, from: data),
+              vault.version == ReaderXWebCookieVault.currentSchemaVersion else {
+            return nil
+        }
+        return vault
+    }
+
+    private static func saveVaultToKeychain(_ vault: ReaderXWebCookieVault, accountID: UUID) {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(vault),
+              let encoded = String(data: data, encoding: .utf8) else { return }
+        _ = KeychainStore.save(encoded, forKey: vaultKey(for: accountID))
     }
 
     @MainActor
-    private static func storeCSRFCookie(_ token: String, in settings: AppSettingsStore) async {
+    private static func readWebKitCookies(
+        from settings: AppSettingsStore,
+        expectedAccountID: UUID
+    ) async -> [HTTPCookie] {
+        guard settings.activeAccountID == expectedAccountID else { return [] }
         let store = settings.activeWebsiteDataStore().httpCookieStore
-        let existing = await loadSessionCookies(from: settings)
-        let domain = existing?["ct0"]?.domain ?? ".x.com"
-        let expires = existing?["ct0"]?.expiresDate ?? Date().addingTimeInterval(365 * 24 * 3600)
-        guard let cookie = HTTPCookie(properties: [
-            .name: "ct0",
-            .value: token,
-            .domain: domain,
-            .path: "/",
-            .secure: "TRUE",
-            .expires: expires
-        ]) else { return }
-        await withCheckedContinuation { continuation in
-            store.setCookie(cookie) {
-                continuation.resume()
+        return await withCheckedContinuation { continuation in
+            store.getAllCookies { cookies in
+                continuation.resume(returning: cookies)
             }
         }
     }
 
     @MainActor
-    private static func loadSessionCookies(
-        from settings: AppSettingsStore
-    ) async -> [String: HTTPCookie]? {
+    private static func applyCookieDeltaToWebKit(
+        upserted: [ReaderXWebStoredCookie],
+        deletedNames: [String],
+        originHost: String,
+        expectedAccountID: UUID,
+        in settings: AppSettingsStore
+    ) async {
+        guard settings.activeAccountID == expectedAccountID else { return }
         let store = settings.activeWebsiteDataStore().httpCookieStore
-        return await withCheckedContinuation { continuation in
+        for stored in upserted {
+            guard let cookie = stored.toHTTPCookie() else { continue }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                store.setCookie(cookie) {
+                    continuation.resume()
+                }
+            }
+        }
+        guard !deletedNames.isEmpty else { return }
+        let deleteSet = Set(deletedNames)
+        let existing: [HTTPCookie] = await withCheckedContinuation { continuation in
             store.getAllCookies { cookies in
-                continuation.resume(
-                    returning: ReaderXWebCookieSelection.sessionCookies(from: cookies)
-                )
+                continuation.resume(returning: cookies)
+            }
+        }
+        for cookie in existing {
+            let trimmed = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard trimmed == originHost, deleteSet.contains(cookie.name) else { continue }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                store.delete(cookie) {
+                    continuation.resume()
+                }
             }
         }
     }
@@ -265,14 +458,13 @@ final class ReaderAppMediaSaver: ReaderMediaSaver {
         destination: ReaderMediaSaveDestination,
         sourcePermalink: URL?
     ) -> ReaderVideoSavePreparation {
-        guard !variant.adaptive, variant.url.pathExtension.lowercased() != "m3u8" else {
-            return .unavailable(ReaderMediaSaveFeedback(success: false, message: "保存与上传仅支持 MP4 画质，请选择 MP4 档位。"))
-        }
         guard MediaRequestCredentials.acceptsMediaURL(variant.url) else {
             return .unavailable(ReaderMediaSaveFeedback(success: false, message: "该视频地址不受支持，无法保存。"))
         }
+        let isHLS = variant.adaptive || variant.url.pathExtension.lowercased() == "m3u8"
         let token = currentAccountToken()
-        let subject = "当前视频（\(variant.label)）"
+        let qualityName = isHLS ? "HLS 原画" : variant.label
+        let subject = "当前视频（\(qualityName)）"
         let confirmationID = UUID()
         let validatedPermalink = Self.validatedSourcePermalink(sourcePermalink)
 
@@ -284,7 +476,9 @@ final class ReaderAppMediaSaver: ReaderMediaSaver {
                 variant: variant,
                 destination: destination,
                 title: "下载到系统相册？",
-                message: "将\(subject)保存到这台设备的系统相册。",
+                message: isHLS
+                    ? "将\(subject)导出为 MP4 后保存到这台设备的系统相册。"
+                    : "将\(subject)保存到这台设备的系统相册。",
                 actionTitle: "确认下载",
                 accountToken: token,
                 sourcePermalink: validatedPermalink
@@ -331,18 +525,18 @@ final class ReaderAppMediaSaver: ReaderMediaSaver {
         }
 
         let variant = confirmation.variant
-        guard !variant.adaptive, variant.url.pathExtension.lowercased() != "m3u8" else {
-            return ReaderMediaSaveFeedback(success: false, message: "保存与上传仅支持 MP4 画质，请选择 MP4 档位。")
-        }
+        let isHLS = variant.adaptive || variant.url.pathExtension.lowercased() == "m3u8"
         let saveQuality: VideoSaveQuality
-        if let edge = variant.shortEdge {
+        if isHLS {
+            saveQuality = .hls
+        } else if let edge = variant.shortEdge {
             saveQuality = .fixed(edge)
         } else {
             saveQuality = .original
         }
         let choice = VideoSaveChoice(url: variant.url, quality: saveQuality)
 
-        let options = confirmation.media.mp4Variants.map { item in
+        var options = confirmation.media.mp4Variants.map { item in
             VideoQualityOption(
                 label: item.shortEdge.map { "\($0)p" } ?? item.label,
                 url: item.url,
@@ -350,13 +544,21 @@ final class ReaderAppMediaSaver: ReaderMediaSaver {
                 isHLS: false
             )
         }
+        if isHLS && !options.contains(where: { $0.url == variant.url }) {
+            options.append(VideoQualityOption(
+                label: "HLS 自动",
+                url: variant.url,
+                bitrate: variant.bitrate ?? 0,
+                isHLS: true
+            ))
+        }
         let trimmedDescription = confirmation.media.description.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = trimmedDescription.isEmpty ? "X 视频" : String(trimmedDescription.prefix(48))
         let request = VideoPlaybackRequest(
             url: variant.url,
             fallbackURLs: [],
             qualityOptions: options,
-            downloadURL: variant.url,
+            downloadURL: isHLS ? nil : variant.url,
             referer: Self.validatedSourcePermalink(confirmation.sourcePermalink)?.absoluteString ?? "https://x.com/",
             title: title,
             userAgent: Self.mediaUserAgent(),
@@ -433,18 +635,25 @@ final class ReaderAppSuperResolutionHost: ReaderSuperResolutionHost {
         player: AVPlayer,
         mode: ReaderSuperResolutionMode,
         videoGravity: AVLayerVideoGravity,
-        suspendedForPiP: Bool
+        suspendedForPiP: Bool,
+        splitCompare: Bool
     ) {
+        let thermalBlocked = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+            || ProcessInfo.processInfo.isLowPowerModeEnabled
         let mapped: VideoSuperResolutionMode
-        switch mode {
-        case .off: mapped = .off
-        case .realistic: mapped = .realistic
-        case .anime: mapped = .anime
+        if thermalBlocked {
+            mapped = .off
+        } else {
+            switch mode {
+            case .off: mapped = .off
+            case .realistic: mapped = .realistic
+            case .anime: mapped = .anime
+            }
         }
         overlay.mode = mapped
         overlay.strength = settings.enhancements.videoSuperResolutionStrength
         overlay.autoBypassHD = settings.enhancements.videoSuperResolutionAutoBypassHD
-        overlay.splitCompare = false
+        overlay.splitCompare = splitCompare
         overlay.videoGravity = videoGravity
         overlay.isSuspendedForPiP = suspendedForPiP
         overlay.attach(to: player)
@@ -513,23 +722,30 @@ private final class ReaderProxySessionBox: @unchecked Sendable {
 @MainActor
 final class ReaderXWebLiveModel: ObservableObject {
     private static let schemeKey = "reader.scheme"
+    private static let surfaceKey = "reader.surface"
     private static let accentKey = "reader.accent"
 
     let settings: AppSettingsStore
     let source: ReaderXWebSource
     let translator: ReaderAppTranslator
     let mediaSaver: ReaderAppMediaSaver
+    let transferBanner = ReaderTransferBannerModel()
     @Published private(set) var videoQuality: ReaderVideoQuality = .hlsUncapped
     @Published private(set) var playbackOptions = ReaderPlaybackOptions()
     @Published private(set) var contentFilter = ReaderContentFilter()
     @Published private(set) var autoTranslateConfig = ReaderAutoTranslateConfig()
-    @Published private(set) var activeTransfer: ReaderActiveTransferBanner? = nil
+    @Published private(set) var defaultLane: ReaderLane = .recommended
+    @Published private(set) var rememberPosition: Bool = true
+    @Published private(set) var nativeTabOrder: [ReaderTab] = [.home, .search, .notifications, .bookmarks, .profile]
+    @Published private(set) var showTabBarLabels: Bool = true
+    @Published private(set) var autoHideHeaderOnScroll: Bool = true
     @Published private(set) var accountSwitchToken = UUID()
     @Published private(set) var clipboardDetectionEnabled: Bool = false
     @Published var activeShieldRequest: ExternalBrowserRequest?
     private var wasOffline = false
     private let proxySessionBox: ReaderProxySessionBox
     private let bootstrapCache: ReaderXWebBootstrapCache?
+    private let sessionProvider: ReaderXWebAppSessionProvider
     private let transactions: ReaderXWebTransactionIDProvider
     private let diagnosticsReporter: ReaderAppDiagnosticsReporter
     private let networkMonitor = NWPathMonitor()
@@ -561,10 +777,17 @@ final class ReaderXWebLiveModel: ObservableObject {
         let transport = ReaderXWebURLSessionTransport(sessionProvider: {
             proxySessionBox.current()
         })
+        var uaBuilder = XWebUserAgent(
+            systemVersion: UIDevice.current.systemVersion,
+            isPad: UIDevice.current.userInterfaceIdiom == .pad
+        )
+        let sharedUserAgent = uaBuilder.value(for: URL(string: "https://x.com/home") ?? URL(fileURLWithPath: "/"))
         let sessions = ReaderXWebAppSessionProvider(settings: settings)
+        self.sessionProvider = sessions
         let transactions = ReaderXWebTransactionIDProvider(
             sessions: sessions,
             transport: transport,
+            userAgent: sharedUserAgent,
             storage: bootstrapCache,
             diagnostics: diagnosticsReporter
         )
@@ -572,6 +795,7 @@ final class ReaderXWebLiveModel: ObservableObject {
         self.source = ReaderXWebSource(
             sessions: sessions,
             transport: transport,
+            userAgent: sharedUserAgent,
             transactionID: { method, path in
                 await transactions.transactionID(method: method, path: path)
             },
@@ -590,6 +814,7 @@ final class ReaderXWebLiveModel: ObservableObject {
         syncPlaybackOptions(settings.reader, enhancements: settings.enhancements)
         syncContentFilter(blockRules: settings.blockRules, reader: settings.reader)
         syncAutoTranslateConfig(translation: settings.translation, reader: settings.reader)
+        syncNavigationAndReadingPreferences(enhancements: settings.enhancements, reader: settings.reader)
         clipboardDetectionEnabled = settings.enhancements.enableClipboardDetection
         observeSettings()
         startNetworkObservation()
@@ -919,8 +1144,15 @@ final class ReaderXWebLiveModel: ObservableObject {
                 dataStore: dataStore,
                 verifySession: { [weak self] in
                     guard let self else { return false }
+                    _ = await self.sessionProvider.snapshotFromWebKitNow()
                     await self.source.resetSession()
-                    return (try? await self.source.viewerID()) != nil
+                    guard (try? await self.source.viewerID()) != nil else { return false }
+                    return await self.source.verifyLiveSession()
+                },
+                prepareAuthenticated: { [weak self] in
+                    guard let self else { return }
+                    _ = await self.sessionProvider.snapshotFromWebKitNow()
+                    await self.source.resetSession()
                 },
                 onAuthenticated: { [weak self] in
                     guard let self else { return }
@@ -929,12 +1161,7 @@ final class ReaderXWebLiveModel: ObservableObject {
                         elapsedMs: 0,
                         outcome: .succeeded(cacheHit: false)
                     )
-                    Task {
-                        await self.source.resetSession()
-                        await MainActor.run {
-                            onComplete()
-                        }
-                    }
+                    onComplete()
                 }
             )
         )
@@ -978,6 +1205,7 @@ final class ReaderXWebLiveModel: ObservableObject {
                 }
             }
         }
+        await sessionProvider.clearVault(for: settings.activeAccountID)
         await source.resetSession()
         await transactions.invalidate()
         AITranslationService.clearCachedTranslations()
@@ -1002,10 +1230,8 @@ final class ReaderXWebLiveModel: ObservableObject {
         settings.switchAccount(to: uuid)
     }
 
-    func settingsSheet(
-        exit: @escaping () -> Void
-    ) -> @MainActor (@escaping @MainActor (URL) -> Void, @escaping @MainActor () -> Void) -> AnyView {
-        { [weak self] onOpenURL, onOpenHomeSnapshots in
+    func settingsSheet() -> ReaderSettingsSheetBuilder {
+        { [weak self] callbacks in
             guard let self else { return AnyView(EmptyView()) }
             return AnyView(
                 SettingsView(
@@ -1023,10 +1249,11 @@ final class ReaderXWebLiveModel: ObservableObject {
                     },
                     onSelectHistoryItem: { item in
                         guard let url = URL(string: item.url), ExternalLinkRouter.isWebURL(url) else { return }
-                        onOpenURL(url)
+                        callbacks.onOpenURL(url)
                     },
-                    onOpenHomeSnapshots: onOpenHomeSnapshots,
-                    readerMode: true
+                    onOpenHomeSnapshots: callbacks.onOpenHomeSnapshots,
+                    readerMode: true,
+                    onEnterWebMode: callbacks.onEnterWebMode
                 )
             )
         }
@@ -1081,6 +1308,8 @@ final class ReaderXWebLiveModel: ObservableObject {
                 self.syncAppearanceFromSettings(next)
                 self.syncVideoQuality(next)
                 self.syncPlaybackOptions(self.settings.reader, enhancements: next)
+                self.syncAutoTranslateConfig(translation: self.settings.translation, reader: self.settings.reader)
+                self.syncNavigationAndReadingPreferences(enhancements: next, reader: self.settings.reader)
                 if self.clipboardDetectionEnabled != next.enableClipboardDetection {
                     self.clipboardDetectionEnabled = next.enableClipboardDetection
                 }
@@ -1097,6 +1326,7 @@ final class ReaderXWebLiveModel: ObservableObject {
                 self.lastSessionGeneration = sessionGen
                 AITranslationService.clearCachedTranslations()
                 Task {
+                    await self.sessionProvider.invalidateMemoryCache()
                     await self.source.resetSession()
                     await self.transactions.invalidate()
                     await MainActor.run {
@@ -1123,6 +1353,7 @@ final class ReaderXWebLiveModel: ObservableObject {
                 self.syncContentFilter(blockRules: blockRules, reader: reader)
                 self.syncPlaybackOptions(reader, enhancements: self.settings.enhancements)
                 self.syncAutoTranslateConfig(translation: translation, reader: reader)
+                self.syncNavigationAndReadingPreferences(enhancements: self.settings.enhancements, reader: reader)
             }
             .store(in: &cancellables)
 
@@ -1158,6 +1389,28 @@ final class ReaderXWebLiveModel: ObservableObject {
                 AITranslationService.clearCachedTranslations()
             }
             .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                Task {
+                    await self.sessionProvider.markWebKitSyncStale()
+                }
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: .nxWebFallbackDismissed)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                Task {
+                    _ = await self.sessionProvider.snapshotFromWebKitNow()
+                    await self.source.resetSession()
+                    await self.transactions.invalidate()
+                }
+            }
+            .store(in: &cancellables)
     }
 
     private func syncActiveTransfer(
@@ -1167,7 +1420,7 @@ final class ReaderXWebLiveModel: ObservableObject {
     ) {
         let activeRecords = records.filter { $0.ownerID == activeAccountID && $0.status.isActive }
         guard let active = activeRecords.first(where: { $0.waiting == nil }) ?? activeRecords.first else {
-            if activeTransfer != nil { activeTransfer = nil }
+            if transferBanner.activeTransfer != nil { transferBanner.activeTransfer = nil }
             return
         }
         let count = activeRecords.count
@@ -1178,9 +1431,75 @@ final class ReaderXWebLiveModel: ObservableObject {
             itemSummary: count > 1 ? "共 \(count) 项进行中" : nil,
             isForegroundFallback: enhancements.preferForegroundTransfer || BackgroundTransferManager.shared.isUsingForegroundFallback
         )
-        if activeTransfer != next {
-            activeTransfer = next
+        if transferBanner.activeTransfer != next {
+            transferBanner.activeTransfer = next
         }
+    }
+
+    func updateFeedKind(_ kind: ReaderContentFilter.FeedKind) {
+        guard let mapped = NXFeed(rawValue: kind.rawValue), settings.reader.feed != mapped else { return }
+        settings.reader.feed = mapped
+    }
+
+    func consumeAutoTranslateQuota() -> Bool {
+        settings.allowAutomaticTranslation()
+    }
+
+    func updateSuperResolutionMode(_ mode: ReaderSuperResolutionMode) {
+        let mapped: VideoSuperResolutionMode
+        switch mode {
+        case .off: mapped = .off
+        case .realistic: mapped = .realistic
+        case .anime: mapped = .anime
+        }
+        if settings.enhancements.videoSuperResolution != mapped {
+            settings.enhancements.videoSuperResolution = mapped
+        }
+    }
+
+    func updatePlaybackRate(_ rate: Float) {
+        if settings.enhancements.lastPlaybackRate != rate {
+            settings.enhancements.lastPlaybackRate = rate
+        }
+    }
+
+    func updateRepeatVideo(_ repeatVideo: Bool) {
+        if settings.reader.repeatVideo != repeatVideo {
+            settings.reader.repeatVideo = repeatVideo
+        }
+    }
+
+    private static func mapNativeTabs(from routes: [XTabRoute]) -> [ReaderTab] {
+        let nativeRoutes = XTabRoute.nativeTabs(from: routes)
+        var result: [ReaderTab] = []
+        for route in nativeRoutes {
+            let mapped: ReaderTab?
+            switch route {
+            case .home: mapped = .home
+            case .explore: mapped = .search
+            case .notifications: mapped = .notifications
+            case .bookmarks: mapped = .bookmarks
+            case .profile: mapped = .profile
+            default: mapped = nil
+            }
+            if let mapped, !result.contains(mapped) {
+                result.append(mapped)
+            }
+        }
+        if !result.contains(.home) {
+            result.insert(.home, at: 0)
+        }
+        return result.isEmpty ? [.home, .search, .notifications, .bookmarks, .profile] : result
+    }
+
+    private func syncNavigationAndReadingPreferences(enhancements: BrowsingEnhancements, reader: NXReader) {
+        let lane: ReaderLane = enhancements.preferFollowingTab ? .following : .recommended
+        if defaultLane != lane { defaultLane = lane }
+        if rememberPosition != reader.rememberPosition { rememberPosition = reader.rememberPosition }
+        let tabs = Self.mapNativeTabs(from: enhancements.customTabBarItems)
+        if nativeTabOrder != tabs { nativeTabOrder = tabs }
+        if showTabBarLabels != enhancements.showTabBarLabels { showTabBarLabels = enhancements.showTabBarLabels }
+        if autoHideHeaderOnScroll != enhancements.autoHideBottomBar { autoHideHeaderOnScroll = enhancements.autoHideBottomBar }
     }
 
     private func syncContentFilter(blockRules: [BlockRule], reader: NXReader) {
@@ -1215,6 +1534,8 @@ final class ReaderXWebLiveModel: ObservableObject {
         case .realistic: srMode = .realistic
         case .anime: srMode = .anime
         }
+        let savedRate = enhancements.lastPlaybackRate
+        let validRate = NXMediaFormatting.standardSpeeds.contains(savedRate) ? savedRate : 1.0
         let next = ReaderPlaybackOptions(
             resumeVideo: reader.resumeVideo && enhancements.resumeTimelineVideoProgress,
             seekStep: reader.seekStep,
@@ -1222,6 +1543,7 @@ final class ReaderXWebLiveModel: ObservableObject {
             repeatVideo: reader.repeatVideo,
             autoPlayInline: true,
             autoHideControls: enhancements.autoHidePlayerControls,
+            defaultRate: validRate,
             superResolutionMode: srMode
         )
         if playbackOptions != next {
@@ -1231,7 +1553,7 @@ final class ReaderXWebLiveModel: ObservableObject {
 
     private func syncAutoTranslateConfig(translation: TranslationConfig, reader: NXReader) {
         let next = ReaderAutoTranslateConfig(
-            enabled: reader.automatic,
+            enabled: reader.automatic && settings.enhancements.inlineTranslation && settings.translationReady,
             targetLanguage: translation.targetLanguage,
             sourceLanguageFilter: reader.autoLanguage,
             dailyQuota: reader.dailyLimit
@@ -1263,6 +1585,20 @@ final class ReaderXWebLiveModel: ObservableObject {
         lastReaderScheme = schemeRaw
         if defaults.string(forKey: Self.schemeKey) != schemeRaw {
             defaults.set(schemeRaw, forKey: Self.schemeKey)
+        }
+        // Reconcile native surface with requested color scheme so Settings theme changes take effect cleanly.
+        let currentSurface = defaults.string(forKey: Self.surfaceKey).flatMap(NXSurfaceTheme.init(rawValue:)) ?? .auto
+        let reconciledSurface: NXSurfaceTheme
+        switch enhancements.colorSchemePreference {
+        case .system:
+            reconciledSurface = .auto
+        case .light:
+            reconciledSurface = (currentSurface == .light || currentSurface == .paper) ? currentSurface : .light
+        case .dark:
+            reconciledSurface = (currentSurface == .dim || currentSurface == .oled) ? currentSurface : .oled
+        }
+        if defaults.string(forKey: Self.surfaceKey) != reconciledSurface.rawValue {
+            defaults.set(reconciledSurface.rawValue, forKey: Self.surfaceKey)
         }
         let accentRaw = enhancements.themeAccent.rawValue
         lastReaderAccent = accentRaw

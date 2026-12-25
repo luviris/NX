@@ -509,12 +509,52 @@ final class ImageMemoryCache: @unchecked Sendable {
         return nil
     }
 
+    /// Computes an adaptive `kCGImageSourceThumbnailMaxPixelSize` that preserves text sharpness on
+    /// tall/wide long screenshots (e.g. 1080×8000) while strictly bounding total RGBA memory.
+    nonisolated static func adaptiveThumbnailMaxPixelSize(
+        sourceWidth: Int,
+        sourceHeight: Int,
+        requestedMaxPixelSize: Int,
+        maxTotalPixels: Int = 8_500_000
+    ) -> Int {
+        let clampedRequested = max(64, requestedMaxPixelSize)
+        guard sourceWidth > 0, sourceHeight > 0 else { return clampedRequested }
+        let longEdge = max(sourceWidth, sourceHeight)
+        let shortEdge = min(sourceWidth, sourceHeight)
+        guard longEdge > clampedRequested else { return longEdge }
+        let aspectRatio = Double(longEdge) / Double(max(1, shortEdge))
+        // Normal photos and timeline thumbnails stick strictly to requestedMaxPixelSize.
+        guard requestedMaxPixelSize >= 1800, aspectRatio > 2.5 else {
+            return clampedRequested
+        }
+        // For full-resolution gallery viewing of tall/wide long images, allow the longest edge to
+        // exceed requestedMaxPixelSize up to the safe total-pixel budget so text remains crisp.
+        let totalPixels = Double(sourceWidth) * Double(sourceHeight)
+        if totalPixels <= Double(maxTotalPixels) {
+            return longEdge
+        }
+        let scale = sqrt(Double(maxTotalPixels) / totalPixels)
+        let budgetedLongEdge = Int((Double(longEdge) * scale).rounded(.down))
+        return max(clampedRequested, min(longEdge, budgetedLongEdge))
+    }
+
     nonisolated private static func createThumbnail(from source: CGImageSource, maxPixelSize: Int) -> UIImage? {
+        var effectiveMax = max(64, maxPixelSize)
+        if effectiveMax >= 1800,
+           let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let width = props[kCGImagePropertyPixelWidth] as? Int,
+           let height = props[kCGImagePropertyPixelHeight] as? Int {
+            effectiveMax = adaptiveThumbnailMaxPixelSize(
+                sourceWidth: width,
+                sourceHeight: height,
+                requestedMaxPixelSize: effectiveMax
+            )
+        }
         let thumbOpts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize)
+            kCGImageSourceThumbnailMaxPixelSize: effectiveMax
         ]
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) else {
             return nil

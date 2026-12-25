@@ -7,21 +7,32 @@ struct SettingsView: View {
     let onSelectHistoryItem: (HistoryItem) -> Void
     let onOpenHomeSnapshots: () -> Void
     var readerMode: Bool = false
+    var onEnterWebMode: (() -> Void)? = nil
+    var onReturnToNative: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var path = [NXSetting]()
     @State private var query = ""
-    @AppStorage("nx.nativeMode") private var nativePreview = true
-    @AppStorage("nx.readerLive") private var readerLive = true
-    @State private var confirmPreview = false
+    @State private var confirmEnterWebMode = false
+    @State private var confirmReturnNative = false
 
     private var searching: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    private var matchesWebModeSearch: Bool {
+        guard readerMode, onEnterWebMode != nil else { return false }
+        let normalized = query.folding(options: [.caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .filter { !$0.isWhitespace }
+        guard !normalized.isEmpty else { return false }
+        return ["网页模式", "网页版", "网页兜底", "webmode", "webfallback", "safari"].contains {
+            $0.contains(normalized) || normalized.contains($0)
+        }
+    }
 
     var body: some View {
         NavigationStack(path: $path) {
             List {
                 if searching {
-                    let results = NXSetting.search(query)
-                    if results.isEmpty {
+                    let results = NXSetting.search(query, readerMode: readerMode)
+                    if results.isEmpty && !matchesWebModeSearch {
                         NXUnavailableView("没有找到相关设置", systemImage: "magnifyingglass",
                                           description: Text("试试“画质”“翻译”或“剪贴板”"))
                             .listRowBackground(Color.clear)
@@ -29,21 +40,32 @@ struct SettingsView: View {
                         ForEach(results) { item in
                             link(item, detail: item.parent.map { nxL($0.rawValue) } ?? nxL("设置"))
                         }
+                        if matchesWebModeSearch {
+                            Button {
+                                confirmEnterWebMode = true
+                            } label: {
+                                Label("切换至网页模式", systemImage: "safari")
+                            }
+                            .accessibilityIdentifier("settings.enterWebMode.search")
+                        }
                     }
                 } else {
-                    if !readerMode {
-                        Section { accountRow }
+                    Section { accountRow }
+                    if !readerMode, let onReturnToNative {
                         Section {
-                            Button { confirmPreview = true } label: {
+                            Button {
+                                if settings.hasWebDraft {
+                                    confirmReturnNative = true
+                                } else {
+                                    dismiss()
+                                    onReturnToNative()
+                                }
+                            } label: {
                                 Label("返回原生模式", systemImage: "rectangle.stack")
                             }
-                            .accessibilityIdentifier("reader.enter")
-                            Toggle("使用当前 X 登录读取真实数据", isOn: $readerLive)
-                                .accessibilityIdentifier("reader.live")
+                            .accessibilityIdentifier("webFallback.settingsReturnToNative")
                         } footer: {
-                            Text(readerLive
-                                 ? "原生模式为 NX 默认入口，用当前 X 登录直接读取实时数据，不加载网页版。"
-                                 : "离线样本模式，仅用于本地体验排版与交互。")
+                            Text("当前处于临时网页模式，关闭或重启后会自动回到原生模式。")
                         }
                     }
                     ForEach(NXSetting.groups) { group in
@@ -53,26 +75,41 @@ struct SettingsView: View {
                             }
                         }
                     }
+                    if readerMode, onEnterWebMode != nil {
+                        Section {
+                            Button {
+                                confirmEnterWebMode = true
+                            } label: {
+                                Label("切换至网页模式", systemImage: "safari")
+                            }
+                            .accessibilityIdentifier("settings.enterWebMode")
+                        } header: {
+                            Text("网页模式")
+                        } footer: {
+                            Text("原生模式为默认优先体验。如遇到原生模式报错或未兼容的网页功能，可临时切换至增强网页模式；随时可返回原生，重启后默认回到原生模式。")
+                        }
+                    }
                 }
             }
             .listStyle(.insetGrouped)
             .navigationTitle("设置")
-            .alert("切换回原生模式？", isPresented: $confirmPreview) {
-                if settings.hasWebDraft {
-                    Button("放弃输入并切换", role: .destructive) { nativePreview = true }
-                    Button("保留输入", role: .cancel) { dismiss() }
-                } else {
-                    Button("切换回原生模式") { nativePreview = true }
-                    Button("取消", role: .cancel) {}
+            .alert("切换至网页模式？", isPresented: $confirmEnterWebMode) {
+                Button("切换至网页模式") {
+                    dismiss()
+                    onEnterWebMode?()
                 }
+                Button("取消", role: .cancel) {}
             } message: {
-                if settings.hasWebDraft {
-                    Text("网页中还有未完成的输入。切换会关闭网页，NX 不会保存草稿。选择「保留输入」可返回网页继续编辑。")
-                } else if readerLive {
-                    Text("将关闭网页兜底模式并切回原生实时界面，需要时可在左上角 NX 菜单再次切回网页版。")
-                } else {
-                    Text("将切换至离线样本阅读器。请先保存网页草稿，切换后网页会关闭。")
+                Text("将临时打开增强网页模式，可随时点击顶部「返回原生」或在设置中切回；重启应用后默认回到原生模式。")
+            }
+            .alert("放弃输入并返回原生？", isPresented: $confirmReturnNative) {
+                Button("放弃输入并返回", role: .destructive) {
+                    dismiss()
+                    onReturnToNative?()
                 }
+                Button("保留输入", role: .cancel) { dismiss() }
+            } message: {
+                Text("临时网页中还有未完成的输入。返回原生会关闭当前网页，NX 不会保存草稿。选择「保留输入」可继续编辑。")
             }
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
@@ -83,11 +120,12 @@ struct SettingsView: View {
                 ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
             }
             .nxOnChange(of: settings.activeAccountID) { _, _ in
-                confirmPreview = false
+                confirmEnterWebMode = false
+                confirmReturnNative = false
                 query = ""
                 path.removeAll()
             }
-            .nxOnChange(of: settings.hasWebDraft) { _, _ in confirmPreview = false }
+            .nxOnChange(of: settings.hasWebDraft) { _, _ in confirmReturnNative = false }
             .navigationDestination(for: NXSetting.self) { item in
                 if item == item.page {
                     destination(item)
@@ -160,7 +198,7 @@ struct SettingsView: View {
     @ViewBuilder private func destination(_ page: NXSetting) -> some View {
         switch page {
         case .accounts: AccountsSettingsView(settings: settings)
-        case .reading: NXReadingSettings(settings: settings)
+        case .reading: NXReadingSettings(settings: settings, readerMode: readerMode)
         case .playback: MediaPlaybackSettingsView(settings: settings, readerMode: readerMode)
         case .translation: AITranslationSettingsView(settings: settings, readerMode: readerMode)
         case .filters: ContentFilterSettingsView(settings: settings, readerMode: readerMode)
@@ -175,7 +213,7 @@ struct SettingsView: View {
                 dismiss()
                 onSelectHistoryItem(item)
             }
-        case .appearance: AppearanceSettingsView(settings: settings)
+        case .appearance: AppearanceSettingsView(settings: settings, readerMode: readerMode)
         case .files: NXAppearanceTransferView(settings: settings)
         case .navigation: TabBarCustomizationView(settings: settings, readerMode: readerMode)
         case .links: ExternalShieldSettingsView(settings: settings)
@@ -206,9 +244,17 @@ struct SettingsView: View {
             case (false, true): return nxL("仅快照")
             case (false, false): return nxL("已暂停")
             }
-        case .appearance: return nxL(options.colorSchemePreference.rawValue)
+        case .appearance:
+            if readerMode {
+                let raw = UserDefaults.standard.string(forKey: "reader.surface") ?? NXSurfaceTheme.auto.rawValue
+                let surface = NXSurfaceTheme(rawValue: raw) ?? .auto
+                return nxL(surface.rawValue)
+            }
+            return nxL(options.colorSchemePreference.rawValue)
         case .navigation:
-            if readerMode { return nxLF("%lld 项", settings.enhancements.customTabBarItems.count) }
+            if readerMode {
+                return nxLF("%lld 项", XTabRoute.nativeTabs(from: settings.enhancements.customTabBarItems).count)
+            }
             switch options.navigationStyle {
             case .nativeTabBar: return nxL("原生底栏")
             case .floatingCapsule: return nxL("悬浮胶囊")
@@ -396,7 +442,7 @@ private struct MaintenanceSettings: View {
 
                 Button { confirmClearAll = true } label: {
                     HStack {
-                        Text(readerMode ? "一键清理全部缓存（含接口与兜底网页）" : "清理网页与图片缓存")
+                        Text(readerMode ? "一键清理全部缓存" : "清理网页与图片缓存")
                         Spacer()
                         if clearing {
                             ProgressView()
@@ -433,7 +479,7 @@ private struct MaintenanceSettings: View {
                     Button("取消", role: .cancel) {}
                 } message: {
                     Text(readerMode
-                         ? nxL("将清理图片磁盘缓存、离线时间线缓存、孤立传输暂存、X 接口注册表缓存、翻译缓存与网页兜底缓存。登录状态、历史与稍后看会保留。")
+                         ? nxL("将清理图片磁盘缓存、离线时间线缓存、孤立传输暂存、X 接口注册表缓存、翻译缓存与临时网页缓存。登录状态、历史与稍后看会保留。")
                          : nxL("网页会重新加载，请先保存输入内容。登录状态、历史与快照会保留。"))
                 }
                 if let statusNote {

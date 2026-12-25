@@ -545,6 +545,40 @@
         }
       }
     },
+    "50/50 分屏对比": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "50/50 Split Compare"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "50/50 分屏对比"
+          }
+        }
+      }
+    },
+    "50/50 分屏对比（已开启）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "50/50 Split Compare (On)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "50/50 分屏对比（已开启）"
+          }
+        }
+      }
+    },
     "7 天": {
       "extractionState": "manual",
       "localizations": {
@@ -694,6 +728,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "Google Drive 未绑定"
+          }
+        }
+      }
+    },
+    "HLS 原画": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HLS Original"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HLS 原画"
           }
         }
       }
@@ -1038,19 +1089,19 @@
         }
       }
     },
-    "一键清理全部缓存（含接口与兜底网页）": {
+    "一键清理全部缓存": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Clear All Caches (API & Web Fallback)"
+            "value": "Clear All Caches"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "一键清理全部缓存（含接口与兜底网页）"
+            "value": "一键清理全部缓存"
           }
         }
       }
@@ -1514,6 +1565,193 @@
         }
       }
     },
+    "临时在网页版播放": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Play Temporarily in Web"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "临时在网页版播放"
+          }
+        }
+      }
+    },
+    "临时在网页版查看": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Temporarily in Web"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "临时在网页版查看"
+          }
+        }
+      }
+    },
+    "临时在网页版查看全部回复": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View All Replies Temporarily in Web"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "临时在网页版查看全部回复"
+          }
+        }
+      }
+    },
+    "临时在网页版查看原帖": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Original Post in Web"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "临时在网页版查看原帖"
+          }
+        }
+      }
+    },
+    "临时在网页版查看此帖": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Post Temporarily in Web"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "临时在网页版查看此帖"
+          }
+        }
+      }
+    },
+    "临时在网页版继续发布": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continue Publishing in Web"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "临时在网页版继续发布"
+          }
+        }
+      }
+    },
+    "临时用网页版兜底打开": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Temporary Web Fallback"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "临时用网页版兜底打开"
+          }
+        }
+      }
+    },
+    "临时用网页版打开": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Temporarily in Web"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "临时用网页版打开"
+          }
+        }
+      }
+    },
+    "临时用网页版查看": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Temporarily in Web"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "临时用网页版查看"
+          }
+        }
+      }
+    },
+    "临时网页中还有未完成的输入。返回原生会关闭当前网页，NX 不会保存草稿。选择「保留输入」可继续编辑。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You have unfinished input in the temporary web page. Returning to native closes this page without saving drafts. Choose Keep Input to continue editing."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "临时网页中还有未完成的输入。返回原生会关闭当前网页，NX 不会保存草稿。选择「保留输入」可继续编辑。"
+          }
+        }
+      }
+    },
+    "临时网页兜底": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Temporary Web Fallback"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "临时网页兜底"
+          }
+        }
+      }
+    },
     "为你推荐": {
       "extractionState": "manual",
       "localizations": {
@@ -1769,6 +2007,23 @@
         }
       }
     },
+    "仅当原生模式报错或遇到无法解决的问题时临时使用；关闭或重启后自动回到原生模式。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "For temporary recovery only when native mode errors out or encounters an unresolvable issue. Closing or relaunching automatically returns to native mode."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅当原生模式报错或遇到无法解决的问题时临时使用；关闭或重启后自动回到原生模式。"
+          }
+        }
+      }
+    },
     "仅快照": {
       "extractionState": "manual",
       "localizations": {
@@ -1901,6 +2156,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "从底栏移除%@"
+          }
+        }
+      }
+    },
+    "从阅读诊断临时启动": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Launched temporarily from Reading Diagnostics"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从阅读诊断临时启动"
           }
         }
       }
@@ -2041,6 +2313,23 @@
         }
       }
     },
+    "低电量模式下已自动暂停超分": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paused in Low Power Mode"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "低电量模式下已自动暂停超分"
+          }
+        }
+      }
+    },
     "作者备注": {
       "extractionState": "manual",
       "localizations": {
@@ -2105,23 +2394,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "使用原生手势大图浏览器"
-          }
-        }
-      }
-    },
-    "使用当前 X 登录读取真实数据": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Read Live Data via Current X Session"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "使用当前 X 登录读取真实数据"
           }
         }
       }
@@ -3401,40 +3673,6 @@
         }
       }
     },
-    "切换到网页版": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Switch to Web Mode"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "切换到网页版"
-          }
-        }
-      }
-    },
-    "切换到网页版（兜底）？": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Switch to Web Fallback?"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "切换到网页版（兜底）？"
-          }
-        }
-      }
-    },
     "切换前台重试下载": {
       "extractionState": "manual",
       "localizations": {
@@ -3452,40 +3690,6 @@
         }
       }
     },
-    "切换回原生模式": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Switch Back to Native Mode"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "切换回原生模式"
-          }
-        }
-      }
-    },
-    "切换回原生模式？": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Return to Native Mode?"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "切换回原生模式？"
-          }
-        }
-      }
-    },
     "切换播放倍速": {
       "extractionState": "manual",
       "localizations": {
@@ -3499,6 +3703,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "切换播放倍速"
+          }
+        }
+      }
+    },
+    "切换至网页模式": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switch to Web Mode"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换至网页模式"
+          }
+        }
+      }
+    },
+    "切换至网页模式？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switch to Web Mode?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换至网页模式？"
           }
         }
       }
@@ -4183,6 +4421,23 @@
         }
       }
     },
+    "加载更多历史通知": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Load More Notifications"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加载更多历史通知"
+          }
+        }
+      }
+    },
     "加载更多回复": {
       "extractionState": "manual",
       "localizations": {
@@ -4315,6 +4570,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "单段循环"
+          }
+        }
+      }
+    },
+    "单段循环（已开启）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loop Clip (On)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "单段循环（已开启）"
           }
         }
       }
@@ -4523,36 +4795,36 @@
         }
       }
     },
-    "原生模式为 NX 默认入口，用当前 X 登录直接读取实时数据，不加载网页版。": {
+    "原生模式下按分栏独立保存阅读位置，重启或返回时自动回到上次阅读处。": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Native mode is NX's default experience, reading live data directly via your X session without loading the web client."
+            "value": "Native mode saves reading position per feed and restores it automatically on return or relaunch."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "原生模式为 NX 默认入口，用当前 X 登录直接读取实时数据，不加载网页版。"
+            "value": "原生模式下按分栏独立保存阅读位置，重启或返回时自动回到上次阅读处。"
           }
         }
       }
     },
-    "原生模式已默认自动过滤推广与广告，上方选项仅在切回网页兜底模式时生效。": {
+    "原生模式为默认优先体验。如遇到原生模式报错或未兼容的网页功能，可临时切换至增强网页模式；随时可返回原生，重启后默认回到原生模式。": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Native mode automatically filters promoted posts. The options above apply only in web fallback mode."
+            "value": "Native mode is the default primary experience. If you encounter an error or need an unsupported web feature, you can temporarily switch to enhanced web mode; you can return anytime and relaunching restores native mode."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "原生模式已默认自动过滤推广与广告，上方选项仅在切回网页兜底模式时生效。"
+            "value": "原生模式为默认优先体验。如遇到原生模式报错或未兼容的网页功能，可临时切换至增强网页模式；随时可返回原生，重启后默认回到原生模式。"
           }
         }
       }
@@ -5951,6 +6223,23 @@
         }
       }
     },
+    "复点当前底栏标签可返回根页、滚回顶部或刷新；下方可自定义原生底栏的标签与顺序。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap the active tab again to pop to root, scroll to top, or refresh. Customize native tab order below."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复点当前底栏标签可返回根页、滚回顶部或刷新；下方可自定义原生底栏的标签与顺序。"
+          }
+        }
+      }
+    },
     "复点当前底栏标签可返回根页、滚回顶部或刷新；下方可自定义底栏显示的标签顺序。": {
       "extractionState": "manual",
       "localizations": {
@@ -6818,6 +7107,40 @@
         }
       }
     },
+    "将%@导出为 MP4 后保存到这台设备的系统相册。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exports %@ to MP4 and saves it to this device's Photos library."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将%@导出为 MP4 后保存到这台设备的系统相册。"
+          }
+        }
+      }
+    },
+    "将临时打开增强网页模式，可随时点击顶部「返回原生」或在设置中切回；重启应用后默认回到原生模式。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens enhanced web mode temporarily. Tap Return to Native at the top or switch back in Settings anytime; relaunching defaults back to native mode."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将临时打开增强网页模式，可随时点击顶部「返回原生」或在设置中切回；重启应用后默认回到原生模式。"
+          }
+        }
+      }
+    },
     "将先询问是否清空，已导出的文件不会删除": {
       "extractionState": "manual",
       "localizations": {
@@ -6835,70 +7158,19 @@
         }
       }
     },
-    "将关闭网页兜底模式并切回原生实时界面，需要时可在左上角 NX 菜单再次切回网页版。": {
+    "将清理图片磁盘缓存、离线时间线缓存、孤立传输暂存、X 接口注册表缓存、翻译缓存与临时网页缓存。登录状态、历史与稍后看会保留。": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Closes web fallback and returns to the native interface. You can switch back anytime from the top-left menu."
+            "value": "Clears image cache, offline timeline cache, orphaned staged transfers, API registry cache, translation cache, and temporary web cache. Sessions, history, and Watch Later stay intact."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "将关闭网页兜底模式并切回原生实时界面，需要时可在左上角 NX 菜单再次切回网页版。"
-          }
-        }
-      }
-    },
-    "将切换至离线样本阅读器。请先保存网页草稿，切换后网页会关闭。": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Switches to the offline sample reader. Save any web drafts first, as the web view will close."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "将切换至离线样本阅读器。请先保存网页草稿，切换后网页会关闭。"
-          }
-        }
-      }
-    },
-    "将加载增强网页兜底模式，可随时在「设置 → 返回原生模式」切回。已识别账号的阅读位置和视频进度保留在本机。": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Loads enhanced web fallback mode. Switch back anytime via Settings → Return to Native Mode."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "将加载增强网页兜底模式，可随时在「设置 → 返回原生模式」切回。已识别账号的阅读位置和视频进度保留在本机。"
-          }
-        }
-      }
-    },
-    "将清理图片磁盘缓存、离线时间线缓存、孤立传输暂存、X 接口注册表缓存、翻译缓存与网页兜底缓存。登录状态、历史与稍后看会保留。": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Clears image cache, offline timeline cache, orphaned staged transfers, API registry cache, translation cache, and web fallback cache. Sessions, history, and Watch Later stay intact."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "将清理图片磁盘缓存、离线时间线缓存、孤立传输暂存、X 接口注册表缓存、翻译缓存与网页兜底缓存。登录状态、历史与稍后看会保留。"
+            "value": "将清理图片磁盘缓存、离线时间线缓存、孤立传输暂存、X 接口注册表缓存、翻译缓存与临时网页缓存。登录状态、历史与稍后看会保留。"
           }
         }
       }
@@ -7035,23 +7307,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "屏蔽推广与广告推文"
-          }
-        }
-      }
-    },
-    "屏蔽推广与广告推文（网页）": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Hide Promoted & Ad Posts (Web)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "屏蔽推广与广告推文（网页）"
           }
         }
       }
@@ -7358,6 +7613,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "已加载的回复中暂无楼主发言，可继续加载更多回复"
+          }
+        }
+      }
+    },
+    "已加载的通知中暂无此类内容": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No matching items in loaded notifications"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已加载的通知中暂无此类内容"
           }
         }
       }
@@ -8297,6 +8569,23 @@
         }
       }
     },
+    "异常应急兜底": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Emergency Web Fallback"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "异常应急兜底"
+          }
+        }
+      }
+    },
     "异常相关": {
       "extractionState": "manual",
       "localizations": {
@@ -8395,6 +8684,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "强力"
+          }
+        }
+      }
+    },
+    "当前处于临时网页模式，关闭或重启后会自动回到原生模式。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You are in temporary web mode. Closing it or relaunching automatically returns to native mode."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前处于临时网页模式，关闭或重启后会自动回到原生模式。"
+          }
+        }
+      }
+    },
+    "当前时间线暂无帖子": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No posts in timeline"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前时间线暂无帖子"
           }
         }
       }
@@ -9793,6 +10116,23 @@
         }
       }
     },
+    "播放选项": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Playback Options"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "播放选项"
+          }
+        }
+      }
+    },
     "支持按项独立清理。登录会话、浏览历史、稍后看和已保存文件均不受影响。": {
       "extractionState": "manual",
       "localizations": {
@@ -9929,19 +10269,36 @@
         }
       }
     },
-    "放弃输入并切换": {
+    "放弃输入并返回": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Discard Draft & Switch"
+            "value": "Discard & Return"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "放弃输入并切换"
+            "value": "放弃输入并返回"
+          }
+        }
+      }
+    },
+    "放弃输入并返回原生？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discard Input and Return to Native?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "放弃输入并返回原生？"
           }
         }
       }
@@ -13482,6 +13839,23 @@
         }
       }
     },
+    "温控暂停": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thermal"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "温控暂停"
+          }
+        }
+      }
+    },
     "滑动调节与双指缩放": {
       "extractionState": "manual",
       "localizations": {
@@ -13512,6 +13886,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "滚动时自动收起底栏 / 淡隐按钮"
+          }
+        }
+      }
+    },
+    "点击右上角「编辑」或直接长按条目可上下拖拽调整顺序；「首页」固定保留。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap Edit or press and drag rows to reorder. Home is always kept."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点击右上角「编辑」或直接长按条目可上下拖拽调整顺序；「首页」固定保留。"
           }
         }
       }
@@ -14009,6 +14400,23 @@
         }
       }
     },
+    "省电暂停": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Low Power"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "省电暂停"
+          }
+        }
+      }
+    },
     "看原网页": {
       "extractionState": "manual",
       "localizations": {
@@ -14209,23 +14617,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "离线样本 · @yizhou"
-          }
-        }
-      }
-    },
-    "离线样本模式，仅用于本地体验排版与交互。": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Offline sample mode for previewing layout and interactions locally."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "离线样本模式，仅用于本地体验排版与交互。"
           }
         }
       }
@@ -15097,6 +15488,40 @@
         }
       }
     },
+    "网页兜底": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Web Fallback"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "网页兜底"
+          }
+        }
+      }
+    },
+    "网页处理": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open in Web"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "网页处理"
+          }
+        }
+      }
+    },
     "网页媒体接管": {
       "extractionState": "manual",
       "localizations": {
@@ -15165,6 +15590,40 @@
         }
       }
     },
+    "网页模式": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Web Mode"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "网页模式"
+          }
+        }
+      }
+    },
+    "网页模式（临时）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Web Mode (Temporary)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "网页模式（临时）"
+          }
+        }
+      }
+    },
     "网页版界面净化": {
       "extractionState": "manual",
       "localizations": {
@@ -15178,23 +15637,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "网页版界面净化"
-          }
-        }
-      }
-    },
-    "网页版（兜底）": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Web Mode (Fallback)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "网页版（兜底）"
           }
         }
       }
@@ -15964,6 +16406,23 @@
         }
       }
     },
+    "设备温度较高，已自动暂停超分": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paused due to high device temperature"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设备温度较高，已自动暂停超分"
+          }
+        }
+      }
+    },
     "设备端识别结果 · 可修改": {
       "extractionState": "manual",
       "localizations": {
@@ -16678,6 +17137,23 @@
         }
       }
     },
+    "返回原生": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Return to Native"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返回原生"
+          }
+        }
+      }
+    },
     "返回原生模式": {
       "extractionState": "manual",
       "localizations": {
@@ -16912,6 +17388,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "选择其他画质到相册"
+          }
+        }
+      }
+    },
+    "选择画质到云盘": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose Quality for Drive"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择画质到云盘"
+          }
+        }
+      }
+    },
+    "选择画质到相册": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose Quality for Photos"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择画质到相册"
           }
         }
       }
@@ -17545,23 +18055,6 @@
         }
       }
     },
-    "隐藏网页推文阅读量（Views）": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Hide View Counts (Web)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "隐藏网页推文阅读量（Views）"
-          }
-        }
-      }
-    },
     "隐藏译文": {
       "extractionState": "manual",
       "localizations": {
@@ -17953,6 +18446,23 @@
         }
       }
     },
+    "首页默认分栏": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Default Home Tab"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "首页默认分栏"
+          }
+        }
+      }
+    },
     "首页默认切换到“正在关注”": {
       "extractionState": "manual",
       "localizations": {
@@ -18000,6 +18510,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "默认以极致原画 HLS 自适应流起播，播放时可实时查看清晰度或切换 MP4 档位。保存到相册与上传 Google Drive 仅使用 MP4 直链。"
+          }
+        }
+      }
+    },
+    "默认以极致原画 HLS 自适应流起播，播放时可实时查看清晰度或切换 MP4 档位。保存到相册与上传 Google Drive 同时支持 MP4 固定画质与 HLS 原画导出。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starts with uncapped adaptive HLS and lets you inspect live resolution or switch MP4 qualities. Saving to Photos and uploading to Google Drive support both fixed MP4 qualities and HLS export."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认以极致原画 HLS 自适应流起播，播放时可实时查看清晰度或切换 MP4 档位。保存到相册与上传 Google Drive 同时支持 MP4 固定画质与 HLS 原画导出。"
           }
         }
       }
@@ -18068,6 +18595,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "默认容器 · 多账号需 iOS 17+"
+          }
+        }
+      }
+    },
+    "默认打开「为你推荐」，也可切换为启动时默认进入「正在关注」。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens For You by default; switch to Following if preferred."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认打开「为你推荐」，也可切换为启动时默认进入「正在关注」。"
           }
         }
       }

@@ -47,5 +47,43 @@
     } catch (_) {}
   }
 
-  setTimeout(maybeRedirect, 800);
+  let scheduledTimer = null;
+  let lastObservedHref = window.location.href;
+
+  function scheduleRedirectCheck(delay) {
+    if (scheduledTimer !== null) clearTimeout(scheduledTimer);
+    scheduledTimer = setTimeout(() => {
+      scheduledTimer = null;
+      maybeRedirect();
+    }, delay);
+  }
+
+  function observeHistoryChange() {
+    if (window.location.href === lastObservedHref) return;
+    lastObservedHref = window.location.href;
+    scheduleRedirectCheck(300);
+  }
+
+  try {
+    const origPushState = history.pushState;
+    if (typeof origPushState === "function") {
+      history.pushState = function (...args) {
+        const result = origPushState.apply(this, args);
+        observeHistoryChange();
+        return result;
+      };
+    }
+    const origReplaceState = history.replaceState;
+    if (typeof origReplaceState === "function") {
+      history.replaceState = function (...args) {
+        const result = origReplaceState.apply(this, args);
+        observeHistoryChange();
+        return result;
+      };
+    }
+    window.addEventListener("popstate", observeHistoryChange);
+    window.addEventListener("hashchange", observeHistoryChange);
+  } catch (_) {}
+
+  scheduleRedirectCheck(800);
 })();

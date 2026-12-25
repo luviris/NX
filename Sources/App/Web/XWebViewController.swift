@@ -163,9 +163,13 @@ final class XWebViewController: NSObject, ObservableObject {
         "about", "blob", "data"
     ]
 
-    init(settings: AppSettingsStore) {
+    init(settings: AppSettingsStore, initialURL: URL? = nil) {
         self.settings = settings
         super.init()
+        if let initialURL, ExternalLinkRouter.isWebURL(initialURL), ExternalLinkRouter.isXHost(initialURL.host) {
+            self.currentURL = initialURL
+            syncActiveTab(for: initialURL)
+        }
         observeSettingsChanges()
     }
 

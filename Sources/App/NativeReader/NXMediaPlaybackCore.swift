@@ -1,5 +1,8 @@
 import AVFoundation
 import Foundation
+#if os(iOS)
+import MediaPlayer
+#endif
 
 /// Parses AVAudioSession system notifications identically for every native player surface.
 enum NXAudioSessionEvent {
@@ -54,18 +57,35 @@ final class NXSharedAudioSession: @unchecked Sendable {
         setMode(.inactive, owner: owner)
     }
 
+    private static func clearSystemNowPlayingIndicator() {
+        #if os(iOS)
+        DispatchQueue.main.async {
+            let center = MPNowPlayingInfoCenter.default()
+            if center.nowPlayingInfo != nil {
+                center.nowPlayingInfo = nil
+            }
+            if center.playbackState != .stopped {
+                center.playbackState = .stopped
+            }
+        }
+        #endif
+    }
+
     private static func applySystemAudioSession(_ mode: NXAudioSessionMode) {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         switch mode {
         case .inactive:
+            clearSystemNowPlayingIndicator()
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
         case .mutedMix:
+            clearSystemNowPlayingIndicator()
             if session.category != .ambient || session.mode != .default || !session.categoryOptions.contains(.mixWithOthers) {
                 try? session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
             }
             try? session.setActive(true)
         case .audiblePlayback:
+            clearSystemNowPlayingIndicator()
             if session.category != .playback || session.mode != .moviePlayback {
                 try? session.setCategory(.playback, mode: .moviePlayback, options: [])
             }

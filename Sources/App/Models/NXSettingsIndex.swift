@@ -117,7 +117,11 @@ enum NXSetting: String, CaseIterable, Identifiable {
         }
     }
 
-    static func search(_ query: String) -> [Self] {
+    var isWebOnly: Bool {
+        self == .shortcut || self == .viewer || self == .explore
+    }
+
+    static func search(_ query: String, readerMode: Bool = false) -> [Self] {
         func normalized(_ text: String) -> String {
             text.folding(options: [.caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
                 .filter { !$0.isWhitespace }
@@ -126,7 +130,7 @@ enum NXSetting: String, CaseIterable, Identifiable {
         guard !term.isEmpty else { return [] }
         let queryWords = query.split(whereSeparator: \.isWhitespace).map { normalized(String($0)) }.filter { !$0.isEmpty }
         var titles = [Self](), aliases = [Self]()
-        for item in allCases {
+        for item in allCases where !readerMode || !item.isWebOnly {
             let rawTitle = normalized(item.rawValue)
             let locTitle = normalized(nxL(item.rawValue))
             let synTokens = item.synonyms.split(separator: " ").map { normalized(String($0)) }
